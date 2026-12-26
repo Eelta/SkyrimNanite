@@ -51,9 +51,8 @@ void Cast(uint3 gid, uint lane, bool count)
     const NaniteInstance inst = SunInstances[i];
     if (inst.flags & INSTANCE_FLAG_ANIMATED) return; // no cached pose for rotating geometry
     // Only ordinary handoff-eligible references can cast across the seam.
-    // Bit 4 mirrors kInstanceFlagShadowOverlap. Persistent and FullLOD
-    // references remain subject to the original cell rule.
-    if (!SunAllCast && b.cellIndex != NANITE_INVALID_CELL && !(inst.flags & 16u) && !(SunMask[word] & bit)) return;
+    // Persistent and FullLOD references remain subject to the original cell rule.
+    if (!SunAllCast && b.cellIndex != NANITE_INVALID_CELL && !(inst.flags & INSTANCE_FLAG_SHADOW_OVERLAP) && !(SunMask[word] & bit)) return;
     const NaniteAsset a = SunAssets[inst.assetIndex];
     uint detail = 0;
     if (!count && SunArgs.Load(24) > ChunkLimit()) detail = SunArgs.Load(28) > ChunkLimit() ? 2u : 1u;

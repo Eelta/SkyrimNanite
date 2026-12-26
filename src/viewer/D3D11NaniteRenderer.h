@@ -73,7 +73,7 @@ namespace snan::viewer
     inline constexpr std::uint32_t kMaxDiffuseSlice = 0xFFFFu;
     // GPU paged geometry streaming: the Stats raw UAV holds the kStatCount counters, then RequestedGroupBits[words],
     // then UsedGroupBits[words] (1 bit per DAG group each). Mirrored as STREAM_FEEDBACK_BASE in NaniteCommon.hlsli.
-    inline constexpr std::uint32_t kStreamFeedbackBaseBytes = 64u;
+    inline constexpr std::uint32_t kStreamFeedbackBaseBytes = 72u;
     inline constexpr std::uint32_t kNoDiskFile = 0xFFFFFFFFu;
     // GPU distant grass: every visible grass instance emits ceil(triangles / kGrassChunkTriangles) chunk records, drawn
     // by ONE DrawInstancedIndirect with 3 * kGrassChunkTriangles vertices per instance. Mirrored in NaniteGrass.hlsl.
@@ -118,7 +118,9 @@ namespace snan::viewer
         inline constexpr std::uint32_t kMaxIndexWindows = 8u;
         inline constexpr std::uint32_t kSecondIndexWindowEmit = 84u;
         inline constexpr std::uint32_t kDrawBase = kSecondIndexWindowEmit + 12u * (kMaxIndexWindows - 1u);
-        inline constexpr std::uint32_t kSizeBytes = kDrawBase + kMaxIndexWindows * kMaxMaterialBuckets * 20u;
+        inline constexpr std::uint32_t kSwDepth = kDrawBase + kMaxIndexWindows * kMaxMaterialBuckets * 20u;
+        inline constexpr std::uint32_t kSwPayload = kSwDepth + 12u;
+        inline constexpr std::uint32_t kSizeBytes = kSwPayload + 12u;
     }
 
     enum StatIndex : std::uint32_t
@@ -139,8 +141,11 @@ namespace snan::viewer
         kStatPhase1DeferredClusters = 13,
         kStatPhase2RescuedInstances = 14,
         kStatOverflowFlags = 15,
-        kStatCount = 16
+        kStatSoftwareClusters = 16,
+        kStatSoftwareTriangles = 17,
+        kStatCount = 18
     };
+    static_assert(kStatCount * sizeof(std::uint32_t) == kStreamFeedbackBaseBytes);
 
     enum class DebugMode : std::uint32_t
     {
@@ -149,7 +154,9 @@ namespace snan::viewer
         LodLevel = 2,
         Normals = 3,
         Overdraw = 4,
-        Wireframe = 5
+        Wireframe = 5,
+        Raster = 6,
+        Triangles = 7
     };
 
     enum InstanceFlags : std::uint32_t
@@ -159,7 +166,8 @@ namespace snan::viewer
         kInstanceFlagFoliageTransition = 1u << 1u,
         kInstanceFlagTreePlacement = 1u << 2u,
         kInstanceFlagAnimated = 1u << 3u,
-        kInstanceFlagShadowOverlap = 1u << 4u, // Eligible for a shadow-only copy just inside the grid.
+        kInstanceFlagFullLod = 1u << 4u,
+        kInstanceFlagShadowOverlap = 1u << 5u, // Eligible for a shadow-only copy just inside the grid.
         kInstanceFlagEmittanceShift = 8u
     };
 
@@ -581,6 +589,8 @@ namespace snan::viewer
         bool reverseZ = true;                   // true: D32_FLOAT reverse-Z, false: D24 standard-Z (Skyrim SE)
         bool enableHiZ = true;                  // 2-phase Hi-Z occlusion culling
         bool enableBackfaceCone = true;
+        bool softwareRaster = false;
+        bool forceSm5Raster = false;
         float errorThresholdPx = 1.0f;
         DebugMode debugMode = DebugMode::Lit;
         bool enableGrass = true;                // distant grass pass (when a grass cache is uploaded)
@@ -786,6 +796,8 @@ namespace snan::viewer
         // Renderer settings (reverseZ is ignored: the main pass is always Reverse-Z D32, reflections use passDSV).
         bool enableHiZ = true;
         bool enableBackfaceCone = true;
+        bool softwareRaster = false;
+        bool forceSm5Raster = false;
         float errorThresholdPx = 2.0f;
         float distantRenderScale = 1.0f;
         DebugMode debugMode = DebugMode::Lit;
@@ -1056,6 +1068,7 @@ namespace snan::viewer
 
         // --- Introspection ---------------------------------------------------------------------
         [[nodiscard]] std::uint32_t IndirectDrawCallsLastFrame() const noexcept { return m_drawCallsLastFrame; }
+        [[nodiscard]] bool UsingNvapiRaster() const noexcept { return m_softwareRaster && m_packedRaster; }
         [[nodiscard]] std::uint32_t ComputeDispatchesLastFrame() const noexcept { return m_dispatchesLastFrame; }
         [[nodiscard]] bool IndexedObjects() const noexcept { return m_config.indexedObjects; }
         [[nodiscard]] bool CompactWorkBuffers() const noexcept { return m_config.compactWorkBuffers; }
@@ -1193,7 +1206,11 @@ namespace snan::viewer
         void DrawPhase(std::uint32_t phase, const RenderSettings& settings, const PassTargets& targets);
         void DrawWindow(std::uint32_t phase, const RenderSettings& settings, const PassTargets& targets,
                         std::uint32_t drawTable);
-        void BuildHiZ(const PassTargets& targets);
+        void BuildHiZ(const PassTargets& targets, bool includeSoftware = false);
+        ID3D11SamplerState* BindObjectTextures();
+        bool EnsureSoftwareRaster(bool forceSm5);
+        void RasterSoftware(UINT phase, const PassTargets& targets, bool payload);
+        void ResolveSoftware(const PassTargets& targets);
         void BuildIndirectArgs(std::uint32_t counterOffset, std::uint32_t capacity, std::uint32_t itemsPerGroup, std::uint32_t argsOffset);
         void Dispatch2D(std::uint32_t groups);
 
@@ -1380,6 +1397,14 @@ namespace snan::viewer
         ComPtr<ID3D11ComputeShader> m_csBucketPrefix;
         ComPtr<ID3D11ComputeShader> m_csEmitTriangles;
         ComPtr<ID3D11ComputeShader> m_csHiZPair;
+        ComPtr<ID3D11ComputeShader> m_csHybridCull, m_csHybridPrefix, m_csSwDepth, m_csSwPayload;
+        ComPtr<ID3D11PixelShader> m_psVisResolve[3]; // standalone, forward MRT, native material
+        GpuBuffer m_swSurvivors, m_visDepth, m_visPayload;
+        ComPtr<ID3D11ComputeShader> m_csSwPacked;
+        GpuBuffer m_visPacked;
+        bool m_nvapiProbed = false;
+        bool m_packedRaster = false;
+        bool m_softwareRaster = false;
         ComPtr<ID3D11ComputeShader> m_csHiZReduce;
         ComPtr<ID3D11VertexShader> m_vsDraw[2];
         ComPtr<ID3D11VertexShader> m_vsLit[2];
@@ -1696,6 +1721,7 @@ namespace snan::viewer
             float maxDistance{250000.f};
             std::uint16_t maxDistHalf{};
             std::int16_t windowSource{}; // 1..255 = XEMI palette, -1 = timed exterior glow
+            std::uint32_t windowOwner{UINT32_MAX}; // opaque instance for this draw
         };
         struct FxState
         {

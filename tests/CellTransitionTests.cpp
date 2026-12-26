@@ -1,5 +1,6 @@
 #include "viewer/D3D11NaniteRenderer.h"
 #include "viewer/StandaloneD3D11.h"
+#include "world/FxCatalog.h"
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_message.hpp>
 #include <DirectXPackedVector.h>
@@ -114,6 +115,17 @@ TEST_CASE("Changing cell owners blends only matching surfaces and preserves dept
     r.AddInstance(ground, world, cell, {}, 1, false, false, {}, 0, {}, 101);
     XMStoreFloat4x4(&world, XMMatrixTranslation(2048.f - 3 * 4096.f, 2048, 0));
     r.AddInstance(ground, world, CellGridIndex(-3, 0), {}, 0, false, false, {}, 0, {{}, {0, 0, 1}, 1.f, 0.f});
+    constexpr UINT castle = 0x5d2be;
+    XMStoreFloat4x4(&world, XMMatrixTranslation(10240, 2048, 0));
+    r.AddInstance(ground, world, CellGridIndex(2, 0), {}, 1, false, false, {}, 0, {}, castle);
+    // Isolate each placement in the frustum even at 35k so we can count all submitted triangles.
+    constexpr UINT landmark = 104, largeRef = 105, oversized = 106;
+    XMStoreFloat4x4(&world, XMMatrixTranslation(2048.f + 24 * 4096.f, 2048, 0));
+    r.AddInstance(ground, world, CellGridIndex(24, 0), {}, 0, true, false, {}, 0, {}, landmark, 0x10000u, 24, 0);
+    XMStoreFloat4x4(&world, XMMatrixTranslation(2048.f + 40 * 4096.f, 2048, 0));
+    r.AddInstance(ground, world, CellGridIndex(40, 0), {}, 0, false, false, {}, 0, {}, largeRef);
+    XMStoreFloat4x4(&world, XMMatrixScaling(4, 4, 4) * XMMatrixTranslation(2048.f + 56 * 4096.f, 2048, 0));
+    r.AddInstance(ground, world, CellGridIndex(56, 0), {}, 0, false, false, {}, 0, {}, oversized);
     REQUIRE(r.CommitScene(&err, std::array{1u}));
 
     ExternalRenderParams p;
@@ -181,7 +193,7 @@ TEST_CASE("Changing cell owners blends only matching surfaces and preserves dept
         UINT dz{};
         sample(depthTextures[0].Get(), readDepth.Get(), &dz);
         CHECK((dz >> 24) == 31);
-        if (expectSky) CHECK((dz & 0xffffff) == 0xffffff);
+        if (!native && !cardEdge) CHECK(((dz & 0xffffff) == 0xffffff) == expectSky);
         if (native) CHECK(std::abs(float(dz & 0xffffff) / 16777215.f - z) < 1e-7f);
         return PackedVector::XMConvertHalfToFloat(a[2]);
     };
@@ -334,4 +346,80 @@ TEST_CASE("Changing cell owners blends only matching surfaces and preserves dept
     p.nativeShadowRange = reach - 50.f;
     CHECK(mix(true) == 0.f);
     CHECK(mix(false) == 1.f);
+
+    // A live IsFullLOD tree owns its pose at any distance. Ordinary large references still get
+    // shadow coverage at 12k, but neither may duplicate native geometry without a depth pull.
+    // Leave the cell visible and depth clear so a duplicate cannot hide behind the native surface.
+    p.nativeShadowRange = 8000.f;
+    auto checkPlacement = [&](int x, UINT form, float distance, bool live, bool drawn) {
+        CAPTURE(form, distance, live, drawn);
+        lookAtCard(x);
+        p.cameraWorldPos.z = p.posAdjust.z = distance;
+        if (live) r.SetHiddenFormIds(std::array{form});
+        else r.SetHiddenFormIds({});
+        CHECK(draw(p.mainFrameSeconds + .016, false, distance, false, false, !drawn) == (drawn ? 0.f : 1.f));
+        CHECK(r.ReadbackLastFrameStats().VisibleTriangles() == (drawn ? 2u : 0u));
+    };
+    for (const float distance : {12000.f, 35000.f}) {
+        checkPlacement(24, landmark, distance, true, false);
+        checkPlacement(24, landmark, distance, false, true);
+        checkPlacement(40, largeRef, distance, true, distance == 12000.f);
+        checkPlacement(40, largeRef, distance, false, true);
+    }
+    // At 23k the centre is still in range, but the 10k radius reaches beyond the 32k cutoff.
+    checkPlacement(56, oversized, 23000.f, true, false);
+    checkPlacement(56, oversized, 23000.f, false, true);
+
+    // The window lies seven units in front of its backing. At 18k the
+    // building moves 36 units forward in Z, enough to bury an unbiased pane.
+    lookAtCard(2);
+    world::FxCatalog panes;
+    panes.worldspaceFormId = 0x3c;
+    panes.materials.emplace_back().flags = world::kFxFlagExternalWindow | world::kFxFlagAdditive | world::kFxFlagDoubleSided;
+    for (const auto xy : {XMFLOAT2{-256,-256}, XMFLOAT2{256,-256}, XMFLOAT2{256,256}, XMFLOAT2{-256,256}})
+        panes.vertices.push_back({{xy.x, xy.y, 7.f}, {0, 0, 1}});
+    panes.indices = {0, 1, 2, 0, 2, 3};
+    panes.submeshes.push_back({0, 0, 4, 0, 6});
+    panes.assets.push_back({0, static_cast<UINT>(world::DistantFxKind::Window), 0, 1, {}, 400.f});
+    panes.instances.push_back({castle, 0, {10240, 2048, 0}, {}, 1.f, 2, 0});
+    REQUIRE(r.UploadFxCatalog(&panes, nullptr, &err));
+    p.nativeShadowRange = 8145.f;
+    auto green = [&](float distance, bool night, bool loaded, bool foreground = false) {
+        mask.fill(~0u);
+        if (loaded) mask[cell >> 5] &= ~(1u << (cell & 31));
+        p.cameraWorldPos.z = p.posAdjust.z = distance;
+        p.windowGlowColor = {0, night ? 1.f : 0.f, 0};
+        ++p.mainFrameNumber;
+        for (auto* target : {main.Get(), second.Get()}) ctx->ClearRenderTargetView(target, blue);
+        for (auto& d : depth) ctx->ClearDepthStencilView(d.Get(), D3D11_CLEAR_DEPTH, foreground ? depthAt(distance - 200.f) : 1.f, 0);
+        REQUIRE(r.RenderIntoExternalTargets(p));
+        std::array<std::uint16_t,4> a{}, b{};
+        sample(color.Get(), readColor.Get(), &a);
+        sample(copy.Get(), readColor.Get(), &b);
+        CHECK(a == b);
+        return PackedVector::XMConvertHalfToFloat(a[1]);
+    };
+    for (const float distance : {36000.f, 30500.f, 24000.f, 18000.f}) {
+        CAPTURE(distance);
+        // Interpolation can round down one half-float step at full intensity.
+        CHECK(std::abs(green(distance, true, false) - 1.f) < .001f);
+        CHECK(green(distance, false, false) == 0.f);
+        CHECK(green(distance, true, false, true) == 0.f);
+    }
+    r.SetHiddenFormIds(std::array{castle});
+    CHECK(green(35000, true, false) == 0.f);
+    CHECK(green(24000, true, false) == 0.f);
+    CHECK(std::abs(green(23700, true, false) - .5f) < .01f);
+    CHECK(std::abs(green(23400, true, false) - 1.f) < .001f);
+    CHECK(std::abs(green(18000, true, false) - 1.f) < .001f); // large ref, still covered by the distant mesh
+    CHECK(std::abs(green(18000, true, true) - 1.f) < .001f);
+    CHECK(std::abs(green(9095, true, true) - .5f) < .01f);
+    CHECK(green(8500, true, true) == 0.f);
+    CHECK(green(8500, true, false) == 0.f);
+    r.SetHiddenFormIds({});
+    CHECK(green(8500, true, true) == 0.f);
+    CHECK(std::abs(green(8500, true, false) - 1.f) < .001f);
+    REQUIRE(r.SetConditionVisibilityMask(std::array{0u}));
+    CHECK(green(18000, true, false) == 0.f);
+    for (const auto& msg : r.DrainDebugMessages()) FAIL_CHECK(msg);
 }

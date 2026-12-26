@@ -22,6 +22,15 @@ namespace snan::viewer
         bool ground = false;      // shade the coarse ground, already drawn, outside the loaded cells
         std::int32_t loadedOrigin[2]{};
         std::uint32_t loadedCells[2]{}; // 8 x 8 bits from there, x first
+
+        // Attachment starts streaming the row. Only completed cells have
+        // handed the ground over to the game's shadow-receiving terrain.
+        void MarkAttachedCell(int cellX, int cellY, bool refsFullyLoaded) noexcept
+        {
+            const int x = cellX - loadedOrigin[0], y = cellY - loadedOrigin[1];
+            if (refsFullyLoaded && x >= 0 && x < 8 && y >= 0 && y < 8)
+                loadedCells[y >> 2] |= 1u << ((y & 3) * 8 + x);
+        }
     };
 
     // One stable orthographic sun view for the detailed outer grid. Coarse DAG

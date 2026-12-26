@@ -19,6 +19,9 @@ SamplerState LinearSampler : register(s0);
 #include "PhysicalSky/Common.hlsli"
 #endif
 #include "Common/ShadowSampling.hlsli"
+#ifdef GRASS_LIGHTING
+#include "GrassLighting/GrassLighting.hlsli"
+#endif
 
 struct OpaqueSurface
 {
@@ -37,7 +40,16 @@ OpaqueSurface Resolve(float4 position : SV_Position)
 {
     const NaniteSurface p = NaniteLoadSurface(position);
     const bool grass = p.albedo.a < 0.9;
-    const float3 n = p.shading;
+    float3 n = p.shading;
+    float3 tint = p.vertexColor.rgb;
+#ifdef GRASS_LIGHTING
+    if (grass)
+    {
+        if (SharedData::lodBlendingSettings.DisableTerrainVertexColors) tint = 1;
+        // The sphere-normal grass class opts out of clump normal bending.
+        if (p.albedo.a < 0.6) n = GrassLighting::GetClumpBlendedNormal(n, p.surface);
+    }
+#endif
 #ifdef SNAN_EYE_ARRAY
     const float3 offset = FrameBuffer::CameraPosAdjust[0].xyz;
     const float3 previousOffset = FrameBuffer::CameraPreviousPosAdjust[0].xyz;
@@ -47,14 +59,47 @@ OpaqueSurface Resolve(float4 position : SV_Position)
     const float3 previousOffset = FrameBuffer::CameraPreviousPosAdjust.xyz;
     const float3 viewNormal = mul((float3x3)FrameBuffer::CameraView, n);
 #endif
+    float vertexAO = max(tint.r, max(tint.g, tint.b));
 #ifdef SNAN_COLOR_MANAGEMENT
-    float3 albedo = Color::Albedo(ColorManagement::DiffuseToWorking(p.albedo.rgb));
-    float3 tint = ColorManagement::SRGBToWorking(p.vertexColor.rgb);
-    float normalization = Color::BRDFScale;
+    // On CS 2.x the same installation can render in Vanilla, Effects 11 or
+    // Post Processing mode. Only the last uses linear materials and a 1/pi BRDF.
+#if !defined(ENABLE_LL)
+    const bool linearLighting = false;
+#elif defined(SNAN_TONEMAP_OWNER)
+    const bool linearLighting = SharedData::TonemapOwner == SharedData::TonemapOwnerPostProcessing ||
+                                SharedData::TonemapOwner == SharedData::TonemapOwnerPostProcessingFallback;
+#else
+    const bool linearLighting = true;
+#endif
+    float3 albedo = Color::Albedo(linearLighting ? ColorManagement::DiffuseToWorking(p.albedo.rgb) : p.albedo.rgb);
+    float normalization = linearLighting ? Color::BRDFScale : 1.0;
+    if (linearLighting)
+    {
+        tint = ColorManagement::SRGBToWorking(tint);
+#ifdef SNAN_TONEMAP_OWNER
+        // AO is the brightest authored channel, before any ACEScg gamut transform.
+        vertexAO = ColorManagement::SRGBToWorking(vertexAO);
+#else
+        vertexAO = max(tint.r, max(tint.g, tint.b));
+#endif
+    }
+#ifdef GRASS_LIGHTING
+    // RunGrass separates the clump's tint from the occlusion stored in Masks2.
+    if (grass) tint /= max(vertexAO, EPSILON_DIVISION);
+#endif
 #else
     float3 albedo = Color::Diffuse(p.albedo.rgb);
-    float3 tint = p.vertexColor.rgb;
     float normalization = Color::VanillaNormalization();
+#ifdef SNAN_LEGACY_GRASS_TINT
+    // CS 1.x selects the vertex colour gamma at runtime, independently
+    // of the diffuse texture multiplier. Keep occlusion in Masks2.
+    if (grass)
+    {
+        tint = SharedData::lodBlendingSettings.DisableTerrainVertexColors ? 1 : Color::ColorToLinear(tint);
+        vertexAO = max(tint.r, max(tint.g, tint.b));
+        tint /= max(vertexAO, EPSILON_DIVISION);
+    }
+#endif
 #endif
     if (grass && (abs(p.albedo.a - 0.5) > 0.1 || SharedData::grassLightingSettings.OverrideComplexGrassSettings))
         albedo *= SharedData::grassLightingSettings.BasicGrassBrightness;
@@ -93,6 +138,15 @@ OpaqueSurface Resolve(float4 position : SV_Position)
 #ifdef SNAN_SSGI
     if (SharedData::ssgiSettings.ReplaceAmbient) ambient = 0;
 #endif
+#ifdef GRASS_LIGHTING
+    if (grass)
+    {
+        const float canopy = GrassLighting::GetCanopyVisibility(p.vertexColor.a);
+        const float clump = p.albedo.a < 0.4 ? GrassLighting::GetClumpLightVisibility(p.surface, SharedData::DirLightDirection.xyz) : 1;
+        ambient *= canopy;
+        sun *= canopy * clump;
+    }
+#endif
     float cosine = dot(n, SharedData::DirLightDirection.xyz);
     float direct = grass ? abs(cosine) : saturate(cosine);
     float3 radiance = albedo * (ambient + sun * direct) + NaniteEmission.Load(int3(position.xy, 0)).rgb;
@@ -108,7 +162,7 @@ OpaqueSurface Resolve(float4 position : SV_Position)
     o.normal = float4(GBuffer::EncodeNormal(viewNormal), grass ? 0 : p.vertexColor.a, 1);
     o.albedo = float4(albedo, 1);
     o.masks = float4(0, 0, Color::RGBToYCoCg(ambient * albedo).x, 1);
-    o.masks2 = float4(1 - max(tint.r, max(tint.g, tint.b)), 0, 0, 1);
+    o.masks2 = float4(1 - vertexAO, 0, 0, 1);
     o.depth = clamp(p.clip.z / p.clip.w, MinDepth, MaxDepth);
     return o;
 }

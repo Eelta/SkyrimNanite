@@ -31,6 +31,8 @@
 #define WS_P2_SURVIVORS     20
 #define WS_P2_INSTANCES     24
 #define WS_P1_TOTAL_TRIS    28
+#define WS_SW_TOTAL         32     // contiguous across both phases
+#define WS_SW_FIRST         36     // phase 1 boundary
 #define WS_BUCKET_TRIS      64     // uint[2][64]
 #define WS_BUCKET_BASE      576    // uint[2][64]
 #define WS_SIZE_BYTES       1088
@@ -45,7 +47,9 @@
 #define ARGS_P2_EMIT          72
 #define ARGS_SECOND_INDEX_WINDOW_EMIT 84 // seven additional DispatchIndirect records
 #define ARGS_DRAW_BASE        168  // [8][64], 20 bytes indexed or 16 bytes non-indexed
-#define ARGS_SIZE_BYTES       (ARGS_DRAW_BASE + 8 * 64 * 20)
+#define ARGS_SW_DEPTH         (ARGS_DRAW_BASE + 8 * 64 * 20)
+#define ARGS_SW_PAYLOAD       (ARGS_SW_DEPTH + 12)
+#define ARGS_SIZE_BYTES       (ARGS_SW_PAYLOAD + 12)
 
 // GPU telemetry counters (raw UAV, uint each).
 #define STAT_VISIBLE_INSTANCES          0
@@ -64,13 +68,15 @@
 #define STAT_PHASE1_DEFERRED_CLUSTERS   13
 #define STAT_PHASE2_RESCUED_INSTANCES   14
 #define STAT_OVERFLOW_FLAGS             15
-#define NANITE_STAT_COUNT               16
+#define STAT_SOFTWARE_CLUSTERS          16
+#define STAT_SOFTWARE_TRIANGLES         17
+#define NANITE_STAT_COUNT               18
 
 // GPU paged geometry streaming feedback, appended to the Stats raw UAV (byte offsets):
 //   [STREAM_FEEDBACK_BASE + w * 4]                          RequestedGroupBits[w]
 //   [STREAM_FEEDBACK_BASE + (StreamGroupWords + w) * 4]     UsedGroupBits[w]
 //   Two optional masks follow: speculative requests, then central visible demand.
-#define STREAM_FEEDBACK_BASE  64
+#define STREAM_FEEDBACK_BASE  72
 
 #define OVERFLOW_CHUNKS       1
 #define OVERFLOW_CANDIDATES   2
@@ -83,6 +89,8 @@
 #define INSTANCE_FLAG_FOLIAGE_TRANSITION 2
 #define INSTANCE_FLAG_TREE_PLACEMENT 4
 #define INSTANCE_FLAG_ANIMATED 8
+#define INSTANCE_FLAG_FULL_LOD 16u
+#define INSTANCE_FLAG_SHADOW_OVERLAP 32u
 #define INSTANCE_FLAG_EMITTANCE_SHIFT 8
 
 #define DEBUG_LIT        0
@@ -91,6 +99,33 @@
 #define DEBUG_NORMALS    3
 #define DEBUG_OVERDRAW   4
 #define DEBUG_WIREFRAME  5
+#define DEBUG_RASTER     6
+#define DEBUG_TRIANGLES  7
+
+uint HashU32(uint x)
+{
+    x ^= x >> 16;
+    x *= 0x7FEB352D;
+    x ^= x >> 15;
+    x *= 0x846CA68B;
+    x ^= x >> 16;
+    return x;
+}
+
+float3 HashColor(uint x)
+{
+    const uint h = HashU32(x);
+    return float3(h & 0xFF, (h >> 8) & 0xFF, (h >> 16) & 0xFF) / 255.0f * 0.8f + 0.2f;
+}
+
+float3 TriangleColor(uint3 id, float ndl)
+{
+    const uint h = HashU32(HashU32(id.x) ^ (id.y * 0x9e3779b9u) ^ (id.z * 0x85ebca6bu));
+    const float hue = float(h & 65535u) * (6.f / 65536.f);
+    const float3 rgb = saturate(abs(fmod(hue + float3(0, 4, 2), 6.f) - 3.f) - 1.f);
+    const float floorColor = 0.12f + 0.18f * float((h >> 16u) & 255u) / 255.f;
+    return lerp(floorColor.xxx, 1.f.xxx, rgb) * (0.73f + 0.27f * saturate(ndl));
+}
 
 #define HIZ_VISIBLE   0
 #define HIZ_OCCLUDED  1
@@ -423,6 +458,26 @@ float3 TransformPoint(NaniteInstance inst, float3 p)
 {
     const float4 p1 = float4(p, 1.0f);
     return float3(dot(inst.world0, p1), dot(inst.world1, p1), dot(inst.world2, p1));
+}
+
+static const float DepthPullFadeStart = 24000.0f;
+static const float DepthPullFadeEnd = 32000.0f;
+float ObjectDepthPull(float3 worldPos)
+{
+    return 0.002f * (1.0f - smoothstep(DepthPullFadeStart, DepthPullFadeEnd, length(worldPos - CameraPos)));
+}
+
+float4 ObjectClip(float3 worldPos)
+{
+    float4 position = mul(float4(worldPos, 1.0f), ViewProj);
+    // Beyond its own shadow range the game's copy of an object takes no shadow. Ours has the same shape
+    // and must win there: move its depth, and only that, a little closer.
+    [branch] if (GeometryOptions & 64u)
+    {
+        const float closer = ObjectDepthPull(worldPos);
+        position.z += mul(float4(CameraPos, 1.0f), ViewProj).z * closer / (1.0f - closer);
+    }
+    return position;
 }
 
 float3 TransformNormal(NaniteInstance inst, float3 n)

@@ -13,7 +13,7 @@ class LandPass {
 public:
     static std::unique_ptr<LandPass> Load(ID3D11Device* device, const std::filesystem::path& shaderDir,
                                          const std::filesystem::path& worldDir, std::uint32_t worldId,
-                                         std::uint64_t loadOrderHash);
+                                         std::uint64_t loadOrderHash, bool standalone = false);
     ~LandPass();
     // Optional six normalized world-space planes, positive on the inside.
     void Draw(ID3D11DeviceContext* context, ID3D11RenderTargetView* const* rtvs, std::uint32_t rtvCount,

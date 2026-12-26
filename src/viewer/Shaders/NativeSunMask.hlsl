@@ -13,7 +13,7 @@ cbuffer NativeSunCB : register(b0)
     float4 LandSunColor;
     row_major float3x4 LandAmbient;
     int2 LoadedOrigin;                    // cell of bit 0
-    uint2 LoadedCells;                    // 8 x 8 cells, x first
+    uint2 LoadedCells;                    // 8 x 8 completed cells, x first
 };
 #define DISTANT_SUN_FILTER_ONLY
 #define DISTANT_SUN_ROWS NativeSunRows
@@ -53,8 +53,9 @@ float4 PSNativeSun(float4 pos : SV_Position) : SV_Target0
     return NativeSunLight(rel, smoothstep(0.5f, 0.65f, length(rel) / NativeEye.w)).xxxx;
 }
 
-// The game's coarse ground beyond its loaded cells ignores the shadow mask, so a shadow would appear
-// at once when the real ground replaces it. Take the sunlight out of the finished colour instead.
+// Coarse ground, including an attaching row, ignores the mask. Its red channel
+// already contains PSNativeSun's minimum and cannot tell us who received it.
+// Correct the finished colour only until the detailed terrain takes over.
 float4 PSCoarseGround(float4 pos : SV_Position) : SV_Target0
 {
     const float3 rel = NativePosition(pos.xy);

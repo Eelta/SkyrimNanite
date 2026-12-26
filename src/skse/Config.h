@@ -44,6 +44,8 @@ struct Config {
     bool captureSceneColor = false;
     ImageTraceMode captureImageStages = ImageTraceMode::Off;
     bool enableHiZ = true;
+    bool softwareRaster = false;
+    bool forceSm5Raster = false;
     bool sceneDepthHiZ = false;
     bool repairWaterHorizon = true;
     bool matchImageFog = false;  // Optional native fog response on guarded winners.

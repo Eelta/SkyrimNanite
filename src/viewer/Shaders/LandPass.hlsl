@@ -58,11 +58,12 @@ struct LandOut
     float4 color : SV_Target0;
     float4 normal : SV_Target1;
 };
-LandOut PSLand(Surface v)
+LandOut PSLand(Surface v, uint primitive : SV_PrimitiveID)
 {
     const float2 uv = v.world.xy * float2(1.0f / 512.0f, -1.0f / 512.0f);
     const float2 dx = ddx(uv), dy = ddy(uv);
     const float3 geom = cross(ddy(v.world), ddx(v.world));
+#ifndef STANDALONE_LAND
     const float weight = NearLandWeight(v.world);
     // Anchor the last half-cell transition in world space. The original
     // BTR fills uncovered samples, including any gaps in the LAND cache.
@@ -71,6 +72,7 @@ LandOut PSLand(Surface v)
     rank = (rank ^ (rank >> 16)) * 0x7feb352du;
     clip(weight - (float(rank & 65535u) + 0.5f) / 65536.0f);
 
+#endif
     const float3 texel = Layers(uv, dx, dy, v.ids0, v.weights0) + Layers(uv, dx, dy, v.ids1, v.weights1);
     const float3 albedo = v.color * texel / max(0.0001f, dot(v.weights0 + v.weights1, 1.0f.xxxx));
     // Fall back to the geometric normal if a mod omitted VNML.
@@ -86,6 +88,17 @@ LandOut PSLand(Surface v)
         color = lerp(color, lerp(FogColor, FogFarColor, f), f);
     }
     else color = lerp(color, FogColor, saturate(1.0f - exp(-distance * FogDensity)));
+#ifdef STANDALONE_LAND
+    // Each indexed LAND quadrant emits 512 consecutive primitives. Use
+    // its world coordinates so frustum compaction cannot change the hash.
+    const uint2 tileId = asuint(int2(floor(v.world.xy / 2048.f)));
+    if (DebugMode == DEBUG_TRIANGLES)
+        color = TriangleColor(uint3(tileId, primitive % 512u), dot(n, SunDir));
+    else if (DebugMode == DEBUG_CLUSTER_ID)
+        color = HashColor(tileId.y * 2654435761u + tileId.x) * (0.55f + 0.45f * sun);
+    else if (DebugMode == DEBUG_RASTER)
+        color = float3(0.06f, 0.32f, 0.82f) * (0.65f + 0.35f * saturate(dot(n, SunDir)));
+#endif
     LandOut o;
     o.color = float4(color, 1.0f);
     o.normal = float4(n * 0.5f + 0.5f, 1.0f);

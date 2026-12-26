@@ -59,6 +59,7 @@ HIGH_DETAIL = {
 REQUIRED_SHADERS = (
     "HiZBuildCS.hlsl", "NaniteCommon.hlsli", "NaniteComposite.hlsl",
     "NaniteCullCS.hlsl", "NaniteDiffuse.hlsli", "NaniteDraw.hlsl",
+    "NaniteSwRasterCS.hlsl", "NvAtomic64.hlsli", "NaniteVisResolve.hlsl",
     "NaniteFx.hlsl", "NaniteGrass.hlsl", "NaniteShadowCS.hlsl",
     "NanitePlacement.hlsli", "NaniteShadowDraw.hlsl", "StreamScatterCS.hlsl",
     "DistantSun.hlsl", "DistantSun.hlsli", "NativeSunMask.hlsl", "LandPass.hlsl", "CellTransition.hlsl",

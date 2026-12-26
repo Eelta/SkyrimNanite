@@ -65,16 +65,18 @@ namespace snan::viewer
 
             const auto settings = ReadFile(directory.parent_path() / "CommunityShaders/SettingsUser.json");
             const std::string_view json = settings ? std::string_view(settings->data(), settings->size()) : std::string_view{};
-            const auto boot = json.find("\"Disable at Boot\"");
-            const auto disabled = boot == json.npos ? std::string_view{} : json.substr(boot, json.find('}', boot) - boot);
-            auto enabled = [&](const char* feature) {
-                const auto key = disabled.find(std::format("\"{}\"", feature));
-                if (key == disabled.npos) return true;
-                const auto colon = disabled.find(':', key);
-                if (colon == disabled.npos) return true;
-                const auto value = disabled.find_first_not_of(" \t\r\n", colon + 1);
-                return value == disabled.npos || !disabled.substr(value).starts_with("true");
+            auto flag = [&](std::string_view section, std::string_view name) {
+                const auto start = json.find(section);
+                if (start == json.npos) return false;
+                const auto object = json.substr(start, json.find('}', start) - start);
+                const auto key = object.find(std::format("\"{}\"", name));
+                if (key == object.npos) return false;
+                const auto colon = object.find(':', key);
+                if (colon == object.npos) return false;
+                const auto value = object.find_first_not_of(" \t\r\n", colon + 1);
+                return value != object.npos && (object.substr(value).starts_with("true") || object[value] == '1');
             };
+            auto enabled = [&](const char* name) { return !flag("\"Disable at Boot\"", name); };
             std::vector<D3D_SHADER_MACRO> macros{{"PSHADER", "1"}, {"DEFERRED", "1"}};
             auto feature = [&](const char* key, const char* define, const char* file) {
                 std::error_code ec;
@@ -86,10 +88,31 @@ namespace snan::viewer
             feature("PhysicalSky", "PHYSICAL_SKY", "PhysicalSky/Common.hlsli");
             feature("ExponentialHeightFog", "EXP_HEIGHT_FOG", "ExponentialHeightFog/ExponentialHeightFog.hlsli");
             // Older CS evaluates linear lighting dynamically in Color.hlsli.
-            feature("LinearLighting", "ENABLE_LL", "Common/ColorManagement.hlsli");
+            // CS 2.x can change its post-processing pipeline after startup. Compile
+            // the available conversions and let b5 select the active one per frame.
+            const std::string_view layout(shared->data(), shared->size());
+            if (layout.contains("TonemapOwnerPostProcessingFallback")) {
+                macros.push_back({"SNAN_TONEMAP_OWNER", "1"});
+                feature("Effects11", "EFFECTS11", "Features/Effects11.ini");
+                if (layout.contains("float ClumpShading;") && layout.contains("bool DisableTerrainVertexColors;"))
+                    feature("GrassLighting", "GRASS_LIGHTING", "GrassLighting/GrassLighting.hlsli");
+                if (enabled("LinearLighting") && enabled("PostProcessing")) {
+                    feature("", "ENABLE_LL", "Common/ColorManagement.hlsli");
+                    if (flag("\"Linear Lighting\"", "enableACEScg")) macros.push_back({"ENABLE_ACESCG", "1"});
+                }
+            } else {
+                feature("LinearLighting", "ENABLE_LL", "Common/ColorManagement.hlsli");
+                // RunGrass on 1.x separates baked occlusion from tint even
+                // without the newer clump lighting helpers.
+                if (layout.contains("bool DisableTerrainVertexColors;")) {
+                    const auto color = ReadFile(host / "Common/Color.hlsli");
+                    if (color && std::string_view(color->data(), color->size()).contains("float3 ColorToLinear("))
+                        macros.push_back({"SNAN_LEGACY_GRASS_TINT", "1"});
+                }
+            }
             feature("", "SNAN_COLOR_MANAGEMENT", "Common/ColorManagement.hlsli");
             feature("", "SNAN_PREEXPOSURE", "Common/PreExposure.hlsli");
-            if (std::string_view(shared->data(), shared->size()).contains("SSGISettings ssgiSettings"))
+            if (layout.contains("SSGISettings ssgiSettings"))
                 macros.push_back({"SNAN_SSGI", "1"});
             if (const auto frame = ReadFile(host / "Common/FrameBuffer.hlsli");
                 frame && std::string_view(frame->data(), frame->size()).contains("CameraView[1]"))

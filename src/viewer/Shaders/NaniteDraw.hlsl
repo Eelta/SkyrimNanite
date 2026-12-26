@@ -26,7 +26,9 @@
 #define NANITE_MATERIAL 0
 #endif
 
-#if NANITE_INDEXED
+#ifdef NANITE_RESOLVE
+StructuredBuffer<uint2>          SwSurvivors : register(t0);
+#elif NANITE_INDEXED
 StructuredBuffer<uint4>          Survivors   : register(t0);
 #else
 StructuredBuffer<uint2>          VisibleTris : register(t0);
@@ -35,10 +37,16 @@ StructuredBuffer<SnanGpuCluster> Clusters    : register(t1);
 StructuredBuffer<SnanGpuVertex>  Vertices    : register(t2);
 StructuredBuffer<uint>           Triangles   : register(t3);
 StructuredBuffer<NaniteInstance> Instances   : register(t4);
+#ifdef NANITE_RESOLVE
+StructuredBuffer<NaniteMaterial> Materials   : register(t16);
+StructuredBuffer<uint>           CellMask    : register(t17);
+StructuredBuffer<InstanceBounds> Bounds      : register(t18);
+#else
 StructuredBuffer<NaniteMaterial> Materials   : register(t5);
 ByteAddressBuffer                WorkState   : register(t6);
 StructuredBuffer<uint>           CellMask    : register(t7); // VS only, like the bounds
 StructuredBuffer<InstanceBounds> Bounds      : register(t8);
+#endif
 #include "NanitePlacement.hlsli"
 
 // Distant diffuse atlas (slice 0 = white fallback). A 1x1 white single-slice array is bound when none is set.
@@ -128,6 +136,11 @@ float2 CanopyLighting(NaniteInstance inst, uint packed, float density, bool isLe
                   clamp(1.0f - barkCover * 0.40f, 0.56f, 0.95f));
 }
 
+#ifdef NANITE_RESOLVE
+VSOut ResolveVertex(uint2 key, SnanGpuCluster c, uint localVertex)
+{
+    const uint instanceIndex = key.x;
+#else
 VSOut VSMain(uint vertexId : SV_VertexID)
 {
 #if NANITE_INDEXED
@@ -141,7 +154,7 @@ VSOut VSMain(uint vertexId : SV_VertexID)
     uint localTri = 0;
     uint corner = 0;
     [branch]
-    if (DebugMode == DEBUG_WIREFRAME)
+    if (DebugMode == DEBUG_WIREFRAME || DebugMode == DEBUG_TRIANGLES)
     {
         localTri = key / 3u;
         corner = key - localTri * 3u;
@@ -162,6 +175,7 @@ VSOut VSMain(uint vertexId : SV_VertexID)
     const uint packedTri = Triangles[c.triangleOffset + localTri];
     const uint localVertex = (packedTri >> (corner * 8)) & 0xFF;
 #endif
+#endif
     const SnanGpuVertex v = Vertices[c.vertexOffset + localVertex];
     const NaniteInstance inst = Instances[instanceIndex];
 
@@ -170,14 +184,7 @@ VSOut VSMain(uint vertexId : SV_VertexID)
 
     VSOut o;
     o.worldPos = TransformPoint(inst, v.pos);
-    o.position = mul(float4(o.worldPos, 1.0f), ViewProj);
-    // Beyond its own shadow range the game's copy of an object takes no shadow. Ours has the same shape
-    // and must win there: move its depth, and only that, a little closer.
-    [branch] if (GeometryOptions & 64u)
-    {
-        const float closer = 0.002f * (1.0f - smoothstep(24000.0f, 32000.0f, length(o.worldPos - CameraPos)));
-        o.position.z += mul(float4(CameraPos, 1.0f), ViewProj).z * closer / (1.0f - closer);
-    }
+    o.position = ObjectClip(o.worldPos);
     const float4 vertexColor = UnpackRgba8(v.colorRgba8);
     o.normal.xyz = normalize(TransformNormal(inst, DecodeOctahedralSnorm16(v.octNormal)));
     // A mesh may be shared with STATs. Only a TREE placement gets canopy lighting.
@@ -272,22 +279,6 @@ VSOut VSMain(uint vertexId : SV_VertexID)
 // ---------------------------------------------------------------------------
 // Debug palettes
 // ---------------------------------------------------------------------------
-uint HashU32(uint x)
-{
-    x ^= x >> 16;
-    x *= 0x7FEB352D;
-    x ^= x >> 15;
-    x *= 0x846CA68B;
-    x ^= x >> 16;
-    return x;
-}
-
-float3 HashColor(uint x)
-{
-    const uint h = HashU32(x);
-    return float3(h & 0xFF, (h >> 8) & 0xFF, (h >> 16) & 0xFF) / 255.0f * 0.8f + 0.2f;
-}
-
 // Google "Turbo" colormap, polynomial approximation.
 float3 Turbo(float t)
 {
@@ -554,7 +545,11 @@ float4 ReadSurface(uint slice, float2 uv, float2 dx, float2 dy, SamplerState sta
     return texel;
 }
 
+#ifdef NANITE_RESOLVE
+PSOut ShadeVisible(VSOut input, bool frontFace, VSOut neighborX, VSOut neighborY, float2 stepXY, uint3 visibleIds)
+#else
 PSOut PSMain(VSOut input, bool frontFace : SV_IsFrontFace)
+#endif
 {
     float3 n = normalize(input.normal.xyz);
     // On a two-sided leaf, both faces use the same authored canopy normal.
@@ -567,8 +562,13 @@ PSOut PSMain(VSOut input, bool frontFace : SV_IsFrontFace)
     const uint slice = input.mat.x & 0xffffu;
     const float leafDetail = treeLeaf ? NearDetailWeight(input.worldPos) : 0.f;
     const float footprint = treeLeaf ? ((MaterialOptions & 8u) != 0u ? 0.45f : 0.55f) : 1.0f;
+#ifdef NANITE_RESOLVE
+    const float2 dx = (neighborX.uv - input.uv) * stepXY.x;
+    const float2 dy = (neighborY.uv - input.uv) * stepXY.y;
+#else
     const float2 dx = ddx(input.uv);
     const float2 dy = ddy(input.uv);
+#endif
 #if defined(PHOTO_GATHER)
     const float grad = max(length(dx), length(dy));
     const uint stripe = (uint(input.position.x) + uint(input.position.y) * 7u) & 15u;
@@ -636,12 +636,23 @@ PSOut PSMain(VSOut input, bool frontFace : SV_IsFrontFace)
     // so neighboring bare, snowy and second-bank surfaces can share a pixel quad.
     // The game's snow layer binds the rock's own normal map: ledges fill, cracks stay bare.
     const float snowSlope = n.z * input.normal.w;
+#ifndef NANITE_RESOLVE
     const float snowSlopeWidth = fwidth(snowSlope);
     const float2 projDx = ddx(input.worldPos.xy);
     const float2 projDy = ddy(input.worldPos.xy);
+#endif
     [branch]
     if ((MaterialOptions & 1u) != 0u && asfloat(input.mat.w) != 0.0f)
     {
+#ifdef NANITE_RESOLVE
+        // Never mix unrelated surfaces from adjacent visibility pixels.
+        const float2 projDx = (neighborX.worldPos.xy - input.worldPos.xy) * stepXY.x;
+        const float2 projDy = (neighborY.worldPos.xy - input.worldPos.xy) * stepXY.y;
+        const float face = frontFace ? 1.f : -1.f;
+        const float sx = SurfaceNormal(neighborX, face * normalize(neighborX.normal.xyz), false, 0.f, dx, dy).z;
+        const float sy = SurfaceNormal(neighborY, face * normalize(neighborY.normal.xyz), false, 0.f, dx, dy).z;
+        const float snowSlopeWidth = abs(sx * neighborX.normal.w - snowSlope) + abs(sy * neighborY.normal.w - snowSlope);
+#endif
         // EncodeSnowMaterial marks a static's own material with a negative first value.
         // EncodeSnowProjection (older caches) folds the light/heavy class and the static's
         // slope restriction into one bias. Both project vertically.
@@ -688,8 +699,8 @@ PSOut PSMain(VSOut input, bool frontFace : SV_IsFrontFace)
 
     float3 windowEmission = float3(0.0f, 0.0f, 0.0f);
 #if !NANITE_ALPHA_TEST
-    const float2 glowDx = ddx(input.uv);
-    const float2 glowDy = ddy(input.uv);
+    const float2 glowDx = dx;
+    const float2 glowDy = dy;
     const uint glowPacked = input.mat.x >> 16u;
     const float3 emitRgb = EmittanceColors[input.mat.z >> 24u].rgb;
     [branch]
@@ -735,13 +746,25 @@ PSOut PSMain(VSOut input, bool frontFace : SV_IsFrontFace)
     return material;
 #else
 #if NANITE_LIT_MAIN
-    const float3 color = ShadeLit(albedo.rgb, n, input.worldPos, input.canopy.x, input.canopy.y, treeLeaf, windowEmission, highlight);
+    float3 color = ShadeLit(albedo.rgb, n, input.worldPos, input.canopy.x, input.canopy.y, treeLeaf, windowEmission, highlight);
+#ifdef NANITE_RESOLVE
+    if (DebugMode == DEBUG_TRIANGLES)
+        color = TriangleColor(visibleIds, dot(n, SunDir));
+    else if (DebugMode == DEBUG_CLUSTER_ID)
+        color = HashColor(visibleIds.y * 2654435761u + visibleIds.x) * (0.55f + 0.45f * saturate(dot(n, SunDir)));
+#endif
 #else
     const uint lodLevel = input.ids.w & 0xFF;
     float3 color = float3(0.0f, 0.0f, 0.0f);
     [branch]
     switch (DebugMode)
     {
+    case DEBUG_TRIANGLES:
+        color = TriangleColor(input.ids.xyz, dot(n, SunDir));
+        break;
+    case DEBUG_RASTER:
+        color = float3(0.06f, 0.32f, 0.82f) * (0.65f + 0.35f * saturate(dot(n, SunDir)));
+        break;
     case DEBUG_CLUSTER_ID:
         color = HashColor(input.ids.y * 2654435761u + input.ids.x) * (0.55f + 0.45f * saturate(dot(n, SunDir)));
         break;

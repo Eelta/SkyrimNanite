@@ -420,6 +420,8 @@ viewer::ExternalRenderParams NaniteRuntimeBackend::MakeRenderParams(const Skyrim
     if (!reflection) p.grassLeaving = f.grassLeaving;
 
     p.enableHiZ = f.settings.enableHiZ;
+    p.softwareRaster = f.settings.softwareRaster;
+    p.forceSm5Raster = f.settings.forceSm5Raster;
     p.enableBackfaceCone = true;
     p.errorThresholdPx = f.settings.errorThresholdPx;
     p.distantRenderScale = f.settings.distantRenderScale;

@@ -3407,6 +3407,359 @@ namespace
     }
 }
 
+TEST_CASE("Hybrid D32 coverage, HW cutouts and phase-two software disocclusion", "[stage1][gpu][sw-raster]")
+{
+    const bool forceSm5 = GENERATE(true, false);
+    CAPTURE(forceSm5);
+    constexpr UINT w = 481, h = 271;
+    const auto camera = MakeCamera({0, -1000, 0}, {0, 1, 0});
+    bool debug{};
+    auto renderer = MakeStreamingRenderer(w, h, 0, debug);
+    Scene scene;
+    auto quad = [&](float half, unsigned flags, float red, float green) {
+        auto& asset = scene.assets.emplace_back();
+        auto& m = asset.materials.emplace_back();
+        m.flags = flags;
+        m.baseColor[0] = red;
+        m.baseColor[1] = green;
+        m.baseColor[2] = 0.15f;
+        m.baseColor[3] = 1.f;
+        AddRefinementQuad(asset, 0, 0, half, half * 1.42f, -1, FLT_MAX);
+        for (auto& v : asset.vertices) v.octNormal = EncodeOctahedralSnorm16(0.f, -1.f, 0.f);
+    };
+    quad(48.f, 0, 1.f, 0.1f);
+    quad(200.f, kMaterialFlagDoubleSided, 0.1f, 0.1f);
+    quad(16.f, kMaterialFlagDoubleSided | kMaterialFlagAlphaTest, 0.1f, 1.f);
+    // Shared edges and a half-pixel center at an odd resolution. The cutout
+    // covers a portion of the software quad and a second copy lies behind it.
+    scene.instances.push_back(PlaceInstance(0, 0, 0, 0, 0, 1));
+    scene.instances.push_back(PlaceInstance(1, 0, 500, 0, 0, 1));
+    scene.instances.push_back(PlaceInstance(2, 24, -50, 0, 0, 1));
+    scene.instances.push_back(PlaceInstance(0, 0, 250, 0, 0, 0.25f));
+    std::string error;
+    REQUIRE(UploadScene(*renderer, scene, &error));
+    std::vector<float> referenceZ, actualZ;
+    std::vector<std::uint32_t> reference, actual;
+    RenderSettings settings;
+    settings.enableHiZ = false;
+    REQUIRE(RenderAndRead(*renderer, camera, settings).DrawnClusters() == 4);
+    REQUIRE(renderer->ReadbackDepth(referenceZ));
+    REQUIRE(renderer->ReadbackColorRgba8(reference));
+    settings.softwareRaster = true;
+    settings.forceSm5Raster = forceSm5;
+    const auto mixed = RenderAndRead(*renderer, camera, settings);
+    if (forceSm5) REQUIRE_FALSE(renderer->UsingNvapiRaster());
+    else if (GetEnvironmentVariableW(L"SNAN_REQUIRE_NVAPI", nullptr, 0)) REQUIRE(renderer->UsingNvapiRaster());
+    REQUIRE(mixed.raw[kStatSoftwareClusters] == 2);
+    REQUIRE(mixed.raw[kStatSoftwareTriangles] == 4);
+    REQUIRE(mixed.VisibleTriangles() == 8);
+    auto compare = [&] {
+        REQUIRE(renderer->ReadbackDepth(actualZ));
+        REQUIRE(renderer->ReadbackColorRgba8(actual));
+        CHECK(ImageMismatch(reference, actual, 1) == 0.);
+        double maxDepthError = 0.;
+        for (std::size_t i = 0; i < actualZ.size(); ++i)
+            maxDepthError = std::max(maxDepthError, std::abs(double(actualZ[i]) - referenceZ[i]));
+        CHECK(maxDepthError < 1e-7);
+    };
+    compare();
+    settings.enableHiZ = true;
+    const auto occluded = RenderAndRead(*renderer, camera, settings, 3);
+    CHECK(occluded.raw[kStatSoftwareClusters] == 1);
+    compare();
+    // Force previous-frame offscreen deferrals. All visible SW fragments
+    // now come from phase two and must still participate in the same resolve.
+    RenderAndRead(*renderer, MakeCamera({0, -1000, 0}, {0, -1, 0}), settings);
+    const auto rescued = RenderAndRead(*renderer, camera, settings);
+    CHECK(rescued.Phase2RescuedClusters() > 0);
+    CHECK(rescued.raw[kStatSoftwareClusters] > 0);
+    compare();
+    settings.enableHiZ = false;
+    settings.debugMode = DebugMode::Triangles;
+    settings.softwareRaster = false;
+    RenderAndRead(*renderer, camera, settings);
+    REQUIRE(renderer->ReadbackColorRgba8(reference));
+    REQUIRE(std::set<std::uint32_t>(reference.begin(), reference.end()).size() >= 5);
+    settings.softwareRaster = true;
+    REQUIRE(RenderAndRead(*renderer, camera, settings).raw[kStatSoftwareClusters] == 2);
+    REQUIRE(renderer->ReadbackColorRgba8(actual));
+    CHECK(ImageMismatch(reference, actual, 1) == 0.);
+    settings.reverseZ = false;
+    CHECK(RenderAndRead(*renderer, camera, settings).raw[kStatSoftwareClusters] == 0);
+    CheckNoDebugMessages(*renderer, debug);
+}
+
+TEST_CASE("Perspective gradients select the same atlas mip on a tilted quad", "[stage1][gpu][sw-raster][materials]")
+{
+    auto r = MakeRenderer(321, 189);
+    Scene scene;
+    auto& asset = scene.assets.emplace_back();
+    asset.materials.emplace_back().flags = kMaterialFlagDoubleSided;
+    AddRefinementQuad(asset, 0, 0, 70, 100, -1, FLT_MAX);
+    for (unsigned i = 0; i < 4; ++i) {
+        auto& v = asset.vertices[i];
+        v.uvHalf = PackHalf2(i & 1u ? 1.f : 0.f, i & 2u ? 1.f : 0.f);
+        v.octNormal = EncodeOctahedralSnorm16(0.f, -1.f, 0.f);
+        v.octTangent = EncodeOctahedralSnorm16(1.f, 0.f, 0.f);
+    }
+    scene.instances.push_back(PlaceInstance(0, 0, 0, 0, 0.62f, 1.f));
+    scene.assetDiffuseSlices = {{1}};
+    std::string error;
+    REQUIRE(UploadScene(*r, scene, &error));
+
+    // Give every level a distinct color. A derivative crossing a visibility
+    // edge would read a completely different level at the silhouette.
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = desc.Height = 64;
+    desc.MipLevels = 7;
+    desc.ArraySize = 2;
+    desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    std::vector<std::uint32_t> data[7];
+    D3D11_SUBRESOURCE_DATA initial[14]{};
+    for (unsigned mip = 0; mip < 7; ++mip) {
+        const auto size = 64u >> mip;
+        data[mip].assign(size * size, 0xff000000u | (mip * 40u) | ((6u - mip) * 40u << 8));
+        initial[mip] = initial[7 + mip] = {data[mip].data(), size * 4, 0};
+    }
+    ComPtr<ID3D11Texture2D> tex;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    REQUIRE(SUCCEEDED(r->Device()->CreateTexture2D(&desc, initial, &tex)));
+    REQUIRE(SUCCEEDED(r->Device()->CreateShaderResourceView(tex.Get(), nullptr, &srv)));
+    r->SetDiffuseAtlas(srv.Get());
+    const auto camera = MakeCamera({0, -1000, 0}, {0, 1, 0});
+    RenderSettings settings;
+    settings.enableHiZ = false;
+    std::vector<float> hwZ, swZ;
+    std::vector<std::uint32_t> hw, sw;
+    REQUIRE(RenderAndRead(*r, camera, settings).VisibleTriangles() == 2);
+    REQUIRE(r->ReadbackColorRgba8(hw));
+    REQUIRE(r->ReadbackDepth(hwZ));
+    settings.softwareRaster = true;
+    REQUIRE(RenderAndRead(*r, camera, settings).raw[kStatSoftwareTriangles] == 2);
+    REQUIRE(r->ReadbackColorRgba8(sw));
+    REQUIRE(r->ReadbackDepth(swZ));
+    CHECK(ImageMismatch(hw, sw, 2) == 0.);
+    REQUIRE(std::count_if(hwZ.begin(), hwZ.end(), [](float z) { return z > 0; }) > 300);
+    double worst = 0;
+    for (std::size_t i = 0; i < hwZ.size(); ++i)
+        worst = std::max(worst, std::abs(double(hwZ[i]) - swZ[i]));
+    CHECK(worst < 5e-7);
+
+    // Same tilted geometry, tiny projected size, but now straddling the
+    // near plane. Clip it in fixed function instead of clamping vertices.
+    scene.instances[0] = PlaceInstance(0, 0, -990, 0, 0.62f, 0.01f);
+    REQUIRE(UploadScene(*r, scene, &error));
+    const auto clipped = RenderAndRead(*r, camera, settings);
+    CHECK(clipped.DrawnClusters() == 1);
+    CHECK(clipped.raw[kStatSoftwareClusters] == 0);
+}
+
+TEST_CASE("Cooked Tamriel meshes resolve into borrowed color, normal and depth targets", "[stage2][gpu][sw-raster][external][corpus]")
+{
+    namespace fs = std::filesystem;
+    const auto meshes = fs::path(PROJECT_ROOT) / "out/build/stage2_pipeline/tamriel_cache/meshes";
+    if (!fs::is_directory(meshes)) SKIP("Cooked Tamriel cache not present");
+    Scene scene;
+    std::set<fs::path> files;
+    for (const auto& file : fs::directory_iterator(meshes))
+        if (file.path().extension() == ".snan") files.insert(file.path());
+    for (const auto& file : files) {
+        SnanAsset asset;
+        if (!LoadSnanFile(file, asset) || asset.clusters.empty() || asset.boundingSphere[3] <= 0) continue;
+        const auto i = static_cast<unsigned>(scene.assets.size());
+        const auto& center = asset.boundingSphere;
+        const float scale = 48.f / center[3];
+        scene.instances.push_back(PlaceInstance(i, (float(i%16)-7.5f)*132.f - center[0]*scale, -center[1]*scale,
+            (float(i/16)-3.5f)*132.f - center[2]*scale, 0, scale));
+        scene.assets.emplace_back(std::move(asset));
+        if (scene.assets.size() == 128) break;
+    }
+    REQUIRE(scene.assets.size() == 128);
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
+    UINT flags = D3D11_CREATE_DEVICE_DEBUG;
+    REQUIRE(SUCCEEDED(CreateStandaloneDevice(flags, &dev, &ctx)));
+    constexpr UINT w = 640, h = 320;
+    auto color = MakeColorTarget(dev.Get(), w, h, DXGI_FORMAT_R8G8B8A8_UNORM);
+    auto normal = MakeColorTarget(dev.Get(), w, h, DXGI_FORMAT_R8G8B8A8_UNORM);
+    auto depth = MakeDepthTarget(dev.Get(), w, h);
+    D3D11NaniteRenderer renderer;
+    RendererConfig cfg;
+    cfg.width = w;
+    cfg.height = h;
+    std::string err;
+    REQUIRE(renderer.InitializeExternal(dev.Get(), ctx.Get(), cfg, StandaloneShaders(SNAN_SHADER_DIR), &err));
+    REQUIRE(UploadScene(renderer, scene, &err));
+    ExternalRenderParams p;
+    p.rtWidth = w;
+    p.rtHeight = h;
+    p.viewport = {0, 0, float(w), float(h), 0, 1};
+    const auto view = XMMatrixLookToRH(XMVectorZero(), XMVectorSet(0,1,0,0), XMVectorSet(0,0,1,0));
+    const auto proj = XMMatrixPerspectiveFovRH(XM_PI / 3.f, 2.f, 10.f, 100000.f);
+    p.cameraWorldPos = p.posAdjust = p.prevPosAdjust = {0, -1000, 0};
+    p.view = Store(view);
+    p.viewProj = p.viewProjUnjittered = p.prevViewProj = p.prevViewProjUnjittered = Store(view * proj);
+    p.projY = XMVectorGetY(proj.r[1]);
+    p.zNear = 10;
+    p.zFar = 100000;
+    p.skyAmbient = {0.7f, 0.7f, 0.7f};
+    p.groundAmbient = {0.3f, 0.3f, 0.3f};
+    p.mainRTV = color.rtv.Get();
+    p.normalRTV = normal.rtv.Get();
+    p.skyrimDSV = depth.dsv.Get();
+    p.skyrimDepthSRV = depth.srv.Get();
+    p.sceneDepthHiZ = true;
+    auto capture = [&](bool software, std::vector<float>& z, std::vector<std::uint32_t>& normals) {
+        renderer.InvalidateHiZHistory();
+        const float zero[4]{};
+        ctx->ClearRenderTargetView(color.rtv.Get(), zero);
+        ctx->ClearRenderTargetView(normal.rtv.Get(), zero);
+        ctx->ClearDepthStencilView(depth.dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.f, 0);
+        p.softwareRaster = software;
+        REQUIRE(renderer.RenderIntoExternalTargets(p));
+        auto stats = renderer.ReadbackLastFrameStats();
+        REQUIRE(stats.valid);
+        REQUIRE(stats.OverflowFlags() == 0);
+        if (software) REQUIRE(stats.raw[kStatSoftwareClusters] > 50);
+        REQUIRE(renderer.ReadbackDepth(z));
+        normals = ReadTexels32(dev.Get(), ctx.Get(), normal.tex.Get());
+        return ReadTexels32(dev.Get(), ctx.Get(), color.tex.Get());
+    };
+    std::vector<float> hwZ, swZ;
+    std::vector<std::uint32_t> hwN, swN;
+    const auto hw = capture(false, hwZ, hwN);
+    p.forceSm5Raster = true;
+    const auto sw = capture(true, swZ, swN);
+    REQUIRE_FALSE(renderer.UsingNvapiRaster());
+    p.forceSm5Raster = false;
+    std::vector<float> autoZ;
+    std::vector<std::uint32_t> autoN;
+    const auto automatic = capture(true, autoZ, autoN);
+    CHECK(autoZ == swZ);
+    CHECK(automatic == sw);
+    CHECK(autoN == swN);
+    std::size_t covered = 0, different = 0;
+    double depthError = 0;
+    for (std::size_t i = 0; i < hwZ.size(); ++i) {
+        covered += hwZ[i] > 0;
+        different += (hwZ[i] > 0) != (swZ[i] > 0);
+        if (hwZ[i] > 0 && swZ[i] > 0) depthError += std::abs(double(hwZ[i]) - swZ[i]);
+    }
+    REQUIRE(covered > 1000);
+    const double rgbDiff = ImageMismatch(hw, sw) * double(hw.size()) / double(covered);
+    const double normalDiff = ImageMismatch(hwN, swN) * double(hw.size()) / double(covered);
+    std::printf("[sw corpus] %zu covered, %zu coverage differences, mean depth %.9g, RGB >3 %.5f%%, normals >3 %.5f%%\n",
+                covered, different, depthError / double(covered), rgbDiff * 100., normalDiff * 100.);
+    CHECK(different * 1000 < covered);
+    CHECK(depthError / double(covered) < 1e-6);
+    CHECK(rgbDiff < 0.01);
+    CHECK(normalDiff < 0.01);
+    CheckNoDebugMessages(renderer, flags != 0);
+}
+
+TEST_CASE("Dense subpixel grid covers the same samples across both DAG cuts", "[stage1][gpu][sw-raster][perf]")
+{
+    D3D11NaniteRenderer renderer;
+    RendererConfig cfg;
+    cfg.width = 1920;
+    cfg.height = 1080;
+    cfg.compactWorkBuffers = true;
+    cfg.compactIndexWindows = 4;
+    cfg.visibleTriangleCapacity = 4u << 20;
+    std::string error;
+    REQUIRE(renderer.Initialize(cfg, &error));
+    const auto scene = BuildMicroTriangleScene();
+    REQUIRE(UploadScene(renderer, scene, &error));
+    const auto camera = CameraFromScene(scene);
+    RenderSettings settings;
+    for (float threshold : {2.f, 1.f}) {
+        CAPTURE(threshold);
+        settings.errorThresholdPx = threshold;
+        std::vector<float> hwZ, swZ;
+        std::vector<std::uint32_t> hw, sw;
+        settings.softwareRaster = false;
+        const auto baseline = RenderAndRead(renderer, camera, settings, 3);
+        const auto hwTime = renderer.ReadbackLastFrameTimings();
+        REQUIRE(renderer.ReadbackDepth(hwZ));
+        REQUIRE(renderer.ReadbackColorRgba8(hw));
+        settings.softwareRaster = true;
+        settings.forceSm5Raster = true;
+        const auto hybrid = RenderAndRead(renderer, camera, settings, 3);
+        REQUIRE_FALSE(renderer.UsingNvapiRaster());
+        const auto dispatches = renderer.ComputeDispatchesLastFrame();
+        const auto swTime = renderer.ReadbackLastFrameTimings();
+        REQUIRE(renderer.ReadbackDepth(swZ));
+        REQUIRE(renderer.ReadbackColorRgba8(sw));
+        REQUIRE(baseline.OverflowFlags() == 0);
+        REQUIRE(hybrid.OverflowFlags() == 0);
+        REQUIRE(hybrid.raw[kStatSoftwareTriangles] == baseline.VisibleTriangles());
+        REQUIRE(hybrid.raw[kStatSoftwareClusters] > 32768);
+        settings.forceSm5Raster = false;
+        const auto automatic = RenderAndRead(renderer, camera, settings, 3);
+        REQUIRE(automatic.OverflowFlags() == 0);
+        REQUIRE(automatic.raw[kStatSoftwareTriangles] == hybrid.raw[kStatSoftwareTriangles]);
+        if (GetEnvironmentVariableW(L"SNAN_REQUIRE_NVAPI", nullptr, 0)) REQUIRE(renderer.UsingNvapiRaster());
+        CHECK(renderer.ComputeDispatchesLastFrame() + unsigned(renderer.UsingNvapiRaster()) == dispatches);
+        std::vector<float> autoZ;
+        std::vector<std::uint32_t> autoColor;
+        REQUIRE(renderer.ReadbackDepth(autoZ));
+        REQUIRE(renderer.ReadbackColorRgba8(autoColor));
+        CHECK(autoZ == swZ);
+        CHECK(autoColor == sw);
+        REQUIRE(baseline.VisibleTriangles() > (threshold == 1.f ? 3000000u : 1000000u));
+        std::size_t covered = 0, coverageError = 0;
+        double worst = 0;
+        for (std::size_t i = 0; i < hwZ.size(); ++i) {
+            covered += hwZ[i] != 0;
+            coverageError += (hwZ[i] == 0) != (swZ[i] == 0);
+            worst = std::max(worst, std::abs(double(hwZ[i]) - swZ[i]));
+        }
+        const double mismatch = ImageMismatch(hw, sw, 1);
+        std::printf("[micro] %.1f px, %u triangles, %zu covered, %zu coverage differences, max depth %.9g, "
+                    "RGB >1 %.6f%%, last frame HW %.3f / hybrid %.3f ms\n",
+            threshold, baseline.VisibleTriangles(), covered, coverageError, worst, mismatch*100., hwTime.totalMs, swTime.totalMs);
+        CHECK(covered > hwZ.size() * 99 / 100);
+        CHECK(coverageError == 0);
+        CHECK(worst < 1e-7);
+        CHECK(mismatch == 0.);
+    }
+}
+
+TEST_CASE("Equal-depth software ties use stable instance identity", "[stage1][gpu][sw-raster]")
+{
+    auto renderer = MakeRenderer(319, 179, false);
+    Scene scene;
+    for (unsigned i = 0; i < 2; ++i) {
+        auto& asset = scene.assets.emplace_back();
+        auto& m = asset.materials.emplace_back();
+        m.flags = kMaterialFlagDoubleSided;
+        m.baseColor[0] = i ? 0.f : 1.f;
+        m.baseColor[1] = i ? 1.f : 0.f;
+        AddRefinementQuad(asset, 0, 0, 64, 91, -1, FLT_MAX, true);
+    }
+    for (unsigned i = 0; i < 257; ++i)
+        scene.instances.push_back(PlaceInstance(i % 2, 0, 0, 0, 0, 1));
+    std::string error;
+    REQUIRE(UploadScene(*renderer, scene, &error));
+    RenderSettings settings;
+    settings.softwareRaster = true;
+    settings.enableHiZ = false;
+    std::vector<std::uint32_t> reference;
+    for (int i = 0; i < 12; ++i) {
+        settings.forceSm5Raster = i == 0;
+        auto stats = RenderAndRead(*renderer, MakeCamera({0, -1000, 0}, {0, 1, 0}), settings);
+        REQUIRE(stats.raw[kStatSoftwareClusters] == 257);
+        std::vector<std::uint32_t> pixels;
+        REQUIRE(renderer->ReadbackColorRgba8(pixels));
+        const auto center = pixels[pixels.size()/2];
+        CHECK((center & 255u) > ((center >> 8) & 255u));
+        if (i == 0) reference = pixels;
+        CHECK(pixels == reference);
+    }
+}
+
 TEST_CASE("Stage2d: a hidden coarse cluster can refine beyond an occluder", "[stage2d][gpu][streaming][refine-edge]")
 {
     const bool reverse = GENERATE(false, true);
@@ -5071,6 +5424,22 @@ TEST_CASE("ReloadShaders atomically recompiles and rolls back on compile error",
     const auto afterRecovery = draw();
     CHECK(ImageMismatch(afterRecovery, baseline, 0) == 0.0);
 
+    // An unavailable optional extension must not spoil startup or reload.
+    // On supported GPUs the restored header must re-enable single pass.
+    p.softwareRaster = true;
+    p.forceSm5Raster = true;
+    const auto portable = draw();
+    CHECK_FALSE(renderer.UsingNvapiRaster());
+    p.forceSm5Raster = false;
+    REQUIRE(fs::remove(tempDir / "NvAtomic64.hlsli"));
+    REQUIRE(renderer.ReloadShaders(&err));
+    CHECK(draw() == portable);
+    CHECK_FALSE(renderer.UsingNvapiRaster());
+    fs::copy_file(srcDir / "NvAtomic64.hlsli", tempDir / "NvAtomic64.hlsli");
+    REQUIRE(renderer.ReloadShaders(&err));
+    CHECK(draw() == portable);
+    if (GetEnvironmentVariableW(L"SNAN_REQUIRE_NVAPI", nullptr, 0)) REQUIRE(renderer.UsingNvapiRaster());
+
     if (flags) CHECK(renderer.DrainDebugMessages().empty());
     renderer.Shutdown();
     ctx->ClearState();
@@ -6481,13 +6850,56 @@ TEST_CASE("Compile the installed Community Shaders resolve", "[.][community-ligh
     wchar_t host[32768]{};
     const auto n = GetEnvironmentVariableW(L"SNAN_TEST_HOST_SHADERS", host, 32768);
     REQUIRE((n > 0 && n < 32768));
+    namespace fs = std::filesystem;
+    const auto shaders = fs::path(PROJECT_ROOT) / "src/viewer/Shaders";
+    TempDir dir("snan_community");
+    const auto plugin = dir.path / "SkyrimNanite";
+    const auto settings = dir.path / "CommunityShaders/SettingsUser.json";
+    fs::create_directories(settings.parent_path());
+    fs::create_directories(plugin / "Shaders");
+    fs::copy_file(shaders / "NativeSurface.hlsli", plugin / "Shaders/NativeSurface.hlsli");
+
     auto renderer = MakeRenderer(64, 64);
     std::string error;
-    const auto plugin = std::filesystem::path(PROJECT_ROOT) / "src/viewer";
-    const bool loaded = renderer->LoadNativeLighting(plugin, host, &error);
-    INFO(error);
-    REQUIRE(loaded);
-    CHECK(renderer->NativeLightingLoaded());
+    auto check = [&](const char* config, const char* contract) {
+        INFO(config);
+        std::ofstream(settings) << config;
+        // Assert the permutation too. An ignored user setting could otherwise
+        // compile the exact same shader twice and still pass both checks.
+        std::ofstream(plugin / "Shaders/CommunityLighting.hlsl") << contract << '\n'
+            << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
+        const bool loaded = renderer->LoadNativeLighting(plugin, host, &error);
+        INFO(error);
+        REQUIRE(loaded);
+        CHECK(renderer->NativeLightingLoaded());
+    };
+    // 1.x reads its LL switch at runtime. 2.x also has compile-time permutations.
+    if (fs::exists(fs::path(host) / "Common/ColorManagement.hlsli")) {
+        check(R"({"General":{"Post Processing Mode":"PostProcessing"}})", R"(
+#if !defined(ENABLE_LL) || defined(ENABLE_ACESCG)
+#error Expected linear sRGB
+#endif)");
+        check(R"({"Disable at Boot":{"LinearLighting":true}})", R"(
+#if defined(ENABLE_LL) || defined(ENABLE_ACESCG)
+#error Expected gamma lighting
+#endif)");
+        if (fs::exists(fs::path(host) / "Features/Effects11.ini")) {
+            check(R"({"Linear Lighting":{"enableACEScg":1}})", R"(
+#if !defined(SNAN_TONEMAP_OWNER) || !defined(ENABLE_ACESCG) || !defined(EFFECTS11) || !defined(GRASS_LIGHTING)
+#error Expected selectable pipeline with wide gamut
+#endif)");
+            check(R"({"Disable at Boot":{"PostProcessing":true,"PhysicalSky":true,"ExponentialHeightFog":true,
+                                         "GrassLighting":true,"Effects11":true}})", R"(
+#if defined(ENABLE_LL) || defined(PHYSICAL_SKY) || defined(EXP_HEIGHT_FOG) || defined(GRASS_LIGHTING) || defined(EFFECTS11)
+#error Disabled host features must not be compiled
+#endif)");
+        }
+    } else {
+        check("{}", R"(
+#if !defined(SNAN_LEGACY_GRASS_TINT) || defined(GRASS_LIGHTING) || defined(ENABLE_LL)
+#error Expected 1.x grass tint with runtime linear lighting and no 2.x clump helpers
+#endif)");
+    }
     CHECK_FALSE(renderer->LoadNativeLighting(plugin, plugin / "missing", &error));
     CHECK_FALSE(renderer->NativeLightingLoaded());
 }

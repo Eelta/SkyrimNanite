@@ -1099,7 +1099,7 @@ void ClearLiveNativeRefs() {
     runtime.liveNativeLastCount = static_cast<std::size_t>(-1);
 }
 
-// Collect outside-5x5 REFR FormIDs that native Skyrim currently draws in 3D
+// Collect REFR FormIDs that native Skyrim currently draws in 3D
 // (uLargeRefLODGridSize Large References in skyCell/largeRefData and IsFullLOD
 // persistent refs) so SkyrimNanite hides only those exact instances while native
 // owns them, eliminating doubled/BOS-mismatched meshes like 8-sail windmills.
@@ -1130,7 +1130,7 @@ void UpdateLiveNativeRefs(RE::TESWorldSpace* world, RE::GridCellArray& grid, con
         handoffLive.assign(handoff->retained.begin(), handoff->retained.end());
 
     std::size_t skyHits{}, largeRefHits{}, persistentHits{}, fading{};
-    auto record = [&](RE::TESObjectREFR& ref, std::size_t& bucket) {
+    auto record = [&](RE::TESObjectREFR& ref, std::size_t& bucket, bool fullLod = false) {
         if (!HasLiveVisible3D(ref))
             return;
         const std::uint32_t fid = ref.GetFormID();
@@ -1138,7 +1138,8 @@ void UpdateLiveNativeRefs(RE::TESWorldSpace* world, RE::GridCellArray& grid, con
             return;
         // A new model is dithered in for about a second and shows what is behind it. Leave ours up until
         // then. Once handed over, a later fade with distance does not bring ours back.
-        if (RE::NiPointer<RE::NiAVObject> model(ref.Get3D()); model && StillFadingIn(*model) &&
+        // FullLOD trees can sway through the static copy even during the initial fade.
+        if (RE::NiPointer<RE::NiAVObject> model(ref.Get3D()); !fullLod && model && StillFadingIn(*model) &&
             !std::ranges::binary_search(runtime.liveNativeFormIds, fid)) {
             ++fading;
             return;
@@ -1198,19 +1199,18 @@ void UpdateLiveNativeRefs(RE::TESWorldSpace* world, RE::GridCellArray& grid, con
         }
     }
 
-    // 3. SWLD Persistent (0x400) / IsFullLOD (0x10000) candidates outside realCells.
+    // 3. Probe SWLD FullLOD references anywhere in the worldspace, including during cell handoff.
+    // Ordinary persistent references only need probing just outside the attached grid.
     const auto candidates = runtime.backend->GetPersistentRefCandidates();
     for (const auto& cand : candidates) {
-        if (!runtime.realCells.IsVisible(cand.cellX, cand.cellY))
-            continue;
         if (!cand.isFullLod) {
-            if (!curCenter) continue;
+            if (!curCenter || !runtime.realCells.IsVisible(cand.cellX, cand.cellY)) continue;
             if (std::max(std::abs(static_cast<int>(cand.cellX) - curCenter->first),
                          std::abs(static_cast<int>(cand.cellY) - curCenter->second)) > scanR + 1)
                 continue;
         }
         if (auto* ref = RE::TESForm::LookupByID<RE::TESObjectREFR>(cand.formId))
-            record(*ref, persistentHits);
+            record(*ref, persistentHits, cand.isFullLod != 0);
     }
 
     auto dedupe = [](std::vector<std::uint32_t>& v) {
@@ -4115,11 +4115,14 @@ void ShadeNativeSun(const ShadowCamera& camera, bool ground) {
         for (int i = 0; i < 2; ++i) view.loadedOrigin[i] = static_cast<int>(std::floor((i ? eye.y : eye.x) / 4096.f)) - 4;
         for (unsigned i = 0; i < grid->length * grid->length; ++i) {
             auto* cell = grid->cells[i];
-            if (!cell || !cell->IsAttached()) continue;
-            const auto* at = cell->GetCoordinates();
-            if (!at) continue;
-            const int x = at->cellX - view.loadedOrigin[0], y = at->cellY - view.loadedOrigin[1];
-            if (x >= 0 && x < 8 && y >= 0 && y < 8) view.loadedCells[y >> 2] |= 1u << ((y & 3) * 8 + x);
+            if (!cell) continue;
+            // This pass precedes UpdateCells. Take the same locked snapshot
+            // here, independent of photo overrides and the grass handoff.
+            auto& data = cell->GetRuntimeData();
+            RE::BSSpinLockGuard lock(data.spinLock);
+            if (!cell->IsAttached() || data.worldSpace != world || !data.loadedData) continue;
+            if (const auto* at = cell->GetCoordinates())
+                view.MarkAttachedCell(at->cellX, at->cellY, data.loadedData->refsFullyLoaded);
         }
     }
     lastFrame = runtime.frameNumber;

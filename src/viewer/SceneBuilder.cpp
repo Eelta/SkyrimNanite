@@ -1840,6 +1840,61 @@ namespace snan::viewer
         return s;
     }
 
+    Scene BuildMicroTriangleScene()
+    {
+        // One sheet of abutting tiles. At 1080p the fine cut has roughly
+        // 0.57 px^2 per triangle, with no occlusion or material overdraw.
+        Scene scene;
+        scene.name = "Micro triangles (256 x 144 tiles)";
+        scene.cameraPosition = {0.f, -935.f, 0.f};
+        scene.cameraTarget = {0.f, 0.f, 0.f};
+        auto& asset = scene.assets.emplace_back();
+        asset.materials.emplace_back();
+        for (unsigned level = 0; level < 2; ++level) {
+            const unsigned side = level ? 4 : 7;
+            auto& group = asset.groups.emplace_back();
+            group.clusterOffset = level;
+            group.clusterCount = 1;
+            group.depth = level;
+            group.radius = 5.5f;
+            group.error = level ? FLT_MAX : 1.65f;
+            auto& c = asset.clusters.emplace_back();
+            c.parentGroup = level;
+            c.refinedGroup = level ? 0 : -1;
+            c.radius = group.radius;
+            c.aabbMin[0] = c.aabbMin[2] = -3.75f;
+            c.aabbMax[0] = c.aabbMax[2] = 3.75f;
+            c.vertexOffset = static_cast<unsigned>(asset.vertices.size());
+            c.triangleOffset = static_cast<unsigned>(asset.packedTriangles.size());
+            c.packedMeta = PackClusterMeta(0, static_cast<std::uint8_t>(level), 0);
+            c.packedCounts = PackClusterCounts(static_cast<std::uint16_t>((side+1)*(side+1)),
+                                              static_cast<std::uint16_t>(2*side*side));
+            c.packedCone = PackConeSnorm8(0, 0, 0, 127);
+            for (unsigned y = 0; y <= side; ++y) {
+                for (unsigned x = 0; x <= side; ++x) {
+                    const float u = float(x) / float(side), v = float(y) / float(side);
+                    auto& vertex = asset.vertices.emplace_back();
+                    vertex.pos[0] = 7.5f * (u - 0.5f);
+                    vertex.pos[2] = 7.5f * (v - 0.5f);
+                    vertex.uvHalf = PackHalf2(u, v);
+                    vertex.octNormal = EncodeOctahedralSnorm16(0.f, -1.f, 0.f);
+                    vertex.octTangent = EncodeOctahedralSnorm16(1.f, 0.f, 0.f);
+                    vertex.colorRgba8 = 0xff806040u + unsigned(150.f*u) + (unsigned(120.f*v) << 8);
+                    if (x == side || y == side) continue;
+                    const auto a = static_cast<std::uint8_t>(y * (side+1) + x);
+                    const auto b = static_cast<std::uint8_t>(a + side + 1);
+                    asset.packedTriangles.push_back(PackTriangle(a, std::uint8_t(a+1), b));
+                    asset.packedTriangles.push_back(PackTriangle(std::uint8_t(a+1), std::uint8_t(b+1), b));
+                }
+            }
+        }
+        for (int y = 0; y < 144; ++y)
+            for (int x = 0; x < 256; ++x)
+                scene.instances.emplace_back().world = MakeInstanceTransform(
+                    7.5f * (float(x)-127.5f), 0.f, 7.5f * (float(y)-71.5f), 0.f, 1.f);
+        return scene;
+    }
+
     Scene BuildOcclusionWallScene()
     {
         Scene s;

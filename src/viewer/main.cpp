@@ -19,6 +19,7 @@
 #include "viewer/BenchmarkSamples.h"
 #include "viewer/D3D11NaniteRenderer.h"
 #include "viewer/SceneBuilder.h"
+#include "viewer/StandaloneD3D11.h"
 
 #include <imgui.h>
 #include <imgui_impl_dx11.h>
@@ -36,6 +37,7 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -49,6 +51,8 @@ namespace
     struct Options
     {
         bool benchmark = false;
+        bool softwareRaster = false;
+        bool forceSm5Raster = false;
         std::uint32_t instances = 100000;
         std::uint32_t width = 2560;
         std::uint32_t height = 1440;
@@ -65,6 +69,9 @@ namespace
         std::uint32_t poolMB = 0;
         std::uint32_t streamMB = 8;
         std::string screenshot;
+        std::string depthDump;
+        std::filesystem::path captureRoute, captureRgba;
+        bool tamrielLand = false;
         DebugMode debugMode = DebugMode::Lit;
         std::vector<std::filesystem::path> snanPaths;
         std::filesystem::path tamrielSwld;
@@ -109,6 +116,19 @@ namespace
             };
             if (a == "--benchmark") {
                 o.benchmark = true;
+            } else if (a == "--sw-raster" || a == "--sw-raster-sm5") {
+                o.softwareRaster = true;
+                o.forceSm5Raster = a == "--sw-raster-sm5";
+            } else if (a == "--capture-route") {
+                const char* route = next("--capture-route");
+                if (!route) return false;
+                const char* output = next("--capture-route");
+                if (!output) return false;
+                o.captureRoute = route;
+                o.captureRgba = output;
+                o.benchmark = true;
+            } else if (a == "--tamriel-land") {
+                o.tamrielLand = true;
             } else if (a == "--instances") {
                 const char* v = next("--instances");
                 if (!v) return false;
@@ -156,6 +176,10 @@ namespace
                 const char* v = next("--view");
                 if (!v) return false;
                 o.view = v;
+            } else if (a == "--depth-dump") {
+                const char* v = next("--depth-dump");
+                if (!v) return false;
+                o.depthDump = v;
             } else if (a == "--screenshot") {
                 const char* v = next("--screenshot");
                 if (!v) return false;
@@ -164,9 +188,9 @@ namespace
                 const char* v = next("--debug-mode");
                 if (!v) return false;
                 const std::string m = v;
-                const char* names[] = { "lit", "clusterid", "lodlevel", "normals", "overdraw", "wireframe" };
+                const char* names[] = { "lit", "clusterid", "lodlevel", "normals", "overdraw", "wireframe", "raster", "triangles" };
                 bool found = false;
-                for (int k = 0; k < 6; ++k) {
+                for (int k = 0; k < IM_ARRAYSIZE(names); ++k) {
                     if (m == names[k]) {
                         o.debugMode = static_cast<DebugMode>(k);
                         found = true;
@@ -236,8 +260,9 @@ namespace
             } else if (a == "--help" || a == "-h") {
                 std::printf("Usage: SkyrimNaniteViewer [--benchmark [--instances N] [--width W] [--height H] [--snan-dir DIR]\n"
                             "                           [--frames N] [--warmup N] [--threshold PX] [--standard-z] [--no-hiz] [--no-cone]\n"
-                            "                           [--scene tamriel|wall|hero] [--view ground|vista] [--debug-mode lit|clusterid|lodlevel|normals|overdraw|wireframe]\n"
-                            "                           [--screenshot out.bmp] [--d3d-debug]] [--pool-mb N] [--stream-mb N]\n"
+                            "                           [--scene tamriel|wall|hero|micro] [--view ground|vista] [--sw-raster|--sw-raster-sm5] [--debug-mode lit|clusterid|lodlevel|normals|overdraw|wireframe|raster|triangles]\n"
+                            "                           [--capture-route camera.txt out.rgba] [--tamriel-land]\n"
+                            "                           [--screenshot out.bmp] [--depth-dump out.f32] [--d3d-debug]] [--pool-mb N] [--stream-mb N]\n"
                             "                          [--tamriel-swld W.swld --tamriel-manifest W.sman [--tamriel-atlas D.satl] [--tamriel-normal N.satl] [--no-snow]\n"
                             "                           [--snow-strength N] [--tree-canopy-fade-distance N]\n"
                             "                           [--tamriel-grass grass.sgrs] [--grass-distance U] [--no-grass] [--in-ram-streaming]\n"
@@ -251,7 +276,24 @@ namespace
                 o.snanPaths.emplace_back(a);
             }
         }
+        if (!o.captureRoute.empty() && (!o.RealTamriel() || o.poolMB || o.captureRgba.empty() || o.captureRoute == o.captureRgba)) {
+            std::fprintf(stderr, "Route capture requires a cooked Tamriel scene, static geometry and a distinct output file.\n");
+            return false;
+        }
         return true;
+    }
+
+    bool LoadViewerLand(const Options& o, D3D11NaniteRenderer& renderer, const Scene& scene)
+    {
+        if (!o.tamrielLand) return true;
+        try {
+            renderer.SetLandSurface(LandPass::Load(renderer.Device(), StandaloneShaders(SNAN_SHADER_DIR),
+                o.tamrielSwld.parent_path(), 0x3cu, scene.loadOrderHash, true));
+            return true;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "Tamriel LAND load failed: %s\n", e.what());
+            return false;
+        }
     }
 
     Camera CameraFromScene(const Scene& scene)
@@ -460,6 +502,8 @@ namespace
                 std::fprintf(stderr, "Real Tamriel load failed: %s\n", err.c_str());
                 return 3;
             }
+        } else if (o.sceneName == "micro") {
+            scene = BuildMicroTriangleScene();
         } else if (o.sceneName == "wall") {
             scene = BuildOcclusionWallScene();
         } else if (o.sceneName == "hero") {
@@ -507,13 +551,50 @@ namespace
             o.hiz ? "2-phase" : "off", o.cone ? "on" : "off", o.threshold);
 
         RenderSettings settings;
+        settings.softwareRaster = o.softwareRaster;
+        settings.forceSm5Raster = o.forceSm5Raster;
         settings.reverseZ = o.reverseZ;
         settings.enableHiZ = o.hiz;
         settings.enableBackfaceCone = o.cone;
         settings.errorThresholdPx = o.threshold;
         settings.debugMode = o.debugMode;
 
+        if (o.RealTamriel() && !LoadViewerLand(o, renderer, scene)) return 3;
+
         Camera base = CameraFromScene(scene);
+        if (!o.captureRoute.empty()) {
+            // Fixed-step, offscreen capture. One camera per record, no UI
+            // or wall clock. Read back only completed, non-overflow frames.
+            std::ifstream route(o.captureRoute);
+            if (!route) return 3;
+            std::ofstream output(o.captureRgba, std::ios::binary);
+            std::vector<std::uint32_t> pixels;
+            std::uint64_t frame = 0;
+            while (route >> std::ws && !route.eof()) {
+                auto& p = scene.cameraPosition;
+                auto& t = scene.cameraTarget;
+                float fov = 0;
+                if (!(route >> p.x >> p.y >> p.z >> t.x >> t.y >> t.z >> fov) || !(fov > 0 && fov < 180) ||
+                    (p.x == t.x && p.y == t.y)) {
+                    std::fprintf(stderr, "Invalid camera at frame %llu\n", frame);
+                    return 3;
+                }
+                auto camera = CameraFromScene(scene);
+                camera.fovYRadians = XMConvertToRadians(fov);
+                settings.animationTimeSeconds = static_cast<float>(frame) / 60.f;
+                renderer.RenderFrame(camera, settings);
+                const auto stats = renderer.ReadbackLastFrameStats();
+                if (!stats.valid || stats.frameIndex != frame || stats.OverflowFlags() ||
+                    !renderer.ReadbackColorRgba8(pixels) ||
+                    !output.write(reinterpret_cast<const char*>(pixels.data()), std::streamsize(pixels.size() * 4))) {
+                    std::fprintf(stderr, "Capture failed at frame %llu (overflow 0x%x)\n", frame, stats.OverflowFlags());
+                    return 4;
+                }
+                ++frame;
+            }
+            std::printf("Captured %llu frames, NVAPI single pass %s\n", frame, renderer.UsingNvapiRaster() ? "on" : "off");
+            return frame && route.eof() && output.flush() ? 0 : 4;
+        }
         if (o.view == "vista") {
             // Elevated overview: 9,000 units above the landscape, looking 8 degrees down across the world.
             base.position.z += 9000.0f;
@@ -589,7 +670,7 @@ namespace
         GrassFrameStats grassStats;
         const bool measureGrass = renderer.HasGrass() && settings.debugMode != DebugMode::Overdraw;
         const std::uint32_t cmpFrames = o.hiz ? std::min(o.frames, 10u) : 0u;
-        double drawnHiz = 0, trisHiz = 0;
+        double drawnHiz = 0, trisHiz = 0, swClusters = 0, swTriangles = 0;
         std::uint32_t cmpOverflow = 0;
         double visInst = 0, dag = 0, drawn = 0, tris = 0, hizCl = 0, hizInst = 0, rescued = 0, cone = 0, frus = 0, cand = 0;
         double streamedIn = 0, evicted = 0;
@@ -621,6 +702,8 @@ namespace
             visInst += s.VisibleInstances();
             dag += s.DagSelectedClusters();
             drawn += s.DrawnClusters();
+            swClusters += s.raw[kStatSoftwareClusters];
+            swTriangles += s.raw[kStatSoftwareTriangles];
             tris += s.VisibleTriangles();
             hizCl += s.HiZCulledClusters();
             hizInst += s.HiZCulledInstances();
@@ -649,6 +732,17 @@ namespace
                 std::printf("  screenshot         : %s\n", o.screenshot.c_str());
             } else {
                 std::fprintf(stderr, "Failed to write screenshot %s\n", o.screenshot.c_str());
+            }
+        }
+
+        std::printf("  raster backend           : %s\n", renderer.UsingNvapiRaster() ? "nvapi" : swClusters ? "sm5" : "hw");
+        if (!o.depthDump.empty()) {
+            std::vector<float> depth;
+            if (!renderer.ReadbackDepth(depth) ||
+                !std::ofstream(o.depthDump, std::ios::binary).write(reinterpret_cast<const char*>(depth.data()),
+                    static_cast<std::streamsize>(depth.size() * sizeof(float)))) {
+                std::fprintf(stderr, "Failed to write depth %s\n", o.depthDump.c_str());
+                return 4;
             }
         }
 
@@ -781,7 +875,7 @@ namespace
         line("CPU submit", cpu);
 
         std::printf("\nPer-frame averages:\n");
-        std::printf("  indirect draw calls      : %u (one DrawInstancedIndirect per material bucket per phase)\n", drawCalls);
+        std::printf("  indirect draw calls      : %u (one per material bucket and index window per phase)\n", drawCalls);
         std::printf("  compute dispatches       : %u\n", dispatches);
         std::printf("  visible instances        : %.0f / %u\n", visInst / n, sum.instanceCount);
         std::printf("  candidate clusters       : %.0f\n", cand / n);
@@ -792,6 +886,8 @@ namespace
         std::printf("  Hi-Z culled instances    : %.0f\n", hizInst / n);
         std::printf("  phase-2 rescued clusters : %.0f\n", rescued / n);
         std::printf("  drawn clusters           : %.0f\n", drawn / n);
+        std::printf("  software clusters        : %.0f\n", swClusters / n);
+        std::printf("  software triangles       : %.0f\n", swTriangles / n);
         std::printf("  visible triangles        : %.0f\n", tris / n);
         std::printf("  overflow flags           : 0x%X\n", overflow);
         if (validCmp) {
@@ -966,6 +1062,7 @@ namespace
         Tamriel20k,
         OcclusionWall,
         HeroFlyIn,
+        Micro,
         SnanGallery,
         RealTamriel
     };
@@ -1022,11 +1119,15 @@ namespace
             LoadSnanAssets(o.snanPaths, loaded, loadedNames, &loadReport);
         }
 
-        Preset preset = o.RealTamriel() ? Preset::RealTamriel : (loaded.empty() ? Preset::Tamriel100k : Preset::SnanGallery);
+        Preset preset = o.RealTamriel() ? Preset::RealTamriel : o.sceneName == "micro" ? Preset::Micro :
+            (loaded.empty() ? Preset::Tamriel100k : Preset::SnanGallery);
         Scene scene;
         Camera camera;
         float moveSpeed = 2000.0f;
         RenderSettings settings;
+        settings.softwareRaster = o.softwareRaster;
+        settings.forceSm5Raster = o.forceSm5Raster;
+        settings.debugMode = o.debugMode;
         bool vsync = true;
         bool autoFly = false;
         float flyT = 0.0f;
@@ -1038,6 +1139,7 @@ namespace
             case Preset::Tamriel20k: scene = BuildTamrielScaleBenchmarkScene(20000, o.snanPaths); break;
             case Preset::OcclusionWall: scene = BuildOcclusionWallScene(); break;
             case Preset::HeroFlyIn: scene = BuildSingleHeroFlyInScene(); break;
+            case Preset::Micro: scene = BuildMicroTriangleScene(); break;
             case Preset::SnanGallery: scene = BuildAssetGalleryScene(loaded, loadedNames); break;
             case Preset::RealTamriel: {
                 std::uint64_t atlasBytes = 0;
@@ -1058,6 +1160,7 @@ namespace
             const bool uploaded = p == Preset::RealTamriel ? UploadSceneMove(renderer, scene, &e) : UploadScene(renderer, scene, &e);
             if (p == Preset::RealTamriel) {
                 renderer.ReleaseSceneSourceData();
+                if (uploaded && !LoadViewerLand(o, renderer, scene)) loadReport += " LAND unavailable.";
             } else {
                 renderer.ClearGrass();
             }
@@ -1137,9 +1240,9 @@ namespace
             ImGui::Text("%u x %u  |  %s", renderer.Width(), renderer.Height(), status.c_str());
 
             const char* presets[] = { "Tamriel 100k instances", "Tamriel 20k instances", "Occlusion wall (2-phase Hi-Z)", "Hero fly-in",
-                                      "Loaded .snan gallery", "Real Tamriel (cooked cache)" };
+                                      "Micro triangles", "Loaded .snan gallery", "Real Tamriel (cooked cache)" };
             int presetIdx = static_cast<int>(preset);
-            if (ImGui::Combo("Scene", &presetIdx, presets, o.RealTamriel() ? 6 : (loaded.empty() ? 4 : 5)) &&
+            if (ImGui::Combo("Scene", &presetIdx, presets, o.RealTamriel() ? 7 : (loaded.empty() ? 5 : 6)) &&
                 (presetIdx != static_cast<int>(Preset::SnanGallery) || !loaded.empty())) {
                 preset = static_cast<Preset>(presetIdx);
                 loadPreset(preset);
@@ -1152,9 +1255,14 @@ namespace
             ImGui::Checkbox("Backface cone cull", &settings.enableBackfaceCone);
             ImGui::SameLine();
             ImGui::Checkbox("VSync", &vsync);
-            const char* modes[] = { "Lit", "ClusterID", "LodLevel", "Normals", "Overdraw", "Wireframe" };
+            ImGui::Checkbox("Software micro-triangles", &settings.softwareRaster);
+            if (settings.softwareRaster) {
+                ImGui::Checkbox("Force SM5 replay", &settings.forceSm5Raster);
+                ImGui::Text("NVAPI single pass: %s", renderer.UsingNvapiRaster() ? "active" : "inactive");
+            }
+            const char* modes[] = { "Lit", "ClusterID", "LodLevel", "Normals", "Overdraw", "Wireframe", "Raster (HW blue / SW orange)", "Triangles" };
             int mode = static_cast<int>(settings.debugMode);
-            if (ImGui::Combo("Debug view", &mode, modes, 6)) {
+            if (ImGui::Combo("Debug view", &mode, modes, IM_ARRAYSIZE(modes))) {
                 settings.debugMode = static_cast<DebugMode>(mode);
             }
             if (preset == Preset::HeroFlyIn) {

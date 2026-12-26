@@ -28,14 +28,19 @@ bool MasksAllowInstance(uint cell, uint index)
 // stays, in loaded cells and next to large references alike. Never overrides the enable-parent condition.
 // Its bounds can be much tighter than ours, so count only half the radius: both copies are shaded by then.
 // Over the next stretch ours blends out: 1 at the range, 0 this much closer.
-// Not for the sails of a windmill: the game turns its own to another angle, and both would show.
+// Native windmill sails and FullLOD landmarks (including swaying trees) can have a different pose.
 static const float NativeShadowBlend = 600.0f;
 float BeyondNativeShadows(float4 worldSphere, uint index)
 {
     if ((GeometryOptions & 64u) == 0u) return 0.0f;
-    const float beyond = saturate((length(worldSphere.xyz - CameraPos) - 0.5f * worldSphere.w - WindowGlow.w) / NativeShadowBlend + 1.0f);
-    [branch] if (beyond > 0.0f && (Instances[index].flags & INSTANCE_FLAG_ANIMATED)) return 0.0f;
-    return beyond;
+    const float d = length(worldSphere.xyz - CameraPos);
+    const float nearWeight = saturate((d - 0.5f * worldSphere.w - WindowGlow.w) / NativeShadowBlend + 1.0f);
+    // Yield to native before the depth pull fades. For oversized bounds also keep the farthest
+    // vertex inside the biased range, even with a very large uLargeRefLODGridSize.
+    const float limit = min(DepthPullFadeStart, DepthPullFadeEnd - worldSphere.w);
+    const float beyond = nearWeight * (1.0f - smoothstep(limit - NativeShadowBlend, limit, d));
+    [branch] if (beyond <= 0.0f) return 0.0f;
+    return (Instances[index].flags & (INSTANCE_FLAG_ANIMATED | INSTANCE_FLAG_FULL_LOD)) ? 0.0f : beyond;
 }
 
 // How much of the final colour is ours. The game's own finished copy is below whenever this is not 1.

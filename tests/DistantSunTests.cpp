@@ -11,6 +11,24 @@ using namespace snan::viewer;
 using namespace snan;
 using namespace DirectX;
 
+TEST_CASE("The coarse shadow mask releases the incoming row one completed cell at a time", "[cpu][distant-sun]")
+{
+    NativeSunView view;
+    view.loadedOrigin[0] = 0;
+    view.loadedOrigin[1] = -7;
+    for (int x = 2; x <= 6; ++x) view.MarkAttachedCell(x, -5, false);
+    CHECK(view.loadedCells[0] == 0u);
+    view.MarkAttachedCell(2, -5, true);
+    view.MarkAttachedCell(4, -5, false);
+    view.MarkAttachedCell(7, -4, true);
+    view.MarkAttachedCell(0, -3, true);
+    view.MarkAttachedCell(7, 0, true);
+    for (const int x : {-1, 8}) view.MarkAttachedCell(x, -5, true);
+    for (const int y : {-8, 1}) view.MarkAttachedCell(2, y, true);
+    CHECK(view.loadedCells[0] == ((1u << 18) | (1u << 31)));
+    CHECK(view.loadedCells[1] == (1u | (1u << 31)));
+}
+
 TEST_CASE("Distant sun holds a stable orthographic light view and rejects invalid lighting", "[stage1][cpu][distant-sun]")
 {
     DistantSun::Projection a{}, b{};
@@ -305,5 +323,57 @@ TEST_CASE("Distant sun casts an off-camera cutout, respects ownership and caches
     renderer.SetCellVisible(CellGridIndex(-1, 0), true);
     CHECK(draw() < 0.02f);
     CHECK(renderer.ReadbackDistantSunChunks() == 2);
+
+    // Rebuild without the overflow stress instances. The coarse receiver
+    // ignores the mask even when the same pixel was covered by PSNativeSun.
+    renderer.ClearScene();
+    XMStoreFloat4x4(&transform, XMMatrixTranslation(800, 0, 800));
+    renderer.AddInstance(board(256, true), transform, CellGridIndex(0, 0));
+    REQUIRE(renderer.CommitScene(&err));
+    REQUIRE(renderer.SetTerrain({-512, -512, 5, 5, std::vector<std::uint16_t>(25, 32768)}, true));
+    p.parentLod = false;
+    p.terrainShadows = true;
+    p.ambientMatrix = AmbientRows{{{0,0,0,0.25f}, {0,0,0,0.25f}, {0,0,0,0.25f}}};
+    REQUIRE(renderer.RenderIntoExternalTargets(p));
+    REQUIRE(renderer.ReadbackDistantSunChunks() == 1);
+    ComPtr<ID3D11Texture2D> flat;
+    ComPtr<ID3D11ShaderResourceView> flatSrv;
+    d.Format = DXGI_FORMAT_R32_FLOAT;
+    d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    const std::vector<float> z(side * side, .5f);
+    const D3D11_SUBRESOURCE_DATA init{z.data(), side * sizeof(float), 0};
+    REQUIRE(SUCCEEDED(dev->CreateTexture2D(&d, &init, &flat)));
+    REQUIRE(SUCCEEDED(dev->CreateShaderResourceView(flat.Get(), nullptr, &flatSrv)));
+    NativeSunView ground;
+    ground.target = rtv.Get();
+    ground.viewport = p.viewport;
+    ground.depth = flatSrv.Get();
+    ground.nativeRange = 2000.f;
+    ground.eye = p.cameraWorldPos;
+    XMStoreFloat4x4(&ground.viewProj, XMMatrixOrthographicRH(512, 512, 0, 4096));
+    auto shade = [&](float initial) {
+        const float src[]{initial, 1.f, 1.f, 1.f};
+        ctx->ClearRenderTargetView(rtv.Get(), src);
+        REQUIRE(renderer.ShadeNativeSun(ground));
+        ctx->CopyResource(staging.Get(), color.Get());
+        REQUIRE(SUCCEEDED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &read)));
+        const auto pixel = reinterpret_cast<const XMFLOAT4*>(static_cast<const char*>(read.pData) + 32 * read.RowPitch)[side/2];
+        ctx->Unmap(staging.Get(), 0);
+        CHECK(pixel.y == 1.f);
+        return pixel.x;
+    };
+    CHECK(shade(1.f) < .01f);
+    ground.ground = true;
+    const float coarse = shade(1.f);
+    REQUIRE(coarse > .15f);
+    REQUIRE(coarse < .35f);
+    ground.MarkAttachedCell(0, 0, false);
+    ground.MarkAttachedCell(1, 0, true);
+    CHECK(shade(1.f) == coarse);
+    ground.MarkAttachedCell(0, 0, true);
+    CHECK(shade(coarse) == coarse); // the replacement already received the mask
+    CHECK(shade(1.f) == 1.f);
+    ground.ground = false;
+    CHECK(shade(0.f) == 0.f); // MIN never relights native shade
     for (const auto& message : renderer.DrainDebugMessages()) FAIL_CHECK(message);
 }

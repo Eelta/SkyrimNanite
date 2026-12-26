@@ -149,6 +149,7 @@ namespace snan::viewer
     [[nodiscard]] Scene BuildTamrielScaleBenchmarkScene(std::uint32_t targetInstances = 100000,
         const std::vector<std::filesystem::path>& optionalSnanPaths = {});
     [[nodiscard]] Scene BuildOcclusionWallScene();
+    [[nodiscard]] Scene BuildMicroTriangleScene();
     [[nodiscard]] Scene BuildSingleHeroFlyInScene();
     // Grid of the given assets (e.g. .snan files passed on the viewer command line).
     [[nodiscard]] Scene BuildAssetGalleryScene(std::vector<SnanAsset> assets, std::vector<std::string> names);

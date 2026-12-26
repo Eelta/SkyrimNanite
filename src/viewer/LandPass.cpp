@@ -14,8 +14,10 @@ namespace snan::viewer {
 namespace {
 using Microsoft::WRL::ComPtr;
 constexpr int Radius = 6; // NearLandWeight reaches zero at 5.5 cells.
-constexpr UINT Side = 2 * Radius + 1;
-constexpr UINT MaxQuads = Side * Side * 4;
+// The viewer has no native distant terrain beyond the near detail ring.
+constexpr int ViewerRadius = 16;
+constexpr UINT MaxSide = 2 * ViewerRadius + 1;
+constexpr UINT MaxQuads = MaxSide * MaxSide * 4;
 constexpr UINT VerticesPerQuad = 17 * 17;
 constexpr UINT IndicesPerQuad = 16 * 16 * 6;
 constexpr float EndDistance = 22528.f; // NearLandWeight in NaniteCommon.hlsli
@@ -25,10 +27,10 @@ constexpr float Padding = 32.f; // Retain grazing boxes despite projection/inter
 struct QuadBounds {
     float centerX, centerY, minZ, maxZ;
 
-    bool visible(const DirectX::XMFLOAT3& camera, const DirectX::XMFLOAT4* frustum) const noexcept {
+    bool visible(const DirectX::XMFLOAT3& camera, const DirectX::XMFLOAT4* frustum, float distance) const noexcept {
         const float dx = std::max(0.f, std::abs(centerX - camera.x) - HalfQuad);
         const float dy = std::max(0.f, std::abs(centerY - camera.y) - HalfQuad);
-        if (dx * dx + dy * dy > (EndDistance + Padding) * (EndDistance + Padding)) return false;
+        if (dx * dx + dy * dy > (distance + Padding) * (distance + Padding)) return false;
         if (!frustum) return true;
         for (int i = 0; i < 6; ++i) {
             const auto& p = frustum[i];
@@ -54,9 +56,10 @@ static_assert(sizeof(Vertex) == 36);
 void check(HRESULT hr, const char* message) {
     if (FAILED(hr)) throw std::runtime_error(message);
 }
-ComPtr<ID3DBlob> compile(const std::filesystem::path& file, const char* entry, const char* profile) {
+ComPtr<ID3DBlob> compile(const std::filesystem::path& file, const char* entry, const char* profile, bool standalone = false) {
     ComPtr<ID3DBlob> code, errors;
-    const HRESULT hr = D3DCompileFromFile(file.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
+    const D3D_SHADER_MACRO macros[] = {{"STANDALONE_LAND", "1"}, {nullptr, nullptr}};
+    const HRESULT hr = D3DCompileFromFile(file.c_str(), standalone ? macros : nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE,
         entry, profile, D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors);
     if (FAILED(hr))
         throw std::runtime_error(errors ? static_cast<const char*>(errors->GetBufferPointer()) : "Cannot open LandPass.hlsl");
@@ -109,6 +112,8 @@ QuadBounds append(Vertex*& dst, const world::LandTile& tile, int cx, int cy, UIN
 
 struct LandPass::State {
     world::LandPages land;
+    int radius = Radius;
+    float distance = EndDistance;
     ComPtr<ID3D11Buffer> vb, ib, visibleIb;
     ComPtr<ID3D11VertexShader> vs;
     ComPtr<ID3D11PixelShader> ps;
@@ -119,7 +124,7 @@ struct LandPass::State {
     // Track only the cells that can actually contribute to this view.
     struct Window {
         int x{}, y{};
-        std::array<bool, Side * Side> include{};
+        std::array<bool, MaxSide * MaxSide> include{};
         bool operator==(const Window&) const = default;
     } previous;
     UINT quadCount{};
@@ -129,9 +134,10 @@ struct LandPass::State {
                  std::span<const uint32_t> cells) noexcept {
         if (!(std::abs(camera.x) < 140 * 4096.f && std::abs(camera.y) < 140 * 4096.f) ||
             (!cells.empty() && cells.size() < kCellMaskWords)) return false;
-        Window window{int(std::floor(camera.x / 4096.f)) - Radius, int(std::floor(camera.y / 4096.f)) - Radius};
-        for (UINT i = 0; i < Side * Side; ++i) {
-            const auto bit = CellGridIndex(window.x + int(i % Side), window.y + int(i / Side));
+        const UINT side = UINT(2 * radius + 1);
+        Window window{int(std::floor(camera.x / 4096.f)) - radius, int(std::floor(camera.y / 4096.f)) - radius};
+        for (UINT i = 0; i < side * side; ++i) {
+            const auto bit = CellGridIndex(window.x + int(i % side), window.y + int(i / side));
             window.include[i] = bit != kInvalidCell && (cells.empty() || (cells[bit >> 5] & (1u << (bit & 31u))));
         }
         if (previous == window) return quadCount != 0;
@@ -140,8 +146,8 @@ struct LandPass::State {
         auto* dst = static_cast<Vertex*>(mapped.pData);
         world::LandTile tile;
         quadCount = 0;
-        for (UINT i = 0; i < Side * Side; ++i) {
-            const int x = window.x + int(i % Side), y = window.y + int(i / Side);
+        for (UINT i = 0; i < side * side; ++i) {
+            const int x = window.x + int(i % side), y = window.y + int(i / side);
             if (!window.include[i] || !land.Decode({x, y}, tile)) continue;
             for (UINT q = 0; q < 4; ++q) {
                 if (!tile.quads[q].layers[0]) continue;
@@ -161,7 +167,7 @@ struct LandPass::State {
         std::bitset<MaxQuads> visible;
         UINT count = 0;
         for (UINT q = 0; q < quadCount; ++q) {
-            if (!bounds[q].visible(camera, frustum)) continue;
+            if (!bounds[q].visible(camera, frustum, distance)) continue;
             visible[q] = true;
             ++count;
         }
@@ -190,10 +196,16 @@ LandPass::~LandPass() = default;
 
 std::unique_ptr<LandPass> LandPass::Load(ID3D11Device* device, const std::filesystem::path& shaderDir,
                                          const std::filesystem::path& worldDir, uint32_t worldId,
-                                         uint64_t loadOrderHash) {
+                                         uint64_t loadOrderHash, bool standalone) {
     if (!device) throw std::invalid_argument("No device for LAND detail");
     auto pass = std::unique_ptr<LandPass>(new LandPass());
     auto& s = *pass->state_;
+    if (standalone) {
+        s.radius = ViewerRadius;
+        s.distance = ViewerRadius * 4096.f;
+    }
+    const UINT side = UINT(2 * s.radius + 1);
+    const UINT capacity = side * side * 4;
     auto atlas = pipeline::SnanTextureAtlas::Load(worldDir / "land.satl");
     if (atlas.kind != pipeline::AtlasKind::Diffuse || atlas.sliceSize > 256)
         throw std::runtime_error("Invalid LAND texture format");
@@ -201,7 +213,7 @@ std::unique_ptr<LandPass> LandPass::Load(ID3D11Device* device, const std::filesy
     s.atlas = atlas.UploadToD3D11TextureArrays(device)[0];
     const auto shader = shaderDir / "LandPass.hlsl";
     const auto vs = compile(shader, "VSLand", "vs_5_0");
-    const auto ps = compile(shader, "PSLand", "ps_5_0");
+    const auto ps = compile(shader, "PSLand", "ps_5_0", standalone);
     check(device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &s.vs), "LAND vertex shader");
     check(device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &s.ps), "LAND pixel shader");
     const D3D11_INPUT_ELEMENT_DESC layout[] = {
@@ -216,13 +228,13 @@ std::unique_ptr<LandPass> LandPass::Load(ID3D11Device* device, const std::filesy
     check(device->CreateInputLayout(layout, UINT(std::size(layout)), vs->GetBufferPointer(), vs->GetBufferSize(),
                                     &s.layout), "LAND input layout");
     D3D11_BUFFER_DESC desc{};
-    desc.ByteWidth = MaxQuads * VerticesPerQuad * sizeof(Vertex);
+    desc.ByteWidth = capacity * VerticesPerQuad * sizeof(Vertex);
     desc.Usage = D3D11_USAGE_DYNAMIC;
     desc.BindFlags = D3D11_BIND_VERTEX_BUFFER;
     desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     check(device->CreateBuffer(&desc, nullptr, &s.vb), "LAND vertex buffer");
-    std::vector<uint32_t> indices(MaxQuads * IndicesPerQuad);
-    for (UINT q = 0; q < MaxQuads; ++q) writeIndices(indices.data() + q * IndicesPerQuad, q);
+    std::vector<uint32_t> indices(capacity * IndicesPerQuad);
+    for (UINT q = 0; q < capacity; ++q) writeIndices(indices.data() + q * IndicesPerQuad, q);
     D3D11_SUBRESOURCE_DATA init{indices.data(), 0, 0};
     desc.ByteWidth = UINT(indices.size() * sizeof(uint32_t));
     desc.Usage = D3D11_USAGE_IMMUTABLE;
@@ -254,12 +266,12 @@ void LandPass::Draw(ID3D11DeviceContext* context, ID3D11RenderTargetView* const*
                     const TerrainLighting::Binding& terrain, std::span<const uint32_t> cells,
                     const DirectX::XMFLOAT4* frustum) noexcept {
     auto& s = *state_;
-    if (!context || !rtvs || rtvCount != 2 || !rtvs[0] || !rtvs[1] || !dsv || !depthState || !frameCb ||
+    if (!context || !rtvs || (rtvCount != 1 && rtvCount != 2) || !rtvs[0] || (rtvCount == 2 && !rtvs[1]) || !dsv || !depthState || !frameCb ||
         !s.refresh(context, camera, cells)) return;
     const auto draw = s.select(context, camera, frustum);
     if (!draw.count) return;
     const UINT stride = sizeof(Vertex), offset = 0;
-    context->OMSetRenderTargets(2, rtvs, dsv);
+    context->OMSetRenderTargets(rtvCount, rtvs, dsv);
     context->OMSetDepthStencilState(depthState, 0);
     context->OMSetBlendState(nullptr, nullptr, 0xffffffffu);
     context->RSSetState(s.raster.Get());

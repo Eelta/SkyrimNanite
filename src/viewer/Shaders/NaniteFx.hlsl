@@ -155,6 +155,10 @@ cbuffer FxPassCB : register(b2)
 StructuredBuffer<FxGpuVertex>    FxVertices  : register(t0);
 StructuredBuffer<FxGpuMaterial>  FxMaterials : register(t1);
 StructuredBuffer<uint4> FxVisible : register(t3);
+StructuredBuffer<NaniteInstance> Instances : register(t4);
+StructuredBuffer<InstanceBounds> Bounds : register(t5);
+StructuredBuffer<uint> CellMask : register(t6);
+#include "NanitePlacement.hlsli"
 Texture2DArray<float4>           FxAtlas     : register(t3);
 SamplerState                     LinearClamp : register(s1);
 
@@ -223,6 +227,20 @@ VSOut VSMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
     {
         const int source = int(inst.pivot.x);
         o.color.rgb *= source < 0 ? WindowGlow.rgb : EmittanceColors[source & 255].rgb;
+        const uint owner = asuint(inst.pivot.y);
+        [branch] if (owner < InstanceCount)
+        {
+            const InstanceBounds b = Bounds[owner];
+            const bool enabled = b.condition == 0u || (CellMask[b.condition >> 5] & (1u << (b.condition & 31u))) != 0u;
+            o.color.rgb *= enabled ? OwnerWeight(b, owner) : 0.0f;
+
+            // Match NaniteDraw's 0.2% depth pull in the target projection.
+            // Moving only the wall brings it through the recessed glow panes.
+            // Projecting the eye gives the correct sign for either Z direction.
+            const float closer = ObjectDepthPull(worldPos);
+            const float3 eye = FxCameraRelative != 0u ? CameraPos - FxOrigin : CameraPos;
+            o.position.z += mul(float4(eye, 1.0f), FxViewProj).z * closer / (1.0f - closer);
+        }
     }
     o.matIdx = matIdx;
     o.maxDist = max(f16tof32(inst.materialAndFade >> 16u) * 16.0f, 10000.0f);

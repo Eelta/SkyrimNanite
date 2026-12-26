@@ -42,7 +42,8 @@ std::uint64_t Config::BenchmarkPreset() const noexcept {
         (unsigned(compactWorkBuffers) << 10) | (unsigned(walkTrace) << 11) |
         (unsigned(doubleTriangleCapacity) << 12) | (unsigned(nativeLighting) << 13) |
         (unsigned(enbShading) << 14) | (unsigned(reuseDistantGrass) << 15) |
-        (unsigned(groundShadows) << 16);
+        (unsigned(groundShadows) << 16) | (unsigned(softwareRaster) << 17);
+    if (softwareRaster && forceSm5Raster) hash = (hash ^ 0x534D3500u) * 1099511628211ull;
     if (nearFeatures) hash = (hash ^ (0x4E440000u | nearFeatures)) * 1099511628211ull;
     if (grassFullDistance != 0.f) hash = (hash ^ std::bit_cast<std::uint32_t>(grassFullDistance)) * 1099511628211ull;
     // Legacy presets have full projected snow and no canopy fade.
@@ -318,6 +319,8 @@ std::optional<Config> Config::Load(const std::filesystem::path& file, const std:
     c.preserveTerrainLOD = ini.GetBoolValue(section, "PreserveTerrainLOD", c.preserveTerrainLOD);
     c.trackEnableParents = ini.GetBoolValue(section, "TrackEnableParents", c.trackEnableParents);
     c.preserveNativeDepthTies = ini.GetBoolValue(section, "PreserveNativeDepthTies", c.preserveNativeDepthTies);
+    c.softwareRaster = ini.GetBoolValue(section, "SoftwareRaster", c.softwareRaster);
+    c.forceSm5Raster = ini.GetBoolValue(section, "ForceSM5Raster", c.forceSm5Raster);
     c.enableHiZ = ini.GetBoolValue(section, "EnableHiZ", c.enableHiZ);
     c.sceneDepthHiZ = ini.GetBoolValue(section, "SceneDepthHiZ", c.sceneDepthHiZ);
     c.repairWaterHorizon = ini.GetBoolValue(section, "RepairWaterHorizon", c.repairWaterHorizon);

@@ -27,6 +27,9 @@ StructuredBuffer<uint>           CellMask     : register(t7);
 Texture2D<float>                 HiZ          : register(t8);
 StructuredBuffer<uint>           Residency    : register(t9);  // GroupResidentBits[StreamGroupWords] + asset bits
 
+#ifdef NANITE_HYBRID
+RWStructuredBuffer<uint2>  SwSurvivors     : register(u2);
+#endif
 RWByteAddressBuffer        WorkState       : register(u0);
 RWByteAddressBuffer        Stats           : register(u1);  // counters + streaming feedback (STREAM_FEEDBACK_BASE)
 RWStructuredBuffer<uint2>  Candidates      : register(u3);  // [2][CandidateCapacity] (instance, cluster | deferredBit)
@@ -60,8 +63,8 @@ bool PlacementAllowed(InstanceBounds b, uint index)
 // Group-shared allocation & telemetry
 // ---------------------------------------------------------------------------
 groupshared uint gsStat[NANITE_STAT_COUNT];
-groupshared uint gsAlloc[2];
-groupshared uint gsAllocBase[2];
+groupshared uint gsAlloc[3];
+groupshared uint gsAllocBase[3];
 groupshared uint gsBucketTris[NANITE_MAX_BUCKETS];
 groupshared uint gsBucketBase[NANITE_MAX_BUCKETS];
 
@@ -71,7 +74,7 @@ void InitGroupShared(uint gi)
     {
         gsStat[gi] = 0;
     }
-    if (gi < 2)
+    if (gi < 3)
     {
         gsAlloc[gi] = 0;
         gsAllocBase[gi] = 0;
@@ -221,7 +224,7 @@ static const float FoliageBand = 0.04f;
 bool BlendFoliage(NaniteInstance inst)
 {
 #if NANITE_INDEXED
-    return (inst.flags & INSTANCE_FLAG_FOLIAGE_TRANSITION) != 0 && DebugMode == DEBUG_LIT;
+    return (inst.flags & INSTANCE_FLAG_FOLIAGE_TRANSITION) != 0 && (DebugMode == DEBUG_LIT || DebugMode == DEBUG_RASTER || DebugMode == DEBUG_TRIANGLES || DebugMode == DEBUG_CLUSTER_ID);
 #else
     return false;
 #endif
@@ -232,7 +235,7 @@ bool BlendFoliage(NaniteInstance inst)
 uint ActiveSupportSplit(NaniteInstance inst)
 {
 #if NANITE_INDEXED
-    return ReverseZ != 0u && DebugMode == DEBUG_LIT ? inst.treeSupportSplit : 0u;
+    return ReverseZ != 0u && (DebugMode == DEBUG_LIT || DebugMode == DEBUG_RASTER || DebugMode == DEBUG_TRIANGLES || DebugMode == DEBUG_CLUSTER_ID) ? inst.treeSupportSplit : 0u;
 #else
     return 0u;
 #endif
@@ -652,10 +655,36 @@ void RequestVisibleRefinement(uint groupIndex, NaniteInstance inst)
     }
 }
 
+#ifdef NANITE_HYBRID
+// Project the untrimmed box. A sliver at the edge of the viewport must
+// never turn a screen-filling triangle into a compute workload.
+bool SmallOpaque(SnanGpuCluster c, NaniteInstance inst, NaniteMaterial material)
+{
+    if (MaterialFlags(material) & (MATERIAL_FLAG_ALPHA_TEST | MATERIAL_FLAG_ALPHA_BLEND | MATERIAL_FLAG_FOLIAGE))
+        return false;
+    if (ClusterVertexCount(c) > 128u || ClusterTriangleCount(c) > 128u) return false;
+    float2 lo = 1e30f, hi = -1e30f;
+    bool inside = true;
+    [unroll] for (uint i = 0; i < 8; ++i)
+    {
+        const float3 local = float3(i & 1 ? c.aabbMax.x : c.aabbMin.x, i & 2 ? c.aabbMax.y : c.aabbMin.y,
+                                    i & 4 ? c.aabbMax.z : c.aabbMin.z);
+        const float4 p = mul(float4(TransformPoint(inst, local), 1.f), ViewProj);
+        // Allow for the optional native shadow overlap bias (<= 0.00201 near planes).
+        inside = inside && p.w > 1e-4f && p.z > 0.f && p.z < 0.997f * p.w;
+        const float2 xy = p.xy / max(p.w, 1e-4f);
+        lo = min(lo, xy);
+        hi = max(hi, xy);
+    }
+    return inside && all((hi - lo) * float2(ScreenWidth, ScreenHeight) <= 64.f);
+}
+#endif
+
 uint EvaluateCluster(uint instanceIndex, uint clusterIndex, bool deferredFromPhase1, bool phase2,
                      out uint bucket, out uint triCount, out uint lodLevel, out uint requestGroup,
-                     uint ownerDrop, out uint coverage)
+                     uint ownerDrop, out uint coverage, out bool software)
 {
+    software = false;
     coverage = ownerDrop << 8;
     bucket = 0;
     triCount = 0;
@@ -768,6 +797,9 @@ uint EvaluateCluster(uint instanceIndex, uint clusterIndex, bool deferredFromPha
         }
     }
 
+#ifdef NANITE_HYBRID
+    software = SmallOpaque(c, inst, material);
+#endif
     bucket = min(material.bucketAndNormal & 0xFFFFu, NANITE_MAX_BUCKETS - 1);
     triCount = ClusterTriangleCount(c);
     lodLevel = ClusterLodLevel(c);
@@ -792,6 +824,7 @@ void ClusterCullCS(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     uint triCount = 0;
     uint lodLevel = 0;
     uint requestGroup = NANITE_INVALID_CELL;
+    bool software = false;
     uint coverage = 0;
     uint ownerDrop = 0;
     if (slot < count)
@@ -802,7 +835,7 @@ void ClusterCullCS(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         const bool deferred = (cand.y & NANITE_CANDIDATE_DEFERRED) != 0;
         ownerDrop = (cand.y >> 24) & 127u;
         outcome = EvaluateCluster(instanceIndex, clusterIndex, deferred, phase2, bucket, triCount, lodLevel,
-                                  requestGroup, ownerDrop, coverage);
+                                  requestGroup, ownerDrop, coverage, software);
     }
 
     // Visible fallback clusters always request their wanted refinement.
@@ -825,7 +858,7 @@ void ClusterCullCS(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     uint localDefer = 0;
     if (outcome == OUT_DRAW)
     {
-        InterlockedAdd(gsAlloc[0], 1, localSurvivor);
+        InterlockedAdd(gsAlloc[software ? 2 : 0], 1, localSurvivor);
     }
     else if (outcome == OUT_DEFER)
     {
@@ -848,15 +881,32 @@ void ClusterCullCS(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         }
         gsAllocBase[1] = base;
     }
+#ifdef NANITE_HYBRID
+    if (gi == 2 && gsAlloc[2])
+    {
+        uint start;
+        WorkState.InterlockedAdd(WS_SW_TOTAL, gsAlloc[2], start);
+        gsAllocBase[2] = start;
+    }
+#endif
     GroupMemoryBarrierWithGroupSync();
 
     // Round 2: bucket-local triangle ranges (only for survivors that actually own a slot).
-    const uint survivorSlot = gsAllocBase[0] + localSurvivor;
-    const bool emit = outcome == OUT_DRAW && survivorSlot < SurvivorCapacity;
+    const uint survivorSlot = gsAllocBase[software ? 2 : 0] + localSurvivor;
+    const bool emit = outcome == OUT_DRAW && survivorSlot < (software ? 2u : 1u) * SurvivorCapacity;
     uint localTri = 0;
     if (emit)
     {
-        InterlockedAdd(gsBucketTris[bucket], triCount, localTri);
+#ifdef NANITE_HYBRID
+        if (software)
+        {
+            SwSurvivors[survivorSlot] = uint2(instanceIndex, clusterIndex);
+            AddStat(STAT_SOFTWARE_CLUSTERS, 1);
+            AddStat(STAT_SOFTWARE_TRIANGLES, triCount);
+        }
+        else
+#endif
+            InterlockedAdd(gsBucketTris[bucket], triCount, localTri);
         AddStat(STAT_DRAWN_CLUSTERS, 1);
         AddStat(STAT_VISIBLE_TRIANGLES, triCount);
         AddStat(STAT_LOD_LEVEL_SUM, lodLevel);
@@ -895,7 +945,7 @@ void ClusterCullCS(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     }
     GroupMemoryBarrierWithGroupSync();
 
-    if (emit)
+    if (emit && !software)
     {
         ClusterScratch[survivorSlot] =
             uint4(instanceIndex, clusterIndex, bucket | (triCount << 8) | (coverage << 16), gsBucketBase[bucket] + localTri);
@@ -997,6 +1047,13 @@ void BucketPrefixCS(uint gi : SV_GroupIndex)
         {
             WorkState.Store(WS_P1_TOTAL_TRIS, min(gsTotal, VisibleTriCapacity));
         }
+#ifdef NANITE_HYBRID
+        const uint sw = min(WorkState.Load(WS_SW_TOTAL), SurvivorCapacity * 2u);
+        const uint start = phaseIdx ? WorkState.Load(WS_SW_FIRST) : 0u;
+        if (!phaseIdx) WorkState.Store(WS_SW_FIRST, sw);
+        IndirectArgs.Store3(ARGS_SW_DEPTH, DispatchDims(sw - start));
+        IndirectArgs.Store3(ARGS_SW_PAYLOAD, DispatchDims(sw));
+#endif
         const uint survivors = min(WorkState.Load(phaseIdx == 0 ? WS_P1_SURVIVORS : WS_P2_SURVIVORS), SurvivorCapacity);
         IndirectArgs.Store3(phaseIdx == 0 ? ARGS_P1_EMIT : ARGS_P2_EMIT, DispatchDims(survivors));
 #ifdef NANITE_COMPACT_INDEX
@@ -1039,9 +1096,8 @@ void EmitTrianglesCS(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     {
 #if NANITE_INDEXED
         const uint tri = PackedTriangles[Clusters[sv.y].triangleOffset + gi];
-        // Survivor identity keeps instances and hard edges distinct. The wireframe
-        // debug mode needs a unique corner key to recover its barycentric coordinates.
-        const uint3 local = DebugMode == DEBUG_WIREFRAME
+        // Unique corners recover barycentrics and per-cluster triangle identity.
+        const uint3 local = (DebugMode == DEBUG_WIREFRAME || DebugMode == DEBUG_TRIANGLES)
             ? uint3(0u, 1u, 2u) + gi * 3u
             : (uint3(tri, tri >> 8u, tri >> 16u) & 255u);
         VisibleIndices.Store3(dst * 12u, (s << 10u) | local);

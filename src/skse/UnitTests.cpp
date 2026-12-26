@@ -15,6 +15,7 @@
 #include "ActiveStaticShadowRegistry.h"
 #include "D3D11StateGuard.h"
 #include "RuntimeBackend.h"
+#include "NaniteRuntimeBackend.h"
 #include "PhotoControls.h"
 #include "TerrainNodeGuards.h"
 #include "WaterReflection.h"
@@ -1587,7 +1588,7 @@ TEST_CASE("INI overrides, defaults and invalid numeric settings") {
     std::ofstream(path)
         << "[SkyrimNanite]\nEnabled=false\nErrorThresholdPx=3.25\nDebugMode=5\n"
            "SuppressVanillaObjectLOD=false\nSuppressVanillaTreeLOD=false\nGuardNullObjectLodBlocks=false\nSuppressObjectLODViaDrawFilter=true\nPreserveTerrainLOD=false\n"
-           "EnableHiZ=false\nEnableReverseZ=false\nEnableWaterReflections=false\nHotkeysRequireCtrlShift=false\nFreezeHandoffOnLoad=true\n"
+           "EnableHiZ=false\nSoftwareRaster=true\nForceSM5Raster=true\nEnableReverseZ=false\nEnableWaterReflections=false\nHotkeysRequireCtrlShift=false\nFreezeHandoffOnLoad=true\n"
            "GeometryPoolMB=0\nStreamBudgetMBPerFrame=16\nDiskBackedStreaming=false\nEnableDistantGrass=false\nEnableDistantNormals=false\nEnableDirectionalSnow=false\n"
            "DirectionalSnowStrength=0.35\nTreeCanopyFadeDistance=8145\n"
            "GrassMaxDistance=16000.5\nEnableShadowCascadeBatching=true\nEnablePointSpotShadowBatching=true\n"
@@ -1632,6 +1633,8 @@ TEST_CASE("INI overrides, defaults and invalid numeric settings") {
     CHECK(config->suppressObjectLODViaDrawFilter);
     CHECK_FALSE(config->preserveTerrainLOD);
     CHECK_FALSE(config->enableHiZ);
+    CHECK(config->softwareRaster);
+    CHECK(config->forceSm5Raster);
     CHECK_FALSE(config->enableReverseZ);
     CHECK_FALSE(config->enableWaterReflections);
     CHECK_FALSE(config->hotkeysRequireCtrlShift);
@@ -1726,6 +1729,8 @@ TEST_CASE("INI overrides, defaults and invalid numeric settings") {
     CHECK(config->guardNullObjectLodBlocks);
     CHECK_FALSE(config->suppressObjectLODViaDrawFilter);
     CHECK(config->errorThresholdPx == 2.f);
+    CHECK_FALSE(config->softwareRaster);
+    CHECK_FALSE(config->forceSm5Raster);
     CHECK(config->debugMode == 0);
     CHECK(config->ribbonProbe == RibbonProbe::Off);
     for (const auto value : {-1, 0, 1, 2, 3, 4, 5, 6, 7, 8}) {
@@ -2527,6 +2532,27 @@ TEST_CASE("ENB ambient follows AmbientLightingIntensity at every hour, whatever 
     CHECK(nightFrame.sunAmbient.x == 1.f);
     CHECK(nightFrame.directionalAmbient[2][0].x == 1.f);
     CHECK(nightFrame.directionalAmbientTransform[0].w == 1.f);
+}
+
+TEST_CASE("Exterior panes keep the same depth handoff at night and during the day", "[ambient][fx]") {
+    SkyrimFrameSnapshot frame{};
+    frame.settings.groundShadows = frame.settings.objectHandoff = frame.settings.enableDistantFx = true;
+    frame.nativeShadowRange = 8145.f;
+    DirectX::XMStoreFloat4x4(&frame.projMat, DirectX::XMMatrixPerspectiveFovLH(1.f, 1.f, 15.f, 353840.f));
+    frame.viewProjMat = frame.projMat;
+    for (const auto eye : {DirectX::XMFLOAT3{2500, -24000, 1500}, DirectX::XMFLOAT3{15250, -11000, -1100}}) {
+        frame.posAdjust = eye;
+        for (const float hour : {14.1f, 23.f}) {
+            frame.gameHour = hour;
+            const auto p = NaniteRuntimeBackend::MakeRenderParams(frame, false);
+            CHECK(p.enableDistantFx);
+            CHECK(p.nativeShadowRange == frame.nativeShadowRange);
+            CHECK(p.windowGlowColor.x == (hour == 23.f ? 1.9f : 0.f));
+        }
+    }
+    CHECK(NaniteRuntimeBackend::MakeRenderParams(frame, true).nativeShadowRange == 0.f);
+    frame.parentLod = true;
+    CHECK(NaniteRuntimeBackend::MakeRenderParams(frame, false).nativeShadowRange == 0.f);
 }
 
 TEST_CASE("Exterior window glow schedule is off during midday and ramps across dusk and dawn", "[ambient]") {

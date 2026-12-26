@@ -11,6 +11,8 @@
 
 Texture2D<float>   SrcDepth : register(t0);
 Texture2D<float>   SceneDepth : register(t1);
+StructuredBuffer<uint> SoftwareZ : register(t2);
+ByteAddressBuffer PackedVis : register(t3);
 RWTexture2D<float> DstDepth : register(u0);
 
 cbuffer NaniteDispatchCB : register(b1)
@@ -54,13 +56,23 @@ float ReduceDepth(uint2 dst)
     {
         const int3 origin = int3(p, 0);
         float4 d = ReadDepthQuad(SrcDepth, origin);
-        if (Phase != 0)
+        if (Phase & 1u)
         {
             const float4 s = ReadDepthQuad(SceneDepth, origin);
             d.x = MergeSceneDepth(d.x, s.x);
             d.y = MergeSceneDepth(d.y, s.y);
             d.z = MergeSceneDepth(d.z, s.z);
             d.w = MergeSceneDepth(d.w, s.w);
+        }
+        [branch] if (Phase & 2u)
+        {
+            const uint i = p.y * SrcWidth + p.x;
+            uint4 sw;
+            [branch] if (Phase & 4u)
+                sw = uint4(PackedVis.Load4(i * 8u).yw, PackedVis.Load4((i + SrcWidth) * 8u).yw);
+            else
+                sw = uint4(SoftwareZ[i], SoftwareZ[i+1], SoftwareZ[i+SrcWidth], SoftwareZ[i+SrcWidth+1]);
+            d = max(d, asfloat(sw));
         }
         z = FoldDepth(z, d.x);
         z = FoldDepth(z, d.y);
@@ -79,8 +91,13 @@ float ReduceDepth(uint2 dst)
             {
                 const int3 q = int3(x, y, 0);
                 float d = SrcDepth.Load(q);
-                if (Phase != 0)
+                if (Phase & 1u)
                     d = MergeSceneDepth(d, SceneDepth.Load(q));
+                if (Phase & 2u)
+                {
+                    const uint i = y * SrcWidth + x;
+                    d = max(d, asfloat((Phase & 4u) ? PackedVis.Load(i * 8u + 4u) : SoftwareZ[i]));
+                }
                 z = FoldDepth(z, d);
             }
         }
