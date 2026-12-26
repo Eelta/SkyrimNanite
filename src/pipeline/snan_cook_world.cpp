@@ -764,29 +764,16 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
     {
         std::vector<std::string> sources;
         std::string log;
+        world::FxCatalog fx;
+        WorldFxExtractStats fxStats;
     };
     const auto makeExtras = [&] {
         Extras result;
         auto &sourcePaths = result.sources;
         std::ostringstream side;
         StageTimer sideTimer(side, scope);
-        {
-            WorldFxExtractStats fxStats{};
-            const auto fx = ExtractWorldFx(world, meshes, opts.threads, profileMode ? &sourcePaths : nullptr,
-                                           &fallback, &fxStats);
-            if (!fx.instances.empty())
-            {
-                io::PendingFile fxFile(out / "world.sfx");
-                world::SaveFxCatalog(fxFile.temporary, fx);
-                fxFile.publish();
-                if (world::LoadFxCatalog(out / "world.sfx", world.loadOrderHash, world.worldspaceFormId) != fx)
-                    throw std::runtime_error("world.sfx round-trip mismatch");
-                side << "world.sfx: " << fx.assets.size() << " FX assets (" << fxStats.waterfallInstances
-                          << " waterfalls, " << fxStats.rapidsInstances << " rapids, " << fxStats.fireInstances
-                          << " fires), " << fx.textures.size() << " textures, "
-                          << fs::file_size(out / "world.sfx") / 1e6 << " MB\n";
-            }
-        }
+        result.fx = ExtractWorldFxAssets(world, meshes, opts.threads, profileMode ? &sourcePaths : nullptr,
+                                         &fallback, &result.fxStats);
         sideTimer.Mark("effects");
         if (groundNoise)
         {
@@ -968,11 +955,9 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
     };
 
     auto sourcePaths = std::move(grassStats.sources);
-    {
-        const auto extras = extrasBeside.Get();
-        log << extras.log;
-        sourcePaths.append_range(extras.sources);
-    }
+    auto extras = extrasBeside.Get();
+    log << extras.log;
+    sourcePaths.append_range(extras.sources);
     // The seasons take most of their slices from the usual world, so theirs hold only the rest.
     const bool direct = opts.package;
     struct Atlas
@@ -1164,6 +1149,24 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
     };
     std::optional<Side<ProfileSources>> gathering;
     if (profileMode && !landSurface) gathering.emplace(capture);
+    {
+        auto fx = std::move(extras.fx);
+        auto &stats = extras.fxStats;
+        BindWorldFxInstances(fx, world, stats);
+        if (!fx.instances.empty())
+        {
+            io::PendingFile fxFile(out / "world.sfx");
+            world::SaveFxCatalog(fxFile.temporary, fx);
+            fxFile.publish();
+            if (world::LoadFxCatalog(out / "world.sfx", world.loadOrderHash, world.worldspaceFormId) != fx)
+                throw std::runtime_error("world.sfx round-trip mismatch");
+            log << "world.sfx: " << fx.assets.size() << " FX assets (" << stats.waterfallInstances
+                << " waterfalls, " << stats.rapidsInstances << " rapids, " << stats.fireInstances
+                << " fires, " << stats.windowInstances << " windows, " << stats.lampInstances
+                << " lamps), " << fx.textures.size() << " textures, "
+                << fs::file_size(out / "world.sfx") / 1e6 << " MB\n";
+        }
+    }
     if (terrainShadows)
     {
         if (landSurface)

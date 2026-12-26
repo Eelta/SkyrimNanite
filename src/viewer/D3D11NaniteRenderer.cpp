@@ -7,6 +7,7 @@
 #include "viewer/StandaloneD3D11.h"
 #include "viewer/TreeSupport.h"
 #include "world/EnableParents.h"
+#include "world/EmittanceCatalog.h"
 #include "world/FxCatalog.h"
 
 #include <DirectXPackedVector.h>
@@ -2665,7 +2666,7 @@ namespace snan::viewer
     }
 
     bool D3D11NaniteRenderer::UploadFxCatalog(const world::FxCatalog* catalog, const world::ParentCatalog* parents,
-                                              std::string* outError)
+                                              std::string* outError, const world::EmittanceCatalog* emittance)
     {
         ClearFxCatalog();
         if (!catalog || catalog->instances.empty() || catalog->vertices.empty() ||
@@ -2811,6 +2812,15 @@ namespace snan::viewer
                     ci.condition = *cond;
             }
             const auto kind = static_cast<world::DistantFxKind>(asset.kind);
+            if (kind == world::DistantFxKind::Window) {
+                ci.windowSource = emittance ? emittance->IndexFor(fi.formId) : 0;
+                if (!ci.windowSource) {
+                    // The retained Dragonsreach HD proxy has authored panes but
+                    // no XEMI link. Keep unlinked copies elsewhere dark.
+                    if (catalog->worldspaceFormId != 0x3cu || fi.formId != 0x5d2beu) continue;
+                    ci.windowSource = -1;
+                }
+            }
             if (kind == world::DistantFxKind::Waterfall) ci.maxDistance = 260000.0f;
             else if (kind == world::DistantFxKind::Rapids) ci.maxDistance = 150000.0f;
             else ci.maxDistance = 110000.0f;
@@ -2982,7 +2992,10 @@ namespace snan::viewer
                 std::memcpy(gpu.world0, inst.world0, sizeof(gpu.world0));
                 std::memcpy(gpu.world1, inst.world1, sizeof(gpu.world1));
                 std::memcpy(gpu.world2, inst.world2, sizeof(gpu.world2));
-                std::memcpy(gpu.pivot, sm.pivot, sizeof(gpu.pivot));
+                // Untextured windows cannot be billboards. Their instance
+                // can carry the palette index in the unused pivot.
+                if (inst.windowSource) gpu.pivot[0] = float(inst.windowSource);
+                else std::memcpy(gpu.pivot, sm.pivot, sizeof(gpu.pivot));
                 gpu.materialAndFade = (sm.materialIndex & 0xFFFFu) | (static_cast<std::uint32_t>(inst.maxDistHalf) << 16u);
                 m_fx.stagedInstances.push_back(gpu);
                 ++idx;
@@ -3044,8 +3057,8 @@ namespace snan::viewer
         m_context->VSSetShader(m_vsFx.Get(), nullptr, 0);
         m_context->PSSetShader(m_psFx.Get(), nullptr, 0);
 
-        ID3D11Buffer* cbs[3] = { m_frameCb.Get(), nullptr, m_fxCb.Get() };
-        m_context->VSSetConstantBuffers(0, 3, cbs);
+        ID3D11Buffer* cbs[4] = { m_frameCb.Get(), nullptr, m_fxCb.Get(), m_emittanceCb.Get() };
+        m_context->VSSetConstantBuffers(0, 4, cbs);
         m_context->PSSetConstantBuffers(0, 3, cbs);
 
         ID3D11ShaderResourceView* vsSrvs[] = { m_fx.vertices.srv.Get(), m_fx.materials.srv.Get(), m_fx.instanceSrv.Get(), m_clusterScratch.srv.Get() };
@@ -4051,7 +4064,7 @@ namespace snan::viewer
             ? m_terrain->Prepare(m_device.Get(), f.sunDir) : TerrainLighting::Binding{};
         f.terrainScaleBias = m_terrainBinding.scaleBias;
         f.terrainBlend = m_terrainBinding.blend;
-        f.sunColor = p.sunColor;
+        f.sunColor = p.nativeLighting ? p.sunColor : HorizonSunlight(p.sunColor, f.sunDir.z);
         f.ambientStrength = 1.0f;
         f.skyColor = p.skyAmbient;
         f.groundColor = p.groundAmbient;

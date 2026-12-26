@@ -574,6 +574,8 @@ struct Runtime {
     std::optional<bool> passive;
     EnbLighting enb;
     Startup startup;
+    autocook::Candidates visitCandidates;
+    std::uint32_t checkedVisit{};
     GroundNoiseSwap groundNoise;
     bool groundShadowsAtStart{}, rebuildAsked{}, inputInstalled{}, presentInstalled{};
     ComPtr<ID3D11Device> device;
@@ -925,14 +927,18 @@ void IndexChildren(RE::TESDataHandler& data) {
         child.dataset = dataset;
         auto& mask = child.footprint;
         mask.Reset(dataset->GetFormID());
+        ActiveCellMask city = mask;
         for (const auto& [key, cell] : w->cellMap) {
             if (!cell || cell->GetRuntimeData().worldSpace != w) continue;
             const auto& d = cell->GetRuntimeData();
+            if (w->GetFormID() == 0x1a26f && (d.cellLand || d.navMeshes))
+                city.ExcludeGrid(key.x, key.y, 3);
             if (cell->cellFlags.any(RE::TESObjectCELL::Flag::kHasTempData) || d.navMeshes ||
                 !d.references.empty() || !d.objectList.empty())
                 // Include the outer wall cells around the walkable area.
                 mask.ExcludeGrid(key.x, key.y, 3);
         }
+        ResolveWhiterunFootprint(mask, city, w->GetFormID(), runtime.perf.generatedMask);
         spdlog::info("[ParentLOD] grid={:08X} dataset={:08X} footprint={}/{} flags={:02X}",
                      w->GetFormID(), dataset->GetFormID(), mask.excludedCount, w->cellMap.size(), w->parentUseFlags.underlying());
     }
@@ -2278,6 +2284,19 @@ void PrepareFrame() {
                            filteredLocalShadowDraws.load(std::memory_order_relaxed));
     }
     runtime.exteriorFrame = world && !loading && (!child || (tes && tes->gridCells && tes->gridCells->cells));
+    // Only after the loading screen has really entered an uncached exterior.
+    // The builder already checked LAND, references, bounds and inheritance.
+    if (runtime.exteriorFrame && !child && runtime.settings.enabled && !runtime.visitCandidates.empty() &&
+        runtime.checkedVisit != gridId) {
+        runtime.checkedVisit = gridId;
+        auto& candidates = runtime.visitCandidates;
+        const auto visit = std::ranges::find(candidates, gridId, &autocook::Candidate::id);
+        if (visit != candidates.end()) {
+            if (!autocook::QueueVisit(runtime.startup.profile, *visit))
+                spdlog::warn("[Cache] Could not queue visit to {}", visit->editor);
+            candidates.erase(visit);
+        }
+    }
     if (runtime.firstGridDraw && runtime.exteriorFrame && runtime.gridStart == std::chrono::steady_clock::time_point{}) {
         runtime.gridStart = std::chrono::steady_clock::now();
         spdlog::info("[ParentLOD] exterior frame={} grid={:08X} dataset={:08X}", runtime.frameNumber, gridId, id);
@@ -4786,6 +4805,19 @@ void InstallLateHooks() {
         spdlog::info("[Bench] passive={} generatedMask={} full={} light={} commonOrder={:016X}",
                      runtime.settings.benchmarkReferenceOnly, plugins.generatedMask, full.size(), light.size(),
                      plugins.commonOrder);
+        const auto& startup = runtime.startup;
+        const auto cacheSettings = autocook::Settings::Load(startup.ini, startup.own);
+        if (!startup.cache.empty() && !runtime.settings.benchmarkReferenceOnly && cacheSettings.automatic &&
+            cacheSettings.discover && cacheSettings.visited) {
+            for (const auto& w : autocook::LoadCandidates(startup.cache)) {
+                const bool isLight = w.id >> 24 == 0xfe;
+                const auto& files = isLight ? light : full;
+                const auto slot = isLight ? (w.id >> 12) & 0xfff : w.id >> 24;
+                if (slot < files.size() && files[slot] == world::NormalizeVirtualPath(w.owner) &&
+                    !runtime.backend->HasWorld(w.id))
+                    runtime.visitCandidates.push_back(w);
+            }
+        }
         runtime.backend->SetLoadedPlugins(std::move(full), std::move(light));
         IndexChildren(*data);
     }

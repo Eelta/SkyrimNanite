@@ -1,4 +1,6 @@
 #include "Bake.h"
+#include "world/EsmWorldScanner.h"
+#include "world/Mo2Profile.h"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -198,6 +200,28 @@ public:
         return code;
     }
 };
+
+Selection discover(const BakeRequest& request, Worker& worker) {
+    // Use exactly the cooker's plugin order, including Creation Club, ESL and
+    // the omitted DynDOLOD slots. Stop at the profile callback before indexing
+    // the texture/mesh trees or opening archives a second time.
+    struct Enumerated {};
+    world::Mo2Options options;
+    options.gameData = request.game.data;
+    options.pluginLists = request.game.pluginLists;
+    options.lenient = true;
+    world::VirtualFileSystem files;
+    std::vector<world::WorldspaceSummary> worlds;
+    std::vector<std::string> warnings;
+    try {
+        world::MountMo2Profile(files, options, [&](const world::Mo2Profile& profile) {
+            worlds = world::EnumerateWorldspaces(profile.plugins, profile.omittedRecords, &warnings);
+            throw Enumerated{};
+        });
+    } catch (const Enumerated&) {}
+    for (const auto& warning : warnings) worker.Log("Warning: skipped " + warning);
+    return SelectWorlds(request.plan, worlds, LoadVisits(request.previous));
+}
 } // namespace
 
 std::wstring Quote(const std::wstring& s) {
@@ -266,6 +290,20 @@ std::vector<std::wstring> CookArguments(const BakeRequest& r, const std::string&
     return a;
 }
 
+void PublishAdditions(const fs::path& build, const fs::path& staged, std::span<const Candidate> attempted) {
+    // One rename per new world. Never move, copy, relink or delete existing worlds or seasons.
+    auto remaining = LoadCandidates(build);
+    std::erase_if(remaining, [&](const auto& w) {
+        if (!std::ranges::contains(attempted, w)) return false;
+        const auto dir = FromUtf8(std::format("{:08X}", w.id));
+        if (present(staged / dir / L"world.ssrc") && !present(build / dir))
+            retry([&](std::error_code& ec) { fs::rename(staged / dir, build / dir, ec); });
+        // Retire failures too. A new profile scan or manual rebuild will try them again.
+        return true;
+    });
+    SaveCandidates(build, remaining);
+}
+
 BakeResult Bake(const BakeRequest& request, const std::function<void(const BakeProgress&)>& report, std::stop_token stop) {
     const auto start = std::chrono::steady_clock::now();
     BakeResult result;
@@ -279,9 +317,35 @@ BakeResult Bake(const BakeRequest& request, const std::function<void(const BakeP
         for (const auto& e : fs::directory_iterator(request.folder))
             if (e.is_directory() && e.path().extension() == L".tmp" && e.path() != work) removeAll(e.path());
 
+        const auto previous = LoadRecord(request.previous);
         fs::path old;
-        if (const auto record = LoadRecord(request.previous); record && record->detail == request.plan.detail)
-            old = request.previous / FromUtf8(record->build);
+        if (previous && previous->detail == request.plan.detail)
+            old = request.previous / FromUtf8(previous->build);
+        const bool extend = !request.additions.empty();
+        Selection selection;
+        bool surveyed = false;
+        auto worlds = request.plan.worlds;
+        if (extend) {
+            if (old.empty() || previous->key != request.key || request.folder != request.previous)
+                throw std::runtime_error("The previous build changed");
+            worker.Log("Keeping " + previous->build + " and adding newly visited worlds");
+            worlds.clear();
+            selection.cook = request.additions;
+        } else if (request.plan.discover) {
+            worker.Report("Finding new lands", 0);
+            try {
+                selection = discover(request, worker);
+                surveyed = true;
+            } catch (const std::exception& e) {
+                worker.Log(std::string("Warning: could not discover worlds. ") + e.what());
+            }
+            worker.CheckStop();
+        }
+        const auto explicitCount = worlds.size();
+        for (const auto& w : selection.cook) {
+            worker.Log(std::format("Adding {} ({:08X}, {})", w.editor, w.id, w.owner));
+            worlds.push_back(std::format("0x{:08X}", w.id));
+        }
         const auto reuseFor = [&](const std::string& world) -> fs::path {
             if (old.empty()) return {};
             for (const auto& folder : WorldFolders(old))
@@ -291,17 +355,18 @@ BakeResult Bake(const BakeRequest& request, const std::function<void(const BakeP
 
         // A season is mostly done by the time that the usual world is.
         constexpr double kSeason = .03;
-        // Cooks one world and gives it its final name, within a part of the progress bar. Returns what went wrong.
-        const auto cook = [&](Worker& worker, size_t index, double first, double share) -> std::string {
-            const auto& world = request.plan.worlds[index];
+        // Cooks one world and gives it its final name, within a part of the progress bar.
+        const auto cook = [&](Worker& worker, size_t index, double first, double share) {
+            const auto& world = worlds[index];
             const bool tamriel = world == "Tamriel";
+            const auto* extra = index < explicitCount ? nullptr : &selection.cook[index - explicitCount];
             const double units = 1 + (tamriel ? kSeason * double(request.plan.seasons.size()) : 0);
             double before = 0;
             const auto range = [&](double unit, double part, double from = 0) {
                 worker.Range(first + share * (before + unit * from) / units, share * unit * part / units);
             };
             const auto cooked = work / FromUtf8("world-" + std::to_string(index));
-            const std::string label = tamriel ? "" : world == "DLC2SolstheimWorld" ? "Solstheim" :
+            const std::string label = extra ? extra->editor : tamriel ? "" : world == "DLC2SolstheimWorld" ? "Solstheim" :
                                       world == "DLC01FalmerValley" ? "Forgotten Vale" : world;
             range(1, .97);
             // 1 only says that some models are missing.
@@ -314,10 +379,7 @@ BakeResult Bake(const BakeRequest& request, const std::function<void(const BakeP
             before = 0;
             if (code > 1 || !present(cooked / L"world.ssrc")) {
                 auto problem = worker.LastError().empty() ? std::format("The cooker stopped with code 0x{:X}", code) : worker.LastError();
-                removeAll(cooked);
-                if (tamriel) throw std::runtime_error(problem);
-                worker.Log("Left out " + world + ". " + problem);
-                return problem;
+                throw std::runtime_error(problem);
             }
             // Second names of files that the builder kit still knows.
             for (const auto* alias : {L"tamriel.sman", L"tamriel_diffuse.satl", L"tamriel_normal.satl"}) removeAll(cooked / alias);
@@ -336,12 +398,26 @@ BakeResult Bake(const BakeRequest& request, const std::function<void(const BakeP
                 std::ofstream label2(cooked / L"world.txt", std::ios::binary);
                 label2 << world;
             }
-            const auto target = work / FromUtf8(worldFolder(cooked));
+            const auto id = worldFolder(cooked);
+            if (extra && std::format("{:08X}", extra->id) != id) throw std::runtime_error("Wrong world in cooker output");
+            const auto target = work / FromUtf8(id);
             retry([&](std::error_code& ec) { fs::rename(cooked, target, ec); });
-            return {};
         };
 
-        const auto count = request.plan.worlds.size();
+        const auto attempt = [&](Worker& job, size_t index, double first, double share) -> std::string {
+            try {
+                cook(job, index, first, share);
+                return {};
+            } catch (const MissingTool&) {
+                throw;
+            } catch (const std::exception& e) {
+                if (worlds[index] == "Tamriel") throw;
+                removeAll(work / FromUtf8("world-" + std::to_string(index)));
+                job.Log("Warning: left out " + worlds[index] + ". " + e.what());
+                return e.what();
+            }
+        };
+        const auto count = worlds.size();
         std::vector<std::string> problems(count);
         if (count > 1 && roomy()) {
             // The smaller worlds take less time together than the first one, so they go beside it.
@@ -357,13 +433,13 @@ BakeResult Bake(const BakeRequest& request, const std::function<void(const BakeP
             Worker other(request, keep, quit.get_token(), std::move(text));
             auto rest = std::async(std::launch::async, [&] {
                 for (size_t i = 1; i < count; ++i)
-                    problems[i] = cook(other, i, double(i - 1) / double(count - 1), 1 / double(count - 1));
+                    problems[i] = attempt(other, i, double(i - 1) / double(count - 1), 1 / double(count - 1));
             });
             const std::stop_callback cancel(stop, [&] { quit.request_stop(); });
             std::exception_ptr failure;
             try {
                 constexpr double first = .9;
-                problems[0] = cook(worker, 0, 0, first);
+                problems[0] = attempt(worker, 0, 0, first);
                 while (rest.wait_for(std::chrono::milliseconds(200)) != std::future_status::ready) {
                     worker.Range(first, 1 - first);
                     const std::lock_guard lock(mutex);
@@ -384,31 +460,44 @@ BakeResult Bake(const BakeRequest& request, const std::function<void(const BakeP
             worker.missingPlacements += other.missingPlacements;
             if (failure) std::rethrow_exception(failure);
         } else
-            for (size_t i = 0; i < count; ++i) problems[i] = cook(worker, i, double(i) / double(count), 1 / double(count));
+            for (size_t i = 0; i < count; ++i) problems[i] = attempt(worker, i, double(i) / double(count), 1 / double(count));
         const auto missing = std::ranges::count_if(problems, [](const auto& p) { return !p.empty(); });
-        if (size_t(missing) == count) throw std::runtime_error(count ? problems.back() : "Nothing to build");
+        if (!extend && size_t(missing) == count) throw std::runtime_error(count ? problems.back() : "Nothing to build");
 
         worker.Range(0, 1);
         worker.Report("Finishing", 1);
         auto& record = result.record;
-        record.build = name;
+        record.build = extend ? previous->build : name;
         record.key = request.key;
         record.detail = request.plan.detail;
-        record.rebuiltFor = request.rebuiltFor;
-        record.failedMeshes = worker.missingMeshes;
-        record.failedPlacements = worker.missingPlacements;
-        record.bytes = folderBytes(work);
+        record.rebuiltFor = extend ? previous->rebuiltFor : request.rebuiltFor;
+        record.failedMeshes = worker.missingMeshes + (extend ? previous->failedMeshes : 0);
+        record.failedPlacements = worker.missingPlacements + (extend ? previous->failedPlacements : 0);
+        record.bytes = folderBytes(work) + (extend ? previous->bytes : 0);
         record.seconds = std::uint32_t(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() + .5);
         SYSTEMTIME now{};
         GetLocalTime(&now);
         record.finished = std::format("{:04}-{:02}-{:02} {:02}:{:02}", now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute);
         worker.CheckStop();
-        retry([&](std::error_code& ec) { fs::rename(work, request.folder / FromUtf8(name), ec); });
+        if (extend) {
+            PublishAdditions(old, work, selection.cook);
+            removeAll(work);
+        } else {
+            if (surveyed && request.plan.visited) SaveCandidates(work, selection.remaining);
+            retry([&](std::error_code& ec) { fs::rename(work, request.folder / FromUtf8(name), ec); });
+        }
         SaveRecord(request.folder, record);
         ClearRequests(request.folder);
+        if (surveyed && request.plan.visited) {
+            try {
+                SaveVisits(request.folder, selection.visited);
+            } catch (const std::exception& e) {
+                worker.Log(std::string("Warning: could not update visit history. ") + e.what());
+            }
+        }
         // Only now is the older build free to go.
         for (const auto& e : fs::directory_iterator(request.folder))
-            if (e.is_directory() && e.path().filename().wstring().starts_with(L"build-") && e.path().filename() != FromUtf8(name))
+            if (e.is_directory() && e.path().filename().wstring().starts_with(L"build-") && e.path().filename() != FromUtf8(record.build))
                 removeAll(e.path());
         if (!request.previous.empty() && !within(request.folder, request.previous)) removeAll(request.previous);
         worker.Log(std::format("Finished in {} s, {:.1f} GB. {} models with {} placements are missing from your mods.", record.seconds,

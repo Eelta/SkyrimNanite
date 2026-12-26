@@ -5,6 +5,12 @@
 #include <memory>
 
 namespace snan::viewer {
+// At sunset the engine can hold the sun on the horizon while the weather
+// still supplies strongly coloured direct light. Fade that excess below
+// the distant shadow map's minimum elevation. Keep the tint and leave
+// neutral light and blue moonlight alone.
+DirectX::XMFLOAT3 HorizonSunlight(DirectX::XMFLOAT3 color, float height) noexcept;
+
 // One worker per uploaded world. A background thread receives a normalized sun
 // direction and returns CPU height data. Only the rendering thread uses D3D.
 class TerrainLighting {

@@ -6,10 +6,12 @@
 #include <filesystem>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
+namespace snan::world { struct WorldspaceSummary; }
 namespace snan::autocook {
 namespace fs = std::filesystem;
 
@@ -21,6 +23,8 @@ const char* Name(Detail detail);
 struct Settings {
     bool automatic = true;
     bool seasons = true;
+    bool discover = true;
+    bool visited = true;
     Detail detail = Detail::Auto;
     fs::path location; // Empty chooses a drive.
     std::vector<std::string> worlds{"Tamriel", "DLC2SolstheimWorld", "DLC01FalmerValley"};
@@ -53,11 +57,33 @@ struct Plan {
     bool snow{};                      // The game's simple snow, which the bake can repeat exactly.
     std::vector<std::string> seasons; // win and aut, for a calendar. One for a fixed season.
     std::vector<std::string> worlds;
+    bool discover{}, visited{}, automatic{true};
     std::uint32_t AtlasSize() const { return detail == Detail::High ? 512 : 256; }
     std::uint32_t GrassStride() const { return detail == Detail::High ? 1 : 3; }
 };
 // detail stays Auto here. The builder decides it from the video memory.
 Plan MakePlan(const Game& game, const Settings& settings);
+
+// The build stores only worlds that still qualify for a first visit. Form IDs are
+// for this load order. Visits match by owning plugin, local ID and EditorID.
+struct Candidate {
+    std::uint32_t id{};
+    std::string editor, owner;
+    bool SameWorld(const Candidate& other) const;
+    bool operator==(const Candidate&) const = default;
+};
+using Candidates = std::vector<Candidate>;
+struct Selection {
+    Candidates cook, remaining, visited;
+};
+Selection SelectWorlds(const Plan& plan, const std::vector<world::WorldspaceSummary>& worlds,
+                       std::span<const Candidate> visits);
+Candidates LoadCandidates(const fs::path& build);
+void SaveCandidates(const fs::path& build, std::span<const Candidate> worlds);
+Candidates LoadVisits(const fs::path& profile);
+void SaveVisits(const fs::path& profile, std::span<const Candidate> worlds);
+// Queues just the file write. Never calls the game or the cooker.
+bool QueueVisit(const fs::path& profile, const Candidate& world) noexcept;
 // Seasons of Skyrim's own setting: 0 off, 1 to 4 fixed, 5 by the calendar.
 std::vector<std::string> SeasonsToBake(std::string_view iniText);
 bool SimpleSnow(std::string_view prefsText);
@@ -125,8 +151,10 @@ struct Verdict {
     std::string reason; // Why it has to be built. Empty when the build is current.
     std::string failed; // The same inputs failed before.
     std::uint64_t key{};
+    Candidates additions; // Only if the published build and all its inputs still match.
     bool Current() const { return reason.empty() && !build.empty(); }
 };
+inline constexpr char visitReason[] = "Building distance for newly visited worlds";
 Verdict Inspect(const Game& game, const Plan& plan, const fs::path& profileFolder);
 
 // All world folders of a build, with their seasons.

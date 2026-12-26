@@ -47,7 +47,7 @@ fs::path stockPath(const Mo2Options& o) {
     }
     throw std::runtime_error("Cannot locate stock Data directory. Supply --stock-data.");
 }
-// The random rules changed in version 3, so only the version the rules were written for is trusted.
+// Selection and seeding depend on the winning DLL, even for the same INI.
 std::pair<unsigned, unsigned> dllVersion(const fs::path& file) {
     DWORD unused{};
     const auto size = GetFileVersionInfoSizeW(file.c_str(), &unused);
@@ -70,11 +70,16 @@ void findSwaps(Mo2Profile& result, const std::vector<fs::path>& roots,
     const auto dll = fs::path("SKSE") / "Plugins" / "po3_BaseObjectSwapper.dll";
     const auto owner = std::ranges::find_if(roots, [&](const auto& r) { return fs::exists(r / dll); });
     if (owner == roots.end()) return;
-    if (const auto [major, minor] = dllVersion(*owner / dll); major != 2 || minor != 6) {
+    const auto [major, minor] = dllVersion(*owner / dll);
+    if (major != 3 && !(major == 2 && minor == 6)) {
         result.swapWarning = "Base Object Swapper " + std::to_string(major) + "." + std::to_string(minor) +
                              " is not supported. Its swapped objects keep their original models at a distance.";
         return;
     }
+    constexpr std::array versions{SwapVersion::v30, SwapVersion::v31, SwapVersion::v32,
+                                  SwapVersion::v33, SwapVersion::v34, SwapVersion::v35};
+    const auto version = major == 2 ? SwapVersion::v26 : versions[std::min<size_t>(minor, versions.size() - 1)];
+    for (auto& swap : swaps) swap.version = version;
     std::ranges::sort(swaps, {}, &SwapFile::name);
     result.swaps = std::move(swaps);
 }

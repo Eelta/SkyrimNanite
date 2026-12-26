@@ -137,6 +137,23 @@ void extractShapeFx(NifFile& file,
     auto* effect = dynamic_cast<BSEffectShaderProperty*>(shader);
     auto* lighting = dynamic_cast<BSLightingShaderProperty*>(shader);
     const auto* alpha = file.GetAlphaProperty(shape);
+    const bool window = kind == world::DistantFxKind::Window;
+    const bool lamp = kind == world::DistantFxKind::Lamp;
+    if (window) {
+        // Dragonsreach's split circles are actual additive triangles. They
+        // carry vertex colour/alpha and external emittance, but no texture.
+        // Never substitute white for a missing authored texture.
+        if (!effect || underBillboard || !(f1 & SLSF1_EXTERNAL_EMITTANCE) ||
+            !(f1 & SLSF1_ZBUFFER_TEST) || (f2 & SLSF2_ZBUFFER_WRITE) ||
+            !alpha || (alpha->flags & 0x1ffu) != 13u || !effect->sourceTexture.get().empty() ||
+            !effect->greyscaleTexture.get().empty() || !shape->name.get().starts_with("WindowGlow"))
+            return;
+    }
+    // Solid self-lit lanterns already go through NaniteDraw. Only add the
+    // missing emission of cutout wicks, never the diffuse housing or flames.
+    if (lamp && (!lighting || !alpha || (alpha->flags & 0x201u) != 0x200u ||
+                 !(f1 & SLSF1_ZBUFFER_TEST) || !(f2 & SLSF2_ZBUFFER_WRITE)))
+        return;
 
     world::FxMaterial mat{};
     std::string srcTex, greyTex;
@@ -150,7 +167,7 @@ void extractShapeFx(NifFile& file,
     if (effect) {
         srcTex = normalizeTexturePath(effect->sourceTexture.get());
         greyTex = normalizeTexturePath(effect->greyscaleTexture.get());
-        if (world::IsDisallowedFxTexturePath(srcTex)) {
+        if (!window && world::IsDisallowedFxTexturePath(srcTex)) {
             ++skippedCount;
             return;
         }
@@ -179,6 +196,7 @@ void extractShapeFx(NifFile& file,
             return;
         }
 
+        if (window) mat.flags |= world::kFxFlagExternalWindow;
         if (isAdditive) mat.flags |= world::kFxFlagAdditive;
         if (f2 & SLSF2_DOUBLE_SIDED) mat.flags |= world::kFxFlagDoubleSided;
         if ((f1 & SLSF1_GREYSCALETOPALETTE_COLOR) && !greyTex.empty() && !world::IsDisallowedFxTexturePath(greyTex))
@@ -192,7 +210,7 @@ void extractShapeFx(NifFile& file,
         }
         if (kind == world::DistantFxKind::Waterfall || kind == world::DistantFxKind::Rapids ||
             (f2 & SLSF2_EFFECT_LIGHTING) != 0u) {
-            if (kind != world::DistantFxKind::Fire)
+            if (kind != world::DistantFxKind::Fire && !window)
                 mat.flags |= world::kFxFlagLit;
         }
         // textureClampMode: bit 1 = wrap S (U), bit 0 = wrap T (V)
@@ -219,8 +237,8 @@ void extractShapeFx(NifFile& file,
         mat.falloff[2] = std::isfinite(effect->falloffStartOpacity) ? std::clamp(effect->falloffStartOpacity, 0.f, 1.f) : 1.f;
         mat.falloff[3] = std::isfinite(effect->falloffStopOpacity) ? std::clamp(effect->falloffStopOpacity, 0.f, 1.f) : 0.f;
         extractUvScroll(file, effect, mat.uvScroll);
-    } else if (lighting && kind == world::DistantFxKind::Fire) {
-        // Capture self-emissive opaque/cutout ember beds (e.g. Embers XD mx_embers_c/g).
+    } else if (lighting && (kind == world::DistantFxKind::Fire || lamp)) {
+        // Capture self-emissive ember beds and alpha-tested lamp wicks.
         if ((f1 & SLSF1_OWN_EMIT) == 0u || (f1 & SLSF1_EXTERNAL_EMITTANCE) != 0u || underBillboard) {
             ++skippedCount;
             return;
@@ -244,7 +262,12 @@ void extractShapeFx(NifFile& file,
         }
         mat.flags |= world::kFxFlagOpaqueEmissive;
         if (f2 & SLSF2_DOUBLE_SIDED) mat.flags |= world::kFxFlagDoubleSided;
-        if ((f2 & SLSF2_GLOW_MAP) && !greyTex.empty() && !world::IsDisallowedFxTexturePath(greyTex))
+        if (lamp) {
+            // The stock Candles01 cutouts supply a _g map in slot 2
+            // without setting the glow-map technique bit.
+            if (!greyTex.ends_with("_g.dds") || world::IsDisallowedFxTexturePath(greyTex)) return;
+            mat.flags |= world::kFxFlagLampGlow | world::kFxFlagAdditive | world::kFxFlagGlowMap;
+        } else if ((f2 & SLSF2_GLOW_MAP) && !greyTex.empty() && !world::IsDisallowedFxTexturePath(greyTex))
             mat.flags |= world::kFxFlagGlowMap;
         if ((f2 & SLSF2_VERTEX_COLORS) && shape->HasVertexColors()) mat.flags |= world::kFxFlagVertexColor;
         if (alpha && (alpha->flags & (1u << 9)))
@@ -400,19 +423,20 @@ void walkFxNode(NifFile& file,
 
 } // namespace
 
-world::FxCatalog ExtractWorldFx(const world::ScannedWorldspace& world,
-                                const world::VirtualFileSystem& vfs,
-                                uint32_t threads,
-                                std::vector<std::string>* outSourcePaths,
-                                const world::VirtualFileSystem* fallback,
-                                WorldFxExtractStats* outStats) {
+world::FxCatalog ExtractWorldFxAssets(const world::ScannedWorldspace& world,
+                                      const world::VirtualFileSystem& vfs,
+                                      uint32_t threads,
+                                      std::vector<std::string>* outSourcePaths,
+                                      const world::VirtualFileSystem* fallback,
+                                      WorldFxExtractStats* outStats) {
     world::FxCatalog catalog;
     catalog.loadOrderHash = world.loadOrderHash;
     catalog.worldspaceFormId = world.worldspaceFormId;
     catalog.textureSize = 128u;
     WorldFxExtractStats stats{};
 
-    // 1. Identify eligible FX meshes that actually have at least one placement.
+    // The detailed city meshes already have indices, but their placements
+    // are conditional on both atlases passing validation later in the cook.
     std::vector<uint8_t> meshUsed(world.meshes.size(), 0u);
     for (const auto& inst : world.instances) {
         if (inst.meshIndex < meshUsed.size()) meshUsed[inst.meshIndex] = 1u;
@@ -423,8 +447,8 @@ world::FxCatalog ExtractWorldFx(const world::ScannedWorldspace& world,
     };
     std::vector<Candidate> candidates;
     for (uint32_t i = 0; i < world.meshes.size(); ++i) {
-        if (!meshUsed[i]) continue;
         const auto kind = world::ClassifyDistantFxPath(world.meshes[i].path);
+        if (!meshUsed[i] && kind != world::DistantFxKind::Window) continue;
         if (kind != world::DistantFxKind::None)
             candidates.push_back({i, kind});
     }
@@ -485,11 +509,6 @@ world::FxCatalog ExtractWorldFx(const world::ScannedWorldspace& world,
             if (!sm.greyscaleTexPath.empty()) texSet.insert(sm.greyscaleTexPath);
         }
     }
-    if (texSet.empty()) {
-        if (outStats) *outStats = stats;
-        return catalog;
-    }
-
     std::vector<std::string> sortedTex(texSet.begin(), texSet.end());
     std::ranges::sort(sortedTex);
     if (sortedTex.size() > 255u) sortedTex.resize(255u);
@@ -504,7 +523,7 @@ world::FxCatalog ExtractWorldFx(const world::ScannedWorldspace& world,
     atlasOpts.maxSlices = 256u;
     atlasOpts.kind = AtlasKind::Diffuse;
     atlasOpts.format = AtlasFormat::RGBA8;
-    const auto baked = BakeDistantTextureAtlas(vfs, sortedTex, atlasOpts, fallback);
+    const auto baked = sortedTex.empty() ? SnanTextureAtlas{} : BakeDistantTextureAtlas(vfs, sortedTex, atlasOpts, fallback);
 
     // Compute slice stride of SnanTextureAtlas (RGBA8 mip pyramid: 128..1).
     size_t sliceStride = 0;
@@ -526,7 +545,6 @@ world::FxCatalog ExtractWorldFx(const world::ScannedWorldspace& world,
     stats.uniqueTextures = static_cast<uint32_t>(catalog.textures.size());
 
     // 5. Pack assets, submeshes, materials, vertices, indices.
-    std::unordered_map<uint32_t, uint32_t> meshToFxAsset;
     for (auto& em : results) {
         if (em.submeshes.empty()) continue;
         world::FxAsset asset{};
@@ -539,12 +557,15 @@ world::FxCatalog ExtractWorldFx(const world::ScannedWorldspace& world,
 
         for (auto& sm : em.submeshes) {
             const auto srcIt = texSliceMap.find(sm.sourceTexPath);
-            if (srcIt == texSliceMap.end()) continue; // Texture absent from VFS: skip rather than drawing solid white!
-            sm.material.sourceSlice = srcIt->second;
+            if (srcIt != texSliceMap.end())
+                sm.material.sourceSlice = srcIt->second;
+            else if (!(sm.material.flags & world::kFxFlagExternalWindow))
+                continue;
             if (!sm.greyscaleTexPath.empty()) {
                 if (const auto greyIt = texSliceMap.find(sm.greyscaleTexPath); greyIt != texSliceMap.end()) {
                     sm.material.greyscaleSlice = greyIt->second;
                 } else {
+                    if (sm.material.flags & world::kFxFlagLampGlow) continue;
                     sm.material.flags &= ~(world::kFxFlagGreyscaleColor | world::kFxFlagGreyscaleAlpha | world::kFxFlagGlowMap);
                 }
             }
@@ -578,17 +599,21 @@ world::FxCatalog ExtractWorldFx(const world::ScannedWorldspace& world,
         const float dz = 0.5f * (maxB[2] - minB[2]);
         asset.boundsRadius = std::max(1.f, std::sqrt(dx * dx + dy * dy + dz * dz));
 
-        const uint32_t assetIdx = static_cast<uint32_t>(catalog.assets.size());
         catalog.assets.push_back(asset);
-        meshToFxAsset.emplace(em.swldMeshIndex, assetIdx);
     }
     stats.extractedAssets = static_cast<uint32_t>(catalog.assets.size());
-    if (catalog.assets.empty()) {
-        if (outStats) *outStats = stats;
-        return catalog;
-    }
+    if (outStats) *outStats = stats;
+    return catalog;
+}
 
-    // 6. Collect matching worldspace placements.
+void BindWorldFxInstances(world::FxCatalog& catalog, const world::ScannedWorldspace& world,
+                          WorldFxExtractStats& stats) {
+    catalog.instances.clear();
+    stats.waterfallInstances = stats.rapidsInstances = stats.fireInstances = stats.windowInstances = stats.lampInstances = 0;
+    if (catalog.assets.empty()) return;
+    std::unordered_map<uint32_t, uint32_t> meshToFxAsset;
+    for (uint32_t i = 0; i < catalog.assets.size(); ++i)
+        meshToFxAsset.emplace(catalog.assets[i].swldMeshIndex, i);
     for (const auto& inst : world.instances) {
         const auto it = meshToFxAsset.find(inst.meshIndex);
         if (it == meshToFxAsset.end()) continue;
@@ -610,17 +635,9 @@ world::FxCatalog ExtractWorldFx(const world::ScannedWorldspace& world,
         if (kind == world::DistantFxKind::Waterfall) ++stats.waterfallInstances;
         else if (kind == world::DistantFxKind::Rapids) ++stats.rapidsInstances;
         else if (kind == world::DistantFxKind::Fire) ++stats.fireInstances;
+        else if (kind == world::DistantFxKind::Window) ++stats.windowInstances;
+        else if (kind == world::DistantFxKind::Lamp) ++stats.lampInstances;
     }
-    if (catalog.instances.empty()) {
-        catalog.textures.clear();
-        catalog.materials.clear();
-        catalog.vertices.clear();
-        catalog.indices.clear();
-        catalog.submeshes.clear();
-        catalog.assets.clear();
-    }
-    if (outStats) *outStats = stats;
-    return catalog;
 }
 
 } // namespace snan::pipeline

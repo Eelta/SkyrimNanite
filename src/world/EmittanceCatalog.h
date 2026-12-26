@@ -41,6 +41,14 @@ struct EmittanceCatalog {
     std::vector<EmittanceSource> sources;          // Sorted by sourceFormId, at most 255 entries
     std::vector<EmittanceAssignment> assignments;  // Sorted by placementFormId
     bool operator==(const EmittanceCatalog&) const = default;
+
+    [[nodiscard]] uint8_t IndexFor(uint32_t placement) const noexcept {
+        const auto it = std::ranges::lower_bound(assignments, placement, {}, &EmittanceAssignment::placementFormId);
+        if (it == assignments.end() || it->placementFormId != placement ||
+            it->sourceIndex > kMaxEmittanceSources || it->sourceIndex > sources.size())
+            return 0;
+        return static_cast<uint8_t>(it->sourceIndex);
+    }
 };
 
 // Exact 4-phase Skyrim time-of-day weights [Sunrise, Day, Sunset, Night] summing to 1.0.

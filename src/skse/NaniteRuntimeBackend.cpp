@@ -1196,7 +1196,8 @@ void NaniteRuntimeBackend::UploadPendingDataset(const Config& settings) {
     if (dataset->scene.fx && !dataset->scene.fx->instances.empty()) {
         std::string fxErr;
         const auto fxStart = std::chrono::steady_clock::now();
-        if (renderer_.UploadFxCatalog(dataset->scene.fx.get(), dataset->scene.parents.get(), &fxErr)) {
+        if (renderer_.UploadFxCatalog(dataset->scene.fx.get(), dataset->scene.parents.get(), &fxErr,
+                                      dataset->scene.emittance.get())) {
             spdlog::info("[DistantFX] uploaded {} assets ({} instances, {} textures) in {:.1f} ms",
                          dataset->scene.fx->assets.size(), dataset->scene.fx->instances.size(),
                          dataset->scene.fx->textures.size(),

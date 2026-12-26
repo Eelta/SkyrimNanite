@@ -90,8 +90,19 @@ DistantFxKind ClassifyDistantFxPath(std::string_view rawPath) noexcept {
     static constexpr auto kDenyDirs = std::to_array<std::string_view>({
         "\\markers\\", "\\sky\\", "\\ambient\\"
     });
-    if (hasAnySubstring(file, kDeny) || hasAnySubstring(file, kDenyExtra) || hasAnySubstring(p, kDenyDirs))
+    if (hasAnySubstring(file, kDeny) || hasAnySubstring(p, kDenyDirs))
         return DistantFxKind::None;
+
+    // Nolvus keeps the round WindowGlow panes on the HD proxy itself.
+    // Other LODs, including the city-wide glow proxy, stay excluded.
+    if (p == "meshes\\architecture\\whiterun\\wrbuildings\\wrcastlemainbuilding01_hdlod.nif" ||
+        (p.starts_with("meshes\\architecture\\whiterun\\wrbuildings\\wrcastle") && !file.contains("lod")))
+        return DistantFxKind::Window;
+    if (p == "meshes\\clutter\\common\\candlelanternwithcandle01.nif" ||
+        (p.starts_with("meshes\\clutter\\ruins\\ruinsfloorcandlelamp") &&
+         (file.ends_with("on.nif") || file.ends_with("on02.nif"))))
+        return DistantFxKind::Lamp;
+    if (hasAnySubstring(file, kDenyExtra)) return DistantFxKind::None;
 
     if (file.starts_with("fxwaterfall") || file.contains("waterfall"))
         return DistantFxKind::Waterfall;

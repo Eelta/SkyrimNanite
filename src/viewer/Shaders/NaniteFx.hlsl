@@ -1,5 +1,5 @@
 // SkyrimNanite - distant transparent & emissive FX overlay pass (vs_5_0 / ps_5_0).
-// Renders waterfalls, rapids, campfires, and glowing ember beds strictly depth-read-only
+// Renders water, fire, lamp and window effects strictly depth-read-only
 // after CompositeIntoSkyrim (standard-Z) or standalone opaque/grass pass (reverse-Z).
 
 #include "NaniteCommon.hlsli"
@@ -19,6 +19,8 @@
 #define FX_FLAG_OPAQUE_EMISSIVE 2048u
 #define FX_FLAG_GLOW_MAP        4096u
 #define FX_FLAG_BILLBOARD_Z     8192u
+#define FX_FLAG_EXTERNAL_WINDOW 16384u
+#define FX_FLAG_LAMP_GLOW       32768u
 
 struct FxGpuVertex // 36 bytes (mirrors world::FxVertex)
 {
@@ -134,6 +136,11 @@ void CSCullFx(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
     }
 }
 #else
+cbuffer NaniteEmittanceCB : register(b3)
+{
+    float4 EmittanceColors[256];
+};
+
 cbuffer FxPassCB : register(b2)
 {
     row_major float4x4 FxViewProj; // Camera-relative (around FxOrigin) when FxCameraRelative != 0, else world-space
@@ -210,6 +217,13 @@ VSOut VSMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
     o.normal = worldNorm;
     o.uv = v.uv;
     o.color = UnpackRgba8(v.colorRgba8);
+    // A window has no billboard transform. Its spare pivot.x carries the
+    // same placement index as NaniteDraw's textured panes.
+    if (mat.flags & FX_FLAG_EXTERNAL_WINDOW)
+    {
+        const int source = int(inst.pivot.x);
+        o.color.rgb *= source < 0 ? WindowGlow.rgb : EmittanceColors[source & 255].rgb;
+    }
     o.matIdx = matIdx;
     o.maxDist = max(f16tof32(inst.materialAndFade >> 16u) * 16.0f, 10000.0f);
     o.clipDist = EnableClipPlane != 0u ? dot(float4(worldPos, 1.0f), ClipPlane) : 1.0f;
@@ -255,7 +269,8 @@ float4 PSMain(VSOut input, bool frontFace : SV_IsFrontFace) : SV_Target0
             const float3 gTex = FxAtlas.SampleGrad(LinearWrap, float3(uv, float(mat.greyscaleSlice)), uvDx, uvDy).rgb;
             emitMask = saturate((gTex - 0.04f) * (1.0f / 0.96f));
         }
-        const float3 litDiff = srcTex.rgb * (EvaluateAmbient(normalize(input.normal), 0.5f) * AmbientStrength);
+        const float3 litDiff = (flags & FX_FLAG_LAMP_GLOW) ? 0.f :
+            srcTex.rgb * (EvaluateAmbient(normalize(input.normal), 0.5f) * AmbientStrength);
         rgb = litDiff + min(mat.baseColor.rgb * mat.baseColorScale * emitMask, float3(3.5f, 3.5f, 3.5f));
         alpha = mat.baseColor.a;
     }
@@ -263,7 +278,7 @@ float4 PSMain(VSOut input, bool frontFace : SV_IsFrontFace) : SV_Target0
     {
         rgb = srcTex.rgb * mat.baseColor.rgb;
         alpha = srcTex.a * mat.baseColor.a;
-        if ((flags & FX_FLAG_VERTEX_COLOR) != 0u)
+        if ((flags & (FX_FLAG_VERTEX_COLOR | FX_FLAG_EXTERNAL_WINDOW)) != 0u)
             rgb *= input.color.rgb;
         if ((flags & FX_FLAG_VERTEX_ALPHA) != 0u)
             alpha *= input.color.a;

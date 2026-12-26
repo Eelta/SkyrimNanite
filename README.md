@@ -37,4 +37,4 @@ python -B scripts\package_mod.py
 
 ## Runtime defaults
 
-Default settings ship in `package/SKSE/Plugins/SkyrimNanite.ini`. By default, the first-launch builder cooks `Tamriel,DLC2SolstheimWorld,DLC01FalmerValley`, skips missing DLC, and uses Tamriel's resident cache for the five walled cities (`WhiterunWorld`, `SolitudeWorld`, `WindhelmWorld`, `RiftenWorld`, `MarkarthWorld`).
+Default settings ship in `package/SKSE/Plugins/SkyrimNanite.ini`. By default, `Worlds=auto` cooks `Tamriel`, `DLC2SolstheimWorld`, `DLC01FalmerValley`, and up to three large standalone modded exterior worlds (skipping missing DLC and walled cities), `AutoCookVisitedWorlds=true` adds other visited exterior worlds on the next launch, and the five walled cities (`WhiterunWorld`, `SolitudeWorld`, `WindhelmWorld`, `RiftenWorld`, `MarkarthWorld`) reuse Tamriel's resident cache automatically. Base Object Swapper 2.6 through 3.5+ deterministic rules are supported.

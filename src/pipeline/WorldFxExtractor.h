@@ -15,18 +15,23 @@ struct WorldFxExtractStats {
     uint32_t waterfallInstances{};
     uint32_t rapidsInstances{};
     uint32_t fireInstances{};
+    uint32_t windowInstances{};
+    uint32_t lampInstances{};
     uint32_t uniqueTextures{};
     uint32_t skippedSubmeshes{};
 };
 
-// Extract distant waterfalls, rapids, and fire/ember FX from eligible worldspace NIFs into a
-// self-contained world.sfx catalog (including smooth 128x128 RGBA8 textures).
+// Parse geometry and textures while the city replacements are still being cooked.
 // Appends every accessed NIF and DDS path into outSourcePaths for world.ssrc binding.
-world::FxCatalog ExtractWorldFx(const world::ScannedWorldspace& world,
-                                const world::VirtualFileSystem& vfs,
-                                uint32_t threads,
-                                std::vector<std::string>* outSourcePaths = nullptr,
-                                const world::VirtualFileSystem* fallback = nullptr,
-                                WorldFxExtractStats* outStats = nullptr);
+world::FxCatalog ExtractWorldFxAssets(const world::ScannedWorldspace& world,
+                                      const world::VirtualFileSystem& vfs,
+                                      uint32_t threads,
+                                      std::vector<std::string>* outSourcePaths = nullptr,
+                                      const world::VirtualFileSystem* fallback = nullptr,
+                                      WorldFxExtractStats* outStats = nullptr);
+
+// Bind only placements that survived the final city-building selection.
+void BindWorldFxInstances(world::FxCatalog& catalog, const world::ScannedWorldspace& world,
+                          WorldFxExtractStats& stats);
 
 } // namespace snan::pipeline

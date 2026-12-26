@@ -34,6 +34,17 @@ constexpr float fadeSeconds = .12f;
 constexpr float lowestSun = .07f;
 }
 
+DirectX::XMFLOAT3 HorizonSunlight(DirectX::XMFLOAT3 color, float height) noexcept {
+    constexpr float shadowStart = .04f; // DistantSun and DistantSun.hlsli
+    if (height >= shadowStart || color.x <= color.y || color.y <= color.z || color.z < 0.f) return color;
+    // Only attenuate amber light. This component peaks when green is
+    // midway between red and blue and goes to zero at either hue boundary.
+    const float amber = 2.f * std::min(color.x - color.y, color.y - color.z);
+    const float t = std::clamp(height / shadowStart, 0.f, 1.f);
+    const float scale = std::lerp(1.f - amber / color.x, 1.f, t * t * (3.f - 2.f * t));
+    return {color.x * scale, color.y * scale, color.z * scale};
+}
+
 struct TerrainLighting::State {
     const world::TerrainHeightfield field;
     const world::TerrainHeightfield casters;

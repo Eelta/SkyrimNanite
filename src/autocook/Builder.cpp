@@ -108,10 +108,20 @@ Setup prepare(const Options& o) {
 
 BakeResult runBake(BakeRequest request, const std::function<void(const BakeProgress&)>& report, std::stop_token stop) {
     // The key covers the setting as written. The card's answer only decides what is built.
-    request.key = InputKey(request.game, request.plan);
-    if (request.plan.detail == Detail::Auto) request.plan.detail = detailForThisCard();
+    const auto detail = request.plan.detail == Detail::Auto ? detailForThisCard() : request.plan.detail;
+    // Validate again under the builder mutex, including loose assets and plugin timestamps.
+    const auto previous = LoadRecord(request.previous);
+    if (request.folder == request.previous && previous && previous->detail == detail &&
+        request.plan.visited && !LoadVisits(request.folder).empty()) {
+        auto check = Inspect(request.game, request.plan, request.folder);
+        request.key = check.key;
+        request.additions = std::move(check.additions);
+    } else {
+        request.key = InputKey(request.game, request.plan);
+    }
+    request.plan.detail = detail;
     auto result = Bake(request, report, stop);
-    if (result.code == Failed && !result.temporary) {
+    if (result.code == Failed && !result.temporary && request.additions.empty()) {
         try {
             SaveFailure(request.folder, {request.key, result.message});
             DeleteFileW((request.folder / L"rebuild.txt").c_str());
@@ -334,6 +344,7 @@ public:
         child(L"STATIC", again ? L"Updating the distance for your mods" : L"Building the distance for your mods", SS_NOPREFIX,
               24, 18, 532, 28, 0, large_);
         child(L"STATIC",
+              setup_.request.rebuiltFor == visitReason ? L"Building distant scenery for the new lands you visited. Skyrim starts when it is done." :
               again ? L"Your mods, load order or settings changed. Unchanged models and textures are used again. Skyrim starts when it is done."
                     : L"SkyrimNanite draws far away trees, buildings and grass from your own mods. This happens once, "
                       L"then Skyrim starts. Shift+Home opens the settings in the game.",

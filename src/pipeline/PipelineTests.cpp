@@ -13,6 +13,7 @@
 #include "pipeline/BinaryFile.h"
 #include "pipeline/CutoutCoverage.h"
 #include "pipeline/WorldCooker.h"
+#include "pipeline/WorldFxExtractor.h"
 #include "pipeline/ModelGeometryCache.h"
 #include "pipeline/ProfileSources.h"
 #include "pipeline/ReadAhead.h"
@@ -588,6 +589,122 @@ TEST_CASE("LoadNif ignores authored root NiNode transform while keeping child tr
     CHECK(std::abs(meshes[0].vertices[0].position[1] - 5.f) < 1e-4f);
     CHECK(std::abs(meshes[0].vertices[0].position[2] - 0.f) < 1e-4f);
     CHECK(std::abs(meshes[0].vertices[1].position[0] - 12.f) < 1e-4f);
+}
+
+TEST_CASE("Untextured WindowGlow panes follow the final city placement", "[synthetic][fx]")
+{
+    Scratch temp;
+    world::ScannedWorldspace w;
+    SECTION("Detailed Dragonsreach")
+    {
+        w.meshes.push_back({"meshes\\architecture\\whiterun\\wrbuildings\\wrcastlemainbuilding01.nif"});
+    }
+    SECTION("Retained Dragonsreach HD proxy")
+    {
+        w.meshes.push_back({"meshes\\architecture\\whiterun\\wrbuildings\\wrcastlemainbuilding01_hdlod.nif"});
+        CHECK_FALSE(world::IsEligibleDistantFxPath("meshes\\architecture\\whiterun\\wrbuildings\\wrcastlemainbuilding01lod.nif"));
+        CHECK_FALSE(world::IsEligibleDistantFxPath("meshes\\architecture\\whiterun\\wrbuildings\\wrcastlebridge01_hdlod.nif"));
+    }
+    const auto path = temp.path / w.meshes.front().path;
+    fs::create_directories(path.parent_path());
+    nifly::NifFile file;
+    file.Create(nifly::NiVersion::getSSE());
+    const std::vector<nifly::Vector3> xyz{{0, 0, 0}, {4, 0, 0}, {0, 4, 0}};
+    const std::vector<nifly::Vector2> uv{{0, 0}, {1, 0}, {0, 1}};
+    const std::vector<nifly::Triangle> tris{{0, 1, 2}};
+    auto add = [&](const char *name, uint16_t blend, std::string texture) {
+        auto *shape = file.CreateShapeFromData(name, &xyz, &tris, &uv);
+        REQUIRE(shape);
+        auto effect = std::make_unique<nifly::BSEffectShaderProperty>();
+        effect->shaderFlags1 = nifly::SLSF1_EXTERNAL_EMITTANCE | nifly::SLSF1_ZBUFFER_TEST;
+        effect->shaderFlags2 = 0;
+        effect->sourceTexture = texture;
+        effect->baseColor = {1, 1, 1, 1};
+        effect->baseColorScale = 2.5f;
+        auto id = shape->ShaderPropertyRef()->index;
+        REQUIRE(file.GetHeader().ReplaceBlock(id, std::move(effect)) == id);
+        auto alpha = std::make_unique<nifly::NiAlphaProperty>();
+        alpha->flags = blend;
+        file.AssignAlphaProperty(shape, std::move(alpha));
+    };
+    add("WindowGlow01", 4109, "");
+    add("WindowGlow02", 4109, "textures\\missing.dds");
+    add("WindowGlow03", 0, "");
+    add("Mist", 4109, "");
+    REQUIRE(file.Save(path, {.optimize = false, .sortBlocks = false}) == 0);
+    world::VirtualFileSystem vfs;
+    vfs.MountLooseRoot(temp.path);
+    WorldFxExtractStats stats;
+    auto fx = ExtractWorldFxAssets(w, vfs, 1);
+    REQUIRE(fx.materials.size() == 1);
+    const auto flags = fx.materials.front().flags;
+    CHECK((flags & world::kFxFlagExternalWindow) != 0);
+    CHECK((flags & world::kFxFlagAdditive) != 0);
+    CHECK((flags & world::kFxFlagLit) == 0);
+    CHECK(fx.materials.front().baseColorScale == 2.5f);
+    CHECK(fx.textures.empty());
+    BindWorldFxInstances(fx, w, stats);
+    CHECK(fx.instances.empty());
+    w.instances.push_back({0x56ac0});
+    w.instances.back().cellX = 6;
+    BindWorldFxInstances(fx, w, stats);
+    REQUIRE(fx.instances.size() == 1);
+    CHECK(fx.instances.front().formId == 0x56ac0);
+    CHECK(fx.instances.front().cellX == 6);
+    CHECK(stats.windowInstances == 1);
+    world::SaveFxCatalog(temp.path / "world.sfx", fx);
+    CHECK(world::LoadFxCatalog(temp.path / "world.sfx", 0, 0) == fx);
+}
+
+TEST_CASE("Only self-lit cutout lamp wicks with a readable glow mask are added", "[synthetic][fx]")
+{
+    Scratch temp;
+    world::ScannedWorldspace w;
+    w.meshes.push_back({"meshes\\clutter\\common\\candlelanternwithcandle01.nif"});
+    w.instances.push_back({42});
+    const auto path = temp.path / w.meshes.front().path;
+    fs::create_directories(path.parent_path());
+    fs::create_directories(temp.path / "textures");
+    writeDds(temp.path / "textures/candle.dds", false);
+    writeDds(temp.path / "textures/candle_g.dds", false);
+    nifly::NifFile file;
+    file.Create(nifly::NiVersion::getSSE());
+    const std::vector<nifly::Vector3> xyz{{0, 0, 0}, {4, 0, 0}, {0, 4, 0}};
+    const std::vector<nifly::Vector2> uv{{0, 0}, {1, 0}, {0, 1}};
+    const std::vector<nifly::Triangle> tris{{0, 1, 2}};
+    const auto add = [&](const char *name, uint16_t flags, std::string mask) {
+        auto *shape = file.CreateShapeFromData(name, &xyz, &tris, &uv);
+        REQUIRE(shape);
+        auto *shader = dynamic_cast<nifly::BSLightingShaderProperty *>(file.GetShader(shape));
+        REQUIRE(shader);
+        shader->shaderFlags1 = nifly::SLSF1_OWN_EMIT | nifly::SLSF1_ZBUFFER_TEST;
+        shader->shaderFlags2 = nifly::SLSF2_ZBUFFER_WRITE;
+        shader->emissiveColor = {1.f, .8f, .4f};
+        shader->emissiveMultiple = 1.14f;
+        std::string diffuse = "textures\\candle.dds";
+        file.SetTextureSlot(shape, diffuse, 0);
+        file.SetTextureSlot(shape, mask, 2);
+        auto alpha = std::make_unique<nifly::NiAlphaProperty>();
+        alpha->flags = flags;
+        alpha->threshold = 128;
+        file.AssignAlphaProperty(shape, std::move(alpha));
+    };
+    add("Wick", 4844, "textures\\candle_g.dds");
+    add("Opaque", 0, "textures\\candle_g.dds");
+    add("Missing", 4844, "textures\\missing_g.dds");
+    add("NoMask", 4844, "");
+    REQUIRE(file.Save(path, {.optimize = false, .sortBlocks = false}) == 0);
+    world::VirtualFileSystem vfs;
+    vfs.MountLooseRoot(temp.path);
+    auto fx = ExtractWorldFxAssets(w, vfs, 1);
+    REQUIRE(fx.materials.size() == 1);
+    const auto &mat = fx.materials.front();
+    CHECK((mat.flags & world::kFxFlagLampGlow) != 0);
+    CHECK((mat.flags & world::kFxFlagAdditive) != 0);
+    CHECK((mat.flags & world::kFxFlagGlowMap) != 0);
+    CHECK(mat.greyscaleSlice != 0);
+    CHECK(mat.alphaThreshold == 128.f / 255.f);
+    CHECK_FALSE(world::IsEligibleDistantFxPath("meshes\\clutter\\ruins\\ruinsfloorcandlelampsmoff.nif"));
 }
 
 TEST_CASE("Native water surfaces cannot become opaque white geometry", "[synthetic][water]")

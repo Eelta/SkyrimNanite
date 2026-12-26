@@ -195,9 +195,11 @@ struct WorldspaceSummary {
     bool outOfActiveCellWindow{};
     bool hasLodCandidate{};
 };
-// Fast WRLD-only enumeration across active plugins in load order.
+// With warnings, skip malformed individual WRLDs whose record/group boundaries
+// are known. A broken load order or unreadable plugin still fails the scan.
 std::vector<WorldspaceSummary> EnumerateWorldspaces(const std::vector<std::filesystem::path>& plugins,
-                                                    std::span<const std::string> omittedRecords = {});
+                                                    std::span<const std::string> omittedRecords = {},
+                                                    std::vector<std::string>* warnings = nullptr);
 // Resolve an EditorID without counting every world's cells and references.
 uint32_t FindWorldspaceId(const std::vector<std::filesystem::path>& plugins, std::string_view spec,
                           std::span<const std::string> omittedRecords = {});

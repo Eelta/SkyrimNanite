@@ -14,6 +14,8 @@ enum class DistantFxKind : uint8_t {
     Waterfall = 1,
     Rapids = 2,
     Fire = 3,
+    Window = 4,
+    Lamp = 5,
 };
 
 enum FxMaterialFlags : uint32_t {
@@ -32,11 +34,13 @@ enum FxMaterialFlags : uint32_t {
     kFxFlagOpaqueEmissive = 1u << 11u,// BSLightingShaderProperty self-emissive coals/embers
     kFxFlagGlowMap = 1u << 12u,       // greyscaleSlice stores a BSLSP glow map (_g.dds)
     kFxFlagBillboardZ = 1u << 13u,    // Cylindrical Z-axis billboard (for fire flame cards)
+    kFxFlagExternalWindow = 1u << 14u, // Untextured additive pane, lit by the placement's XEMI
+    kFxFlagLampGlow = 1u << 15u,     // Only the luminous part of an alpha-tested lamp
 };
 
 // Strict path allowlist for distant FX extraction.
-// Waterfalls, rapids, campfires, and fire/ember emitters are allowed; fog, mist,
-// smoke, spray, steam, snow ribbons, clouds, godrays, birds, and decals are rejected.
+// Includes waterfalls, rapids, fires, selected cutout lamps and castle windows.
+// Excludes atmospheric cards, wildlife, decals and city-wide glow proxies.
 [[nodiscard]] DistantFxKind ClassifyDistantFxPath(std::string_view normalizedPath) noexcept;
 [[nodiscard]] bool IsEligibleDistantFxPath(std::string_view normalizedPath) noexcept;
 [[nodiscard]] bool IsDisallowedFxTexturePath(std::string_view normalizedPath) noexcept;

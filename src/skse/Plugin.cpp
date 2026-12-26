@@ -49,7 +49,7 @@ bool Supported(const REL::Version& runtime) {
 extern "C" __declspec(dllexport) constinit auto SKSEPlugin_Version = []() noexcept {
     SKSE::PluginVersionData version{};
     version.PluginName("SkyrimNanite");
-    version.PluginVersion(REL::Version{0, 2, 0});
+    version.PluginVersion(REL::Version{0, 2, 1});
     version.UsesAddressLibrary();
     version.UsesUpdatedStructs();
     return version;
@@ -75,7 +75,7 @@ extern "C" __declspec(dllexport) bool SKSEPlugin_Load(const SKSE::LoadInterface*
         spdlog::set_default_logger(std::move(log));
     }
     SKSE::AllocTrampoline(128);
-    spdlog::info("SkyrimNanite loaded on {} (plugin 0.2.0)", skse->RuntimeVersion().string());
+    spdlog::info("SkyrimNanite loaded on {} (plugin 0.2.1)", skse->RuntimeVersion().string());
     if (auto logger = spdlog::default_logger())
         logger->flush();
     const auto* bus = SKSE::GetMessagingInterface();

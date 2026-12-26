@@ -59,6 +59,70 @@ TEST_CASE("LOD follows only opted-in parent links and prefers an own cache", "[p
     CHECK_FALSE(UsesMarkarthExterior(0x16d71, 77, 0x44, true));
 }
 
+TEST_CASE("Only low warm directional light fades below the distant sun shadow cutoff", "[lighting]") {
+    using snan::viewer::HorizonSunlight;
+    // Nolvus ENB at the Whiterun vista, plus cool moonlight for comparison.
+    const DirectX::XMFLOAT3 dusk{.84741f, .42082f, .07494f}, moon{.22103f, .29931f, .36838f};
+    const auto horizon = HorizonSunlight(dusk, 0.f);
+    CHECK(horizon.x >= dusk.z);
+    CHECK(horizon.x < .2f * dusk.x);
+    CHECK(std::abs(horizon.x * dusk.y - horizon.y * dusk.x) < 1.e-6f);
+    CHECK(HorizonSunlight(dusk, -.01f).x == horizon.x);
+    CHECK(HorizonSunlight(dusk, .04f).x == dusk.x);
+    CHECK(HorizonSunlight(dusk, .8f).y == dusk.y);
+    CHECK(HorizonSunlight(moon, 0.f).z == moon.z);
+    CHECK(HorizonSunlight({1.f, 0.f, 0.f}, 0.f).x == 1.f);
+    CHECK(HorizonSunlight({1.f, 1.f, 0.f}, 0.f).x == 1.f);
+    CHECK(HorizonSunlight({}, 0.f).x == 0.f);
+    float last = horizon.x;
+    for (int i = 1; i <= 40; ++i) {
+        const float next = HorizonSunlight(dusk, float(i) * .001f).x;
+        CHECK(next >= last);
+        CHECK(next - last < .03f);
+        last = next;
+    }
+}
+
+TEST_CASE("Generated Whiterun cells do not hide Tamriel's foothills", "[parentlod]") {
+    ActiveCellMask city, generated;
+    city.Reset(60);
+    generated.Reset(60);
+    // Fourteen authored WhiterunWorld navigation cells, plus the wall margin.
+    for (int y = -3; y <= 0; ++y)
+        for (int x = 4; x <= 7; ++x)
+            if (!(x == 4 && y == 0) && !(x == 7 && y == -3))
+                city.ExcludeGrid(x, y, 3);
+    CHECK(city.excludedCount == 34);
+    generated.ExcludeGrid(5, -2, 15);
+    // The summit and its small rocks share (-2,-11). Only MountainPeak02's
+    // conservative bounds reach the generated fringe during TouchesChild.
+    CHECK(generated.IsVisible(-2, -11));
+    CHECK_FALSE(generated.IsVisible(-2, -9));
+    for (auto plugins : {1u, 2u, 7u}) {
+        auto mask = generated;
+        ResolveWhiterunFootprint(mask, city, 0x1a26f, plugins);
+        CHECK(mask.IsVisible(-2, -9));
+        CHECK(mask.IsVisible(2, -8));
+        CHECK_FALSE(mask.IsVisible(5, -4));
+        CHECK_FALSE(mask.IsVisible(6, 0));
+        mask.ExcludeGrid(6, 0, 5);
+        CHECK_FALSE(mask.IsVisible(8, 2));
+        CHECK(mask.excludedCount == 39);
+    }
+    auto mask = generated;
+    ResolveWhiterunFootprint(mask, city, 0x1a26f, 4);
+    ResolveWhiterunFootprint(mask, city, 0x16d71, 7);
+    ActiveCellMask incomplete;
+    incomplete.Reset(60);
+    incomplete.ExcludeGrid(6, 0, 3);
+    ResolveWhiterunFootprint(mask, incomplete, 0x1a26f, 7);
+    CHECK(mask.cellVisibleBitmask == generated.cellVisibleBitmask);
+    auto ordinary = city;
+    ordinary.ExcludeGrid(4, -5, 3);
+    ResolveWhiterunFootprint(ordinary, city, 0x1a26f, 7);
+    CHECK_FALSE(ordinary.IsVisible(4, -6));
+}
+
 TEST_CASE("A child's footprint survives rolling and partially filled grids", "[parentlod]") {
     ActiveCellMask authored;
     authored.Reset(60);

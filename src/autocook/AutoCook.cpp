@@ -1,5 +1,6 @@
 #include "AutoCook.h"
 #include "pipeline/ProfileSources.h"
+#include "world/EsmWorldScanner.h"
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -18,6 +19,7 @@
 #include <format>
 #include <fstream>
 #include <future>
+#include <mutex>
 #include <set>
 #include <unordered_set>
 #include <xxhash.h>
@@ -25,13 +27,18 @@
 namespace snan::autocook {
 namespace {
 // Raise this when the cooker writes something a finished build does not have yet.
-constexpr std::string_view kBuildFormat = "one-click-2"; // Recrop padded complex grass sheets.
+constexpr std::string_view kBuildFormat = "one-click-3"; // Rebuild world.sfx and rescan BOS 3.x swaps.
 
 std::string lower(std::string_view text) {
     std::string out(text);
     for (auto& c : out)
         if (c >= 'A' && c <= 'Z') c = char(c + 32);
     return out;
+}
+bool worldName(std::string_view name) {
+    return !name.empty() && name.size() <= 255 && std::ranges::all_of(name, [](unsigned char c) {
+        return std::isalnum(c) || c == '_';
+    });
 }
 std::string_view trim(std::string_view s) {
     while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r')) s.remove_prefix(1);
@@ -162,6 +169,7 @@ Settings Settings::Load(const fs::path& ini, const fs::path& own) {
         constexpr auto section = "Cache";
         s.automatic = in.GetBoolValue(section, "AutoBuild", s.automatic);
         s.seasons = in.GetBoolValue(section, "BakeSeasons", s.seasons);
+        s.visited = in.GetBoolValue(section, "AutoCookVisitedWorlds", s.visited);
         if (const char* v = in.GetValue(section, "Detail")) s.detail = ParseDetail(v);
         if (const char* v = in.GetValue(section, "CachePath"); v && *trim(v).data()) {
             const auto path = FromUtf8(trim(v));
@@ -169,11 +177,14 @@ Settings Settings::Load(const fs::path& ini, const fs::path& own) {
         }
         if (const char* v = in.GetValue(section, "Worlds"); v && !trim(v).empty()) {
             s.worlds.clear();
+            s.discover = false;
             for (std::string_view rest = v; !rest.empty();) {
                 const auto comma = rest.find(',');
                 const auto name = trim(rest.substr(0, comma));
                 // These end up on a command line.
-                if (!name.empty() && std::ranges::all_of(name, [](unsigned char c) { return std::isalnum(c) || c == '_'; })) {
+                if (lower(name) == "auto") {
+                    s.discover = true;
+                } else if (worldName(name)) {
                     const auto id = lower(name);
                     // The other steps know this one by name.
                     auto world = id == "tamriel" || id == "0x3c" || id == "0x0000003c" || id == "0000003c" ? "Tamriel" : std::string(name);
@@ -183,7 +194,13 @@ Settings Settings::Load(const fs::path& ini, const fs::path& own) {
                 if (comma == rest.npos) break;
                 rest.remove_prefix(comma + 1);
             }
-            if (s.worlds.empty()) s.worlds = Settings{}.worlds;
+            if (s.discover || s.worlds.empty()) {
+                auto defaults = Settings{}.worlds;
+                for (auto& extra : s.worlds)
+                    if (std::ranges::none_of(defaults, [&](const auto& w) { return lower(w) == lower(extra); }))
+                        defaults.push_back(std::move(extra));
+                s.worlds = std::move(defaults);
+            }
         }
     }
     return s;
@@ -301,6 +318,9 @@ Plan MakePlan(const Game& game, const Settings& settings) {
     Plan plan;
     plan.detail = settings.detail;
     plan.worlds = settings.worlds;
+    plan.discover = settings.discover;
+    plan.visited = settings.discover && settings.visited;
+    plan.automatic = settings.automatic;
     // Like Mo2Profile::selectFiles, the game loads these masters whenever present,
     // even when plugins.txt omits them. Filter before hashing and scheduling so
     // both the launcher and builder agree on exactly which worlds to expect.
@@ -316,11 +336,109 @@ Plan MakePlan(const Game& game, const Settings& settings) {
     return plan;
 }
 
+namespace {
+std::uint32_t localId(std::uint32_t id) {
+    return id & ((id >> 24) == 0xfe ? 0xfffu : 0xffffffu);
+}
+bool valid(const Candidate& w) {
+    return w.id && w.id < 0xff000000 && worldName(w.editor) && !w.owner.empty() && w.owner.size() <= 255 &&
+           w.owner.find_first_of("\r\n\t\\/:") == w.owner.npos;
+}
+bool contains(std::span<const Candidate> list, const Candidate& w) {
+    return std::ranges::any_of(list, [&](const auto& x) { return x.SameWorld(w); });
+}
+Candidates readList(const fs::path& file) {
+    Candidates result;
+    eachLine(ReadText(file), [&](std::string_view line) {
+        if (line.size() < 12 || line[8] != '\t') return;
+        Candidate w;
+        auto [end, ec] = std::from_chars(line.data(), line.data() + 8, w.id, 16);
+        const auto tab = line.find('\t', 9);
+        if (ec != std::errc{} || end != line.data() + 8 || tab == line.npos) return;
+        w.editor = line.substr(9, tab - 9);
+        w.owner = line.substr(tab + 1);
+        if (valid(w) && !contains(result, w)) result.push_back(std::move(w));
+    });
+    return result;
+}
+void writeList(const fs::path& file, std::span<const Candidate> worlds) {
+    std::string text;
+    for (const auto& w : worlds)
+        if (valid(w)) text += std::format("{:08X}\t{}\t{}\r\n", w.id, w.editor, w.owner);
+    writeText(file, text);
+}
+struct Visit { fs::path profile; Candidate world; };
+void CALLBACK recordVisit(PTP_CALLBACK_INSTANCE, void* raw) noexcept {
+    std::unique_ptr<Visit> visit(static_cast<Visit*>(raw));
+    try {
+        static std::mutex writing;
+        const std::lock_guard lock(writing);
+        auto visits = LoadVisits(visit->profile);
+        if (contains(visits, visit->world)) return;
+        visits.push_back(std::move(visit->world));
+        SaveVisits(visit->profile, visits);
+    } catch (...) {
+        // A read-only or full drive must never interrupt play.
+        OutputDebugStringW(L"SkyrimNanite: could not save a visited world.\n");
+    }
+}
+} // namespace
+
+bool Candidate::SameWorld(const Candidate& other) const {
+    return localId(id) == localId(other.id) && lower(owner) == lower(other.owner) && lower(editor) == lower(other.editor);
+}
+Candidates LoadCandidates(const fs::path& build) { return readList(build / L"visit_candidates.txt"); }
+void SaveCandidates(const fs::path& build, std::span<const Candidate> worlds) {
+    writeList(build / L"visit_candidates.txt", worlds);
+}
+Candidates LoadVisits(const fs::path& profile) { return readList(profile / L"visited_worlds.txt"); }
+void SaveVisits(const fs::path& profile, std::span<const Candidate> worlds) {
+    writeList(profile / L"visited_worlds.txt", worlds);
+}
+bool QueueVisit(const fs::path& profile, const Candidate& world) noexcept try {
+    if (profile.empty() || !valid(world)) return false;
+    auto* visit = new Visit{profile, world};
+    if (TrySubmitThreadpoolCallback(recordVisit, visit, nullptr)) return true;
+    delete visit;
+    return false;
+} catch (...) { return false; }
+
+Selection SelectWorlds(const Plan& plan, const std::vector<world::WorldspaceSummary>& worlds,
+                       std::span<const Candidate> visits) {
+    Selection result;
+    if (!plan.discover) return result;
+    std::unordered_set<std::uint32_t> selected;
+    for (const auto& spec : plan.worlds) {
+        try { selected.insert(world::ResolveWorldspaceSpec(worlds, spec)); }
+        catch (const std::runtime_error&) {} // The explicit cook will report a missing or ambiguous world.
+    }
+    // Order from EnumerateWorldspaces: Tamriel, then most active references first.
+    // Empty padding can add thousands of grid cells. Require authored LAND and placements.
+    unsigned automatic = 0;
+    for (const auto& w : worlds) {
+        if (!w.hasLodCandidate || (w.flags & 0x30u) || w.landCellCount < 64 || w.refCount < 1000) continue;
+        Candidate c{w.formId, w.editorId, w.ownerPlugin};
+        if (!valid(c)) continue;
+        const bool visited = plan.visited && contains(visits, c);
+        if (visited) result.visited.push_back(c);
+        if (selected.contains(c.id)) continue;
+        const bool large = w.landCellCount >= 512 && w.refCount >= 25000 && automatic < 3;
+        if (large) ++automatic;
+        if (large || visited) result.cook.push_back(c);
+        else if (plan.visited) result.remaining.push_back(c);
+    }
+    return result;
+}
+
 std::uint64_t InputKey(const Game& game, const Plan& plan) {
     Key key;
     key.Text(kBuildFormat);
     key.Text(Name(plan.detail));
     key.Number(plan.snow);
+    if (plan.discover) {
+        key.Text("auto-worlds-1");
+        key.Number(plan.visited);
+    }
     for (const auto* names : {&plan.seasons, &plan.worlds}) {
         key.Number(names->size());
         for (const auto& name : *names) key.Text(lower(name));
@@ -568,6 +686,14 @@ Verdict Inspect(const Game& game, const Plan& plan, const fs::path& folder) {
         return v;
     }
     v.reason = std::move(changed);
+    if (v.reason.empty() && plan.automatic && plan.visited && v.failed.empty()) {
+        const auto visits = LoadVisits(folder);
+        if (!visits.empty())
+            for (const auto& w : LoadCandidates(v.build))
+                if (contains(visits, w) && !isFile(v.build / FromUtf8(std::format("{:08X}", w.id)) / L"world.ssrc"))
+                    v.additions.push_back(w);
+        if (!v.additions.empty()) v.reason = visitReason;
+    }
     return v;
 }
 } // namespace snan::autocook

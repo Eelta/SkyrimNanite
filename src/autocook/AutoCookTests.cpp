@@ -1,11 +1,13 @@
 #include "Bake.h"
 #include "pipeline/ProfileSources.h"
+#include "world/EsmWorldScanner.h"
 #include <Windows.h>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <chrono>
 #include <fstream>
 #include <random>
+#include <thread>
 using namespace snan;
 using namespace snan::autocook;
 
@@ -137,6 +139,100 @@ TEST_CASE("Only installed DLC joins the default bake, independently of plugins.t
     CHECK(InputKey(game, plan()) == key);
 }
 
+TEST_CASE("Auto accepts explicit additions and an exact override disables both discovery paths", "[synthetic][autocook]") {
+    Folder temp;
+    const auto game = makeGame(temp.path);
+    const auto ini = temp.path / "mod.ini", own = temp.path / "own.ini";
+    const auto plan = [&] { return MakePlan(game, Settings::Load(ini, own)); };
+    CHECK(plan().discover);
+    CHECK(plan().visited);
+    write(ini, "[Cache]\nWorlds=Extra, AUTO, Tamriel\n");
+    const auto automatic = plan();
+    CHECK(automatic.worlds == std::vector<std::string>{"Tamriel", "Extra"});
+    write(own, "[Cache]\nAutoCookVisitedWorlds=false\n");
+    CHECK(plan().discover);
+    CHECK_FALSE(plan().visited);
+    CHECK(InputKey(game, plan()) != InputKey(game, automatic));
+    write(own, "[Cache]\nWorlds=Tamriel,Extra\n");
+    CHECK_FALSE(plan().discover);
+    CHECK_FALSE(plan().visited);
+    CHECK(InputKey(game, plan()) != InputKey(game, automatic));
+}
+
+TEST_CASE("New lands need authored terrain and placements within the active grid", "[synthetic][autocook]") {
+    Plan p;
+    p.discover = p.visited = true;
+    auto land = [](std::uint32_t id, std::uint32_t terrain, std::uint32_t refs) {
+        world::WorldspaceSummary w;
+        w.formId = id;
+        w.ownerPlugin = "Isles.esm";
+        w.editorId = "Island" + std::to_string(id);
+        w.cellCount = 4096;
+        w.landCellCount = terrain;
+        w.refCount = refs;
+        w.hasLodCandidate = true;
+        return w;
+    };
+    std::vector worlds{land(1, 512, 25000), land(2, 512, 24999), land(3, 511, 25000),
+                       land(4, 64, 1000), land(5, 63, 50000), land(6, 5331, 356), land(7, 1, 1)};
+    auto result = SelectWorlds(p, worlds, {});
+    REQUIRE(result.cook.size() == 1);
+    CHECK(result.cook.front().id == 1);
+    REQUIRE(result.remaining.size() == 3);
+    CHECK(result.remaining.back().id == 4);
+    auto excluded = worlds.front();
+    excluded.flags = 0x10;
+    CHECK(SelectWorlds(p, {excluded}, {}).cook.empty());
+    excluded.flags = 0;
+    excluded.hasLodCandidate = false; // e.g. an inherited walled city
+    CHECK(SelectWorlds(p, {excluded}, {}).cook.empty());
+    worlds = {land(1, 512, 45000), land(2, 512, 40000), land(3, 512, 35000),
+              land(4, 512, 30000), land(5, 512, 29000), land(6, 512, 26000)};
+    p.worlds = {"0x00000001", "island2"};
+    result = SelectWorlds(p, worlds, {});
+    REQUIRE(result.cook.size() == 3);
+    CHECK(result.cook.front().id == 3);
+    REQUIRE(result.remaining.size() == 1);
+    CHECK(result.remaining.front().id == 6);
+    p.visited = false;
+    CHECK(SelectWorlds(p, worlds, result.remaining).remaining.empty());
+    CHECK(SelectWorlds(p, worlds, result.remaining).cook.size() == 3);
+}
+
+TEST_CASE("Visits persist once and follow the owner across slot changes and removals", "[synthetic][autocook]") {
+    Folder temp;
+    const auto profile = temp.path / "cache";
+    const Candidate isle{0xfe022845, "MyIsland", "New Lands.esl"};
+    CHECK_FALSE(QueueVisit(profile, {0, "Bad", "None"}));
+    CHECK_FALSE(QueueVisit(profile, {1, "--out", "None"}));
+    REQUIRE(QueueVisit(profile, isle));
+    for (unsigned n = 0; n < 200 && LoadVisits(profile).empty(); ++n)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    REQUIRE(LoadVisits(profile) == Candidates{isle});
+    std::ofstream(profile / "visited_worlds.txt", std::ios::app) << "FE022845\tMYISLAND\tnew lands.esl\n"
+        "FE032845\tOther\tRemoved.esl\nnot an id\n12345678\t../bad\tMod.esp\n";
+    const auto visits = LoadVisits(profile);
+    REQUIRE(visits.size() == 2);
+    Plan p;
+    p.discover = p.visited = true;
+    world::WorldspaceSummary w;
+    w.formId = 0xfe005845;
+    w.editorId = "MyIsland";
+    w.ownerPlugin = "new lands.esl";
+    w.hasLodCandidate = true;
+    w.cellCount = w.landCellCount = 120;
+    w.refCount = 1200;
+    const auto result = SelectWorlds(p, {w}, visits);
+    REQUIRE(result.cook.size() == 1);
+    CHECK(result.cook.front().id == w.formId);
+    CHECK(result.remaining.empty());
+    SaveVisits(profile, result.visited);
+    CHECK(LoadVisits(profile) == result.cook);
+    w.ownerPlugin = "Replacement.esl";
+    CHECK(SelectWorlds(p, {w}, visits).cook.empty());
+    CHECK(SelectWorlds(p, {}, visits).visited.empty());
+}
+
 TEST_CASE("The key changes with the mod list and not with noise around it", "[synthetic][autocook]") {
     Folder temp;
     const auto game = makeGame(temp.path);
@@ -235,6 +331,93 @@ TEST_CASE("A build is current until something it used changes", "[synthetic][aut
     CHECK(Inspect(game, plan, folder).failed.empty());
     fs::remove_all(folder / "build-1");
     CHECK_FALSE(LoadRecord(folder));
+}
+
+TEST_CASE("Upgrading a 0.2.0 cache rebuilds even an explicit world list once", "[synthetic][autocook]") {
+    Folder temp;
+    const auto game = makeGame(temp.path);
+    Settings settings;
+    settings.discover = false; // Keep the same inputs as 0.2.0, without auto discovery.
+    const auto plan = MakePlan(game, settings);
+    const auto folder = temp.path / "cache";
+    const auto world = folder / "build-1/0000003C";
+    write(world / "world.swld", "placements");
+    write(world / "world.sman", "geometry");
+    pipeline::ProfileSources sources;
+    sources.world = 60;
+    sources.plugins = {pipeline::IdentifyProfileFile("skyrim.esm", game.data / "Skyrim.esm")};
+    sources.full = {"skyrim.esm"};
+    pipeline::SaveProfileSources(world / "world.ssrc", sources);
+    // one-click-2 key for makeGame(), auto detail, Tamriel only.
+    write(folder / "cache.ini", "[Cache]\r\nBuild=build-1\r\nKey=9b09ef7eaf67bc2d\r\nDetail=high\r\n");
+    auto record = LoadRecord(folder);
+    REQUIRE(record);
+    const auto upgrade = Inspect(game, plan, folder);
+    CHECK_FALSE(upgrade.Current());
+    CHECK(upgrade.additions.empty());
+    CHECK(upgrade.key != record->key);
+    record->key = upgrade.key;
+    SaveRecord(folder, *record);
+    CHECK(Inspect(game, plan, folder).Current());
+}
+
+TEST_CASE("A visit adds only the requested world to an unchanged build", "[synthetic][autocook]") {
+    Folder temp;
+    const auto game = makeGame(temp.path);
+    const auto profile = temp.path / "cache";
+    const auto build = profile / "build-1";
+    const auto staged = profile / "build-2.tmp";
+    const auto plan = MakePlan(game, {});
+    Record r;
+    r.build = "build-1";
+    r.key = InputKey(game, plan);
+    pipeline::ProfileSources sources;
+    sources.plugins = {pipeline::IdentifyProfileFile("skyrim.esm", game.data / "Skyrim.esm")};
+    sources.full = {"skyrim.esm"};
+    const auto save = [&](const fs::path& folder, std::uint32_t id) {
+        write(folder / "world.swld", "placements");
+        write(folder / "world.sman", "geometry");
+        sources.world = id;
+        pipeline::SaveProfileSources(folder / "world.ssrc", sources);
+    };
+    save(build / "0000003C", 60);
+    save(build / "0000003C/win", 60);
+    const auto original = build / "0000003C/win/world.swld";
+    const auto stamp = fs::last_write_time(original);
+    SaveRecord(profile, r);
+    const Candidate isle{0x01000800, "Island", "Mod.esp"}, other{0x01000801, "Other", "Mod.esp"};
+    SaveCandidates(build, Candidates{isle, other});
+    CHECK(Inspect(game, plan, profile).Current());
+    SaveVisits(profile, Candidates{isle});
+    const auto update = Inspect(game, plan, profile);
+    CHECK_FALSE(update.Current());
+    CHECK(update.build == build);
+    REQUIRE(update.additions == Candidates{isle});
+    auto manual = plan;
+    manual.automatic = false;
+    CHECK(Inspect(game, manual, profile).Current());
+    RequestRebuild(profile, "New build requested");
+    CHECK(Inspect(game, plan, profile).additions.empty());
+    ClearRequests(profile);
+    const auto plugins = ReadText(game.pluginLists / "plugins.txt");
+    write(game.pluginLists / "plugins.txt", "*Different.esp\n");
+    CHECK(Inspect(game, plan, profile).additions.empty());
+    write(game.pluginLists / "plugins.txt", plugins);
+    CHECK(Inspect(game, plan, profile).additions == update.additions);
+
+    save(staged / "01000800", isle.id);
+    PublishAdditions(build, staged, update.additions);
+    CHECK(LoadCandidates(build) == Candidates{other});
+    CHECK(Inspect(game, plan, profile).Current());
+    CHECK(WorldFolders(build).size() == 3);
+    CHECK(fs::last_write_time(original) == stamp);
+    CHECK(ReadText(build / "01000800/world.swld") == "placements");
+    // No completed output for a broken optional world. Keep existing worlds
+    // and do not prompt again on every launch.
+    SaveVisits(profile, Candidates{isle, other});
+    PublishAdditions(build, staged, Inspect(game, plan, profile).additions);
+    CHECK(Inspect(game, plan, profile).Current());
+    CHECK(WorldFolders(build).size() == 3);
 }
 
 TEST_CASE("A list of mods keeps its name between launches", "[synthetic][autocook]") {

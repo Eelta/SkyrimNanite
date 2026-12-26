@@ -6,6 +6,7 @@
 #include "viewer/D3D11NaniteRenderer.h"
 #include "viewer/SceneBuilder.h"
 #include "world/FxCatalog.h"
+#include "world/EmittanceCatalog.h"
 #include "world/EsmWorldScanner.h"
 #include "viewer/StandaloneD3D11.h"
 #include "viewer/ReplayFrame.h"
@@ -5910,6 +5911,73 @@ TEST_CASE("Stage1: Own-emissive opaque coals and distant FX overlay render, UV-s
     REQUIRE(r->ReadbackColorRgba8(imgFx0));
     CHECK(countBrightCyan(imgFx0, 10, 92) > 80u);  // lit waterfall visible on left
     CHECK(countOrange(imgFx0, 100, 182) > 80u);    // additive fire visible on right
+
+    // Untextured panes follow per-placement emittance and reject unlinked copies.
+    {
+        auto panes = fx;
+        panes.assets[1].kind = static_cast<std::uint32_t>(snan::world::DistantFxKind::Window);
+        panes.materials[1].flags = snan::world::kFxFlagAdditive | snan::world::kFxFlagExternalWindow;
+        panes.materials[1].sourceSlice = 0;
+        panes.instances[0].fxAssetIndex = 1;
+        snan::world::EmittanceCatalog links;
+        links.sources.resize(2);
+        links.assignments.push_back({0xBEEFu, 2u});
+        REQUIRE(r->UploadFxCatalog(&panes, nullptr, &err, &links));
+        CHECK(r->FxInstanceCount() == 1u);
+        std::array<XMFLOAT4, 256> colors{};
+        colors[1] = {0.f, 1.f, 1.f, 0.f};
+        colors[2] = {1.f, .2f, .01f, 0.f};
+        s.emittancePalette = &colors;
+        REQUIRE(RenderAndRead(*r, cam, s, 1).valid);
+        std::vector<std::uint32_t> image;
+        REQUIRE(r->ReadbackColorRgba8(image));
+        CHECK(countOrange(image, 100, 182) > 80u);
+        CHECK(countOrange(image, 10, 92) == 0u);
+        colors[2] = {};
+        REQUIRE(RenderAndRead(*r, cam, s, 1).valid);
+        REQUIRE(r->ReadbackColorRgba8(image));
+        CHECK(countOrange(image, 100, 182) == 0u);
+        // Nolvus keeps the authored panes on the exterior Dragonsreach
+        // proxy without XEMI. The existing game clock drives those panes
+        // alone, even with an active palette and a dark linked neighbor.
+        panes.instances[0].formId = 0x5d2beu;
+        REQUIRE(r->UploadFxCatalog(&panes, nullptr, &err, &links));
+        REQUIRE(r->FxInstanceCount() == 2u);
+        s.windowGlowColor = {1.f, .2f, .01f};
+        REQUIRE(RenderAndRead(*r, cam, s, 1).valid);
+        REQUIRE(r->ReadbackColorRgba8(image));
+        CHECK(countOrange(image, 10, 92) > 80u);
+        CHECK(countOrange(image, 100, 182) == 0u);
+        s.windowGlowColor = {};
+        REQUIRE(RenderAndRead(*r, cam, s, 1).valid);
+        REQUIRE(r->ReadbackColorRgba8(image));
+        CHECK(countOrange(image, 10, 92) == 0u);
+        s.emittancePalette = nullptr;
+
+        // A cutout lamp should emit through the opaque half of its
+        // diffuse texture, with no additive copy of the cyan housing.
+        auto lamp = fx;
+        lamp.assets[1].kind = static_cast<std::uint32_t>(snan::world::DistantFxKind::Lamp);
+        auto& wick = lamp.materials[1];
+        wick.flags = snan::world::kFxFlagLampGlow | snan::world::kFxFlagOpaqueEmissive |
+                     snan::world::kFxFlagAdditive | snan::world::kFxFlagGlowMap;
+        wick.alphaThreshold = .5f;
+        wick.sourceSlice = 1;
+        wick.greyscaleSlice = 2;
+        REQUIRE(r->UploadFxCatalog(&lamp, nullptr, &err));
+        REQUIRE(RenderAndRead(*r, cam, s, 1).valid);
+        REQUIRE(r->ReadbackColorRgba8(image));
+        const auto bright = countOrange(image, 100, 182);
+        CHECK(bright > 20u);
+        CHECK(bright < countOrange(imgFx0, 100, 182));
+        std::ranges::fill(lamp.textures[1].rgba, 0u);
+        REQUIRE(r->UploadFxCatalog(&lamp, nullptr, &err));
+        REQUIRE(RenderAndRead(*r, cam, s, 1).valid);
+        REQUIRE(r->ReadbackColorRgba8(image));
+        CHECK(countOrange(image, 100, 182) == 0u);
+        CHECK(countBrightCyan(image, 100, 182) == 0u);
+        REQUIRE(r->UploadFxCatalog(&fx, nullptr, &err));
+    }
 
     s.enableDistantFx = false;
     REQUIRE(RenderAndRead(*r, cam, s, 1).valid);

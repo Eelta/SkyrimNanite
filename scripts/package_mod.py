@@ -10,7 +10,7 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 import build_mo2_cache as cache
 
 
-NAME = "SkyrimNanite-0.2.0"
+NAME = "SkyrimNanite-0.2.1"
 ROOT = cache.ROOT
 TOOLS = ("SkyrimNaniteBuilder.exe", "snan_cook_world.exe", "snan_grass_lod.exe", "snan_add_season.exe")
 
@@ -23,8 +23,9 @@ def source_note(commit, changed):
     """What the GPL asks for next to the binaries: which source they were built from and how to get it."""
     return (f"{NAME} is free software under the GNU General Public License, version 3. See LICENSE.\n\n"
             f"Built from commit {commit}{' with further changes' if changed else ''}.\n"
-            f"The matching source, with its build scripts, is {NAME}-source.zip. It is offered in the same place as\n"
-            "this download, at no charge. Licenses\\THIRD_PARTY.md lists the libraries and their exact versions.\n")
+            "Matching GPLv3 source and build scripts are available at no charge on GitHub:\n"
+            "https://github.com/theosw/SkyrimNanite\n\n"
+            "Licenses\\THIRD_PARTY.md lists the libraries and their exact versions.\n")
 
 
 def files(build):

@@ -47,6 +47,7 @@
 namespace snan::world
 {
     struct FxCatalog;
+    struct EmittanceCatalog;
     struct ParentCatalog;
 }
 
@@ -952,9 +953,9 @@ namespace snan::viewer
         void SetGlowAtlas(ID3D11ShaderResourceView* glowSrv);
         // Decodes raw DDS glow maps into a 256x256 mipmapped Texture2DArray (slice 0 = black, slices 1..N = maps).
         bool UploadGlowAtlas(std::span<const std::vector<std::uint8_t>> ddsBlobs, std::string* outError = nullptr);
-        // Distant transparent & emissive FX sidecar (world.sfx): waterfalls, rapids, fires, glowing embers.
+        // Distant FX sidecar (world.sfx). External windows require the matching XEMI catalog.
         bool UploadFxCatalog(const world::FxCatalog* catalog, const world::ParentCatalog* parents = nullptr,
-                             std::string* outError = nullptr);
+                             std::string* outError = nullptr, const world::EmittanceCatalog* emittance = nullptr);
         void ClearFxCatalog();
         [[nodiscard]] std::uint32_t FxInstanceCount() const noexcept { return static_cast<std::uint32_t>(m_fx.instances.size()); }
         [[nodiscard]] std::uint32_t FxDrawnInstancesLastFrame() const noexcept { return m_fx.drawnInstancesLastFrame; }
@@ -1694,6 +1695,7 @@ namespace snan::viewer
             std::uint32_t formId{};
             float maxDistance{250000.f};
             std::uint16_t maxDistHalf{};
+            std::int16_t windowSource{}; // 1..255 = XEMI palette, -1 = timed exterior glow
         };
         struct FxState
         {

@@ -584,7 +584,10 @@ struct Scanner {
     uint32_t pluginNumber{};
     // Only filled when swap files are supplied.
     std::span<const SwapFile> swapFiles;
-    std::unordered_map<std::string, uint32_t> places; // Location and region editor IDs.
+    std::unordered_map<std::string, uint32_t> places; // Location, region, cell and world editor IDs.
+    std::unordered_set<uint32_t> swapPlaces; // Numeric filters can have no editor ID.
+    std::unordered_map<uint32_t, uint32_t> swapWorldParents;
+    std::unordered_map<uint32_t, std::string> swapPlugins; // Original case for fixed rolls.
     std::unordered_map<uint32_t, uint32_t> parentLocation;
     // Only filled when a season is asked for.
     bool collectSeasons{};
@@ -839,6 +842,8 @@ struct Scanner {
         }
         if (!swapFiles.empty() && (id == tag("LCTN") || id == tag("REGN"))) {
             const auto key = resolve(local);
+            if (flags & 0x20) swapPlaces.erase(key);
+            else swapPlaces.insert(key);
             if (id == tag("LCTN")) parentLocation.erase(key);
             if (!(flags & 0x20)) subrecords(payload(bytes, flags), [&](uint32_t sub, Bytes v) {
                 if (sub == tag("EDID")) places[lowerText(str(v))] = key;
@@ -1091,8 +1096,19 @@ struct Scanner {
             const uint32_t key = resolve(local);
             if (flags & 0x20) deletedWorlds.insert(key);
             else deletedWorlds.erase(key);
-            if (collectSeasons && !(flags & 0x20)) subrecords(payload(bytes, flags), [&](uint32_t sub, Bytes v) {
-                if (sub == tag("EDID")) worldNames[key] = str(v);
+            const bool swapWorld = !swapFiles.empty() && swapFiles.front().version >= SwapVersion::v33;
+            if (swapWorld) {
+                swapWorldParents.erase(key);
+                if (flags & 0x20) swapPlaces.erase(key);
+                else swapPlaces.insert(key);
+            }
+            if ((collectSeasons || swapWorld) && !(flags & 0x20)) subrecords(payload(bytes, flags), [&](uint32_t sub, Bytes v) {
+                if (sub == tag("EDID")) {
+                    worldNames[key] = str(v);
+                    if (swapWorld) places[lowerText(worldNames[key])] = key;
+                }
+                if (swapWorld && sub == tag("WNAM") && v.size() == 4)
+                    swapWorldParents[key] = resolve(field<uint32_t>(v));
             });
             if (!(flags & 0x20) && result.worldspaceFormId && key == result.worldspaceFormId) {
                 subrecords(payload(bytes, flags), [&](uint32_t sub, Bytes v) {
@@ -1134,6 +1150,7 @@ struct Scanner {
                     cell.grid = !(flags & 0x400);
                 }
                 if (swapFiles.empty()) return;
+                if (sub == tag("EDID") && !cell.deleted) places[lowerText(str(v))] = resolve(local);
                 if (sub == tag("XLCN") && v.size() == 4) cell.location = resolve(field<uint32_t>(v));
                 if (sub == tag("XCLR"))
                     for (size_t i = 0; i + 4 <= v.size(); i += 4) cell.regions.push_back(resolve(field<uint32_t>(v, i)));
@@ -1426,6 +1443,8 @@ struct Scanner {
             throw std::runtime_error("Plugin slot limit exceeded");
         Slot slot{light ? 0xfe000000u | (lightCount++ << 12) : fullCount++ << 24, light};
         if (!slots.emplace(name, slot).second) throw std::runtime_error("Duplicate plugin");
+        if (!swapFiles.empty() && swapFiles.front().version >= SwapVersion::v34)
+            swapPlugins.emplace(slot.prefix, path.filename().string());
         if (name == "skyrim.esm" && !light) skyrim = slot.prefix;
         if (collectSeasons) mastersOf[name] = masters;
         masters.push_back(slot);
@@ -2307,7 +2326,9 @@ struct Scanner {
         forms = std::move(names);
     }
     BaseSwaps readSwaps() {
-        BaseSwaps rules;
+        if (swapFiles.empty()) return BaseSwaps{};
+        BaseSwaps rules(swapFiles.front().version);
+        for (const auto& [prefix, name] : swapPlugins) rules.AddPlugin(prefix, name);
         const auto& names = forms->swaps;
         const auto find = [&](std::string_view text) -> uint32_t {
             if (const auto mark = text.find('~'); mark != text.npos) {
@@ -2325,7 +2346,7 @@ struct Scanner {
             std::ifstream in(file.path, std::ios::binary);
             const std::string text(std::istreambuf_iterator<char>(in), {});
             if (!in.good() && !in.eof()) throw std::runtime_error("Cannot read " + file.path.string());
-            rules.Read(text, find);
+            rules.Read(text, find, [&](uint32_t id) { return swapPlaces.contains(id) || cells.contains(id); });
             // A changed rule changes the world just like a changed plugin.
             result.loadOrderHash = XXH64(file.name.data(), file.name.size(), result.loadOrderHash);
             result.loadOrderHash = XXH64(text.data(), text.size(), result.loadOrderHash);
@@ -2441,8 +2462,12 @@ struct Scanner {
         }
     }
     void applySwap(const BaseSwaps& rules, const Ref& ref, WorldInstance& r) {
+        if (!rules.MayAffect(r.formId, r.baseFormId)) return;
         const auto cell = cells.find(ref.cell);
         const auto holds = [&](uint32_t form) {
+            if (form == r.worldspaceFormId) return true;
+            if (const auto parent = swapWorldParents.find(r.worldspaceFormId);
+                parent != swapWorldParents.end() && form == parent->second) return true;
             if (cell == cells.end()) return false;
             if (form == ref.cell || std::ranges::find(cell->second.regions, form) != cell->second.regions.end()) return true;
             auto location = cell->second.location;
@@ -2453,11 +2478,13 @@ struct Scanner {
             }
             return false;
         };
-        SwapPose pose{r.baseFormId, r.pos, r.rot, r.scale};
-        if (!rules.Apply(r.formId, pose, holds)) return;
+        SwapPose pose{r.baseFormId, r.pos, r.rot, r.scale, r.flags};
+        const auto location = cell == cells.end() ? 0 : cell->second.location;
+        if (!rules.Apply(r.formId, pose, holds, location ? location : ref.cell)) return;
         // Something this bake has no model for, such as a light, keeps its original.
-        if (pose.base != r.baseFormId && !bases.contains(pose.base)) return;
+        if (!(pose.flags & 0x820) && pose.base != r.baseFormId && !bases.contains(pose.base)) return;
         r.baseFormId = pose.base;
+        r.flags = pose.flags;
         r.pos = pose.pos;
         r.rot = pose.rot;
         r.scale = pose.scale;
@@ -2473,6 +2500,9 @@ struct Scanner {
         for (auto& ref : refs.All()) {
             auto& r = ref.instance;
             const bool city = trackCity(r.worldspaceFormId);
+            // Only live placements have data. A flagsC rule must not resurrect
+            // a deleted or initially disabled record with no placement.
+            if (!rules.Empty() && ref.hasData && !(r.flags & 0x820)) applySwap(rules, ref, r);
             if (r.flags & 0x20) { if (!city) ++result.stats.deleted; continue; }
             if (r.flags & 0x800) { if (!city) ++result.stats.disabled; continue; }
             if (!ref.hasData || deletedWorlds.contains(r.worldspaceFormId)) continue;
@@ -2490,7 +2520,6 @@ struct Scanner {
                         result.staticLights.push_back(light);
                 }
             }
-            if (!rules.Empty()) applySwap(rules, ref, r);
             if (!season.Empty() && !applySeason(r)) continue; // Season rules name the object the swapper left there.
             auto base = bases.find(r.baseFormId);
             if (base == bases.end() || base->second.path.empty()) continue;
@@ -2656,12 +2685,19 @@ struct EnumWorldState {
 
 struct WorldEnumerator {
     bool namesOnly{};
+    std::vector<std::string>* warnings{};
+    std::unordered_set<uint32_t> broken;
     std::unordered_map<std::string, Slot> slots;
     uint32_t fullCount{}, lightCount{};
     std::vector<Slot> masters;
     std::vector<uint8_t> scratch;
     std::unordered_map<uint32_t, EnumWorldState> worlds;
     std::string currentPlugin;
+
+    void skipWorld(uint32_t id, const std::exception& error) {
+        broken.insert(id);
+        warnings->push_back(std::format("{} WRLD {:08X}: {}", currentPlugin, id, error.what()));
+    }
 
     Bytes payload(Bytes bytes, uint32_t flags) {
         if (!(flags & 0x40000)) return bytes;
@@ -2707,7 +2743,10 @@ struct WorldEnumerator {
                 uint32_t nextCell = curCell;
                 if (form == 1) nextWorld = resolve(label);
                 if (form == 6 || form == 8 || form == 9 || form == 10) nextCell = resolve(label);
-                walk(data, nextWorld, nextCell, depth + 1);
+                if (form == 1 && warnings) {
+                    try { walk(data, nextWorld, nextCell, depth + 1); }
+                    catch (const std::runtime_error& e) { skipWorld(nextWorld, e); }
+                } else walk(data, nextWorld, nextCell, depth + 1);
                 continue;
             }
             if (id == tag("WRLD")) {
@@ -2719,7 +2758,11 @@ struct WorldEnumerator {
                     w.ownerPlugin = currentPlugin;
                 }
                 w.deleted = (label & 0x20u) != 0;
-                if (!w.deleted) {
+                if (!w.deleted) try {
+                    // A winning override may remove the parent or small-world flag.
+                    w.parentWorld = 0;
+                    w.parentUseFlags = 0;
+                    w.flags = 0;
                     subrecords(payload(data, label), [&](uint32_t sub, Bytes v) {
                         if (sub == tag("EDID")) {
                             auto edid = str(v);
@@ -2732,6 +2775,9 @@ struct WorldEnumerator {
                             w.flags = v[0];
                         }
                     });
+                } catch (const std::runtime_error& e) {
+                    if (!warnings) throw;
+                    skipWorld(key, e);
                 }
             } else if (id == tag("CELL") && curWorld) {
                 auto& w = worlds[curWorld];
@@ -2776,10 +2822,8 @@ struct WorldEnumerator {
         // Name lookup touches only a few pages of even the largest masters.
         // Keep the stream path for virtual files that cannot be mapped.
         std::optional<MappedFile> mapping;
-        if (namesOnly) {
-            try { mapping.emplace(path); }
-            catch (const std::system_error&) {}
-        }
+        try { mapping.emplace(path); }
+        catch (const std::system_error&) {}
         std::vector<uint8_t> file;
         if (!mapping) {
             std::ifstream f(path, std::ios::binary | std::ios::ate);
@@ -2816,9 +2860,11 @@ struct WorldEnumerator {
 };
 
 std::vector<WorldspaceSummary> readWorlds(const std::vector<fs::path>& plugins,
-                                         std::span<const std::string> omittedRecords, bool namesOnly) {
+                                         std::span<const std::string> omittedRecords, bool namesOnly,
+                                         std::vector<std::string>* warnings = nullptr) {
     WorldEnumerator en;
     en.namesOnly = namesOnly;
+    en.warnings = warnings;
     for (const auto& path : plugins) {
         try { en.plugin(path, omittedRecords); }
         catch (const std::exception& e) { throw std::runtime_error(path.string() + ": " + e.what()); }
@@ -2826,7 +2872,7 @@ std::vector<WorldspaceSummary> readWorlds(const std::vector<fs::path>& plugins,
     std::vector<WorldspaceSummary> out;
     out.reserve(en.worlds.size());
     for (const auto& [id, w] : en.worlds) {
-        if (w.deleted || w.editorId.empty()) continue;
+        if (w.deleted || w.editorId.empty() || en.broken.contains(id)) continue;
         WorldspaceSummary s{};
         s.formId = id;
         s.editorId = w.editorId;
@@ -2873,8 +2919,9 @@ std::vector<WorldspaceSummary> readWorlds(const std::vector<fs::path>& plugins,
 } // namespace
 
 std::vector<WorldspaceSummary> EnumerateWorldspaces(const std::vector<fs::path>& plugins,
-                                                    std::span<const std::string> omittedRecords) {
-    return readWorlds(plugins, omittedRecords, false);
+                                                    std::span<const std::string> omittedRecords,
+                                                    std::vector<std::string>* warnings) {
+    return readWorlds(plugins, omittedRecords, false, warnings);
 }
 
 uint32_t FindWorldspaceId(const std::vector<fs::path>& plugins, std::string_view spec,

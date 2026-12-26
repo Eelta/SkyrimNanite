@@ -2683,13 +2683,7 @@ namespace snan::viewer
             return fail(std::string("Invalid distant FX data: ") + e.what());
         }
         auto emittanceFor = [&](std::uint32_t formId) -> std::uint8_t {
-            if (!s.emittance || s.emittance->assignments.empty()) return 0u;
-            const auto& a = s.emittance->assignments;
-            const auto it = std::lower_bound(a.begin(), a.end(), formId,
-                [](const world::EmittanceAssignment& entry, std::uint32_t id) { return entry.placementFormId < id; });
-            if (it != a.end() && it->placementFormId == formId && it->sourceIndex <= 255u)
-                return static_cast<std::uint8_t>(it->sourceIndex);
-            return 0u;
+            return s.emittance ? s.emittance->IndexFor(formId) : 0u;
         };
 
         // Which meshes are referenced and cooked? Editor-only markers (XMarker, XMarkerHeading, critter / furniture /
@@ -3229,7 +3223,7 @@ namespace snan::viewer
         const bool ok = scene.parents ? renderer.CommitScene(outError, InitialParentMask(*scene.parents))
                                       : renderer.CommitScene(outError);
         if (ok && scene.fx && renderer.Context()) {
-            (void)renderer.UploadFxCatalog(scene.fx.get(), scene.parents.get(), nullptr);
+            (void)renderer.UploadFxCatalog(scene.fx.get(), scene.parents.get(), nullptr, scene.emittance.get());
         }
         return ok;
     }
@@ -3255,7 +3249,7 @@ namespace snan::viewer
         const bool ok = scene.parents ? renderer.CommitScene(outError, InitialParentMask(*scene.parents))
                                       : renderer.CommitScene(outError);
         if (ok && scene.fx && renderer.Context()) {
-            (void)renderer.UploadFxCatalog(scene.fx.get(), scene.parents.get(), nullptr);
+            (void)renderer.UploadFxCatalog(scene.fx.get(), scene.parents.get(), nullptr, scene.emittance.get());
         }
         return ok;
     }

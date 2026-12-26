@@ -815,7 +815,7 @@ TEST_CASE("Base Object Swapper rules pick the same model, scale and winner as th
     };
     const auto nowhere = [](uint32_t) { return false; };
     const auto run = [&](std::string_view ini, uint32_t reference, uint32_t place = 0) {
-        BaseSwaps swaps;
+        BaseSwaps swaps(SwapVersion::v26);
         swaps.Read(ini, find);
         SwapPose pose{1, {10, 20, 30}, {1, 2, 3}, 1.f};
         swaps.Apply(reference, pose, [&](uint32_t form) { return form == place; });
@@ -843,7 +843,7 @@ TEST_CASE("Base Object Swapper rules pick the same model, scale and winner as th
     CHECK(moved.rot[0] == 0.f);
     CHECK(std::abs(moved.rot[2] - 3.14159265f) < 1e-5f);
     CHECK(moved.scale == 2.f);
-    BaseSwaps bad;
+    BaseSwaps bad(SwapVersion::v26);
     bad.Read("Old|A\n[Forms]\nOld\nOld|Missing\nMissing|A\n[Forms|Nowhere]\nOld|A", find);
     CHECK(bad.unresolved == 4);
     SwapPose same{1, {}, {}, 1.f};
@@ -863,7 +863,7 @@ TEST_CASE("Base Object Swapper rules pick the same model, scale and winner as th
                           shrub(0x832, "Fern", "fern.nif"), shrub(0x833, "LadyFern", "lady.nif")})),
         wrld({}, join({cell, children(0x810, 9, join({ref(0x900, 0, 0x830, 1, 2), ref(0x901, 0, 0x832, 3, 4)}))}))}));
     std::ofstream(ini) << "[Forms]\nshrub|berry\n[Forms|HoldLocation]\nFern|0x833~Skyrim.esm\n";
-    const std::vector<SwapFile> files{{"Test_SWAP.ini", ini}};
+    const std::vector<SwapFile> files{{"Test_SWAP.ini", ini, SwapVersion::v26}};
     const auto plain = ScanWorldspace({base});
     const auto scan = ScanWorldspace({base}, 0x3c, {}, nullptr, nullptr, nullptr, nullptr, false, false, nullptr, nullptr,
                                      false, files);
@@ -874,6 +874,192 @@ TEST_CASE("Base Object Swapper rules pick the same model, scale and winner as th
     CHECK(scan.meshes[scan.instances[0].meshIndex].path == "meshes\\new.nif");
     CHECK(scan.stats.swapped == 2);
     CHECK(scan.loadOrderHash != plain.loadOrderHash);
+}
+
+TEST_CASE("BOS 3 property overrides respect reference priority and flag masks", "[synthetic][swaps]") {
+    const auto find = [](std::string_view name) -> uint32_t {
+        return name == "Old" ? 1 : name == "Pine" ? 2 : name == "Oak" ? 3 : name == "Town" ? 4 : 0;
+    };
+    const auto here = [](uint32_t id) { return id == 4; };
+    BaseSwaps swaps;
+    swaps.Read("\xef\xbb\xbf; BOS 3.5\r\n[Version]\r\nVersion=3.5\r\n"
+               " [Forms] ; swap and move\r\n Old | Pine | posR(1, -2, +3), rotA(0,90,180), scaleA(75) # note\r\n"
+               "[References]\n 0x10 | Oak // a reference wins\n"
+               "[Properties]\n0x10|flagsC(0x100,0x400), flags(0x800,0x40000000),scale(1.5)\n"
+               "[Transforms|Town]\nOld|rotR(0,0,90),posA(10,20,30)\n", find);
+    CHECK(swaps.rules == 4);
+    CHECK(swaps.unresolved == 0);
+    SwapPose pose{1, {10,20,30}, {}, 2.f, 0x501};
+    REQUIRE(swaps.Apply(11, pose, here));
+    CHECK(pose.base == 2);
+    CHECK(pose.scale == .75f);
+    CHECK(pose.pos == std::array{11.f,18.f,33.f});
+    CHECK(std::abs(pose.rot[1] - 1.5707963f) < 1e-5f);
+    CHECK(pose.flags == 0x501);
+    pose = {1, {}, {}, 2.f, 0x501};
+    REQUIRE(swaps.Apply(0x10, pose, here));
+    CHECK(pose.base == 3);
+    CHECK(pose.scale == 3.f);
+    CHECK(pose.flags == 0x40000801);
+    CHECK(pose.pos == std::array<float,3>{});
+
+    BaseSwaps lightened;
+    lightened.Read("[Transforms]\n0x11|,PosA(100,200,-30000),flags(0x00000800)\n"
+                   "0x12|posA(100, 200, -30000)flags(0x20)\n", find);
+    pose = {1};
+    REQUIRE(lightened.Apply(0x11, pose, here));
+    CHECK(pose.flags == 0x800);
+    CHECK(pose.pos[2] == 0.f); // The DLL checks for lowercase "pos".
+    REQUIRE(lightened.Apply(0x12, pose, here));
+    CHECK(pose.flags == 0x820);
+    CHECK(pose.pos[2] == -30000.f);
+    lightened.Read("[Properties]\n0x13|flags(0xC00)\n0x14|flags(0xc00)\n", find);
+    REQUIRE(lightened.Apply(0x13, pose, here));
+    CHECK(pose.flags == 0x20);
+    REQUIRE(lightened.Apply(0x14, pose, here));
+    CHECK(pose.flags == 0xc20);
+}
+
+TEST_CASE("BOS 3 filters require a positive match and veto every excluded place", "[synthetic][swaps]") {
+    const auto find = [](std::string_view s) -> uint32_t {
+        return s == "Town" ? 10 : s == "Hold" ? 11 : s == "Mine" ? 12 : 0;
+    };
+    BaseSwaps swaps;
+    swaps.Read("[Forms]\n0x1|0x2\n[Forms|Town, Hold, -Mine]\n0x1|0x3\n"
+               "[Forms|Town, Hold, -Mine]\n0x1|0x4\n"
+               "[Transforms|-Mine]\n0x1|posR(1,0,0)\n"
+               "[Forms|UnknownKeyword]\n0x1|0x5\n[Properties|Town,-UnknownKeyword]\n0x1|flags(0x20)\n"
+               "[Forms|-0xAA]\n0x1|0x6\n", find, [](uint32_t id) { return id < 13; });
+    CHECK(swaps.unresolved == 3);
+    const auto run = [&](uint32_t place, bool mine) {
+        SwapPose pose{1};
+        swaps.Apply(20, pose, [&](uint32_t id) { return id == place || (mine && id == 12); });
+        CHECK(pose.flags == 0);
+        return pose;
+    };
+    CHECK(run(10, false).base == 4);
+    CHECK(run(11, false).base == 4);
+    CHECK(run(0, false).base == 2);
+    CHECK(run(0, false).pos[0] == 1);
+    CHECK(run(10, true).base == 2);
+    CHECK(run(10, true).pos[0] == 0);
+
+    BaseSwaps ordered;
+    ordered.Read("[Forms|Town]\n0x1|0x2\n[Forms|Hold]\n0x1|0x3\n", find);
+    SwapPose pose{1};
+    REQUIRE(ordered.Apply(1, pose, [](uint32_t) { return true; }));
+    CHECK(pose.base == 2); // Reverse filename/filter order, not section order.
+}
+
+TEST_CASE("BOS 3 fixed rolls track DLL versions, local IDs and the original plugin name", "[synthetic][swaps]") {
+    const auto find = [](std::string_view) { return 0u; };
+    const auto nowhere = [](uint32_t) { return false; };
+    const auto run = [&](SwapVersion version, std::string_view ini, uint32_t ref, uint32_t location = 0) {
+        BaseSwaps swaps(version);
+        swaps.AddPlugin(0, "Skyrim.esm");
+        swaps.AddPlugin(0x04000000, "Skyrim.esm");
+        swaps.AddPlugin(0xfe012000, "Test.esl");
+        swaps.AddPlugin(0xfe034000, "Test.esl");
+        swaps.Read(ini, find);
+        SwapPose pose{0x830};
+        swaps.Apply(ref, pose, nowhere, location);
+        return pose;
+    };
+    constexpr auto fixed = "[Forms]\n0x830|0x4,0x3,0x2,0x4|scale(1/2)|chanceS(100)";
+    CHECK(run(SwapVersion::v33, fixed, 0xabcde).scale == 1.43f);
+    CHECK(run(SwapVersion::v34, fixed, 0xabcde).scale == 1.17f);
+    CHECK(run(SwapVersion::v34, fixed, 0xabcde).base == 4); // Insertion order until 3.5.
+    CHECK(run(SwapVersion::v35, fixed, 0xabcde).base == 2);
+    CHECK(run(SwapVersion::v35, fixed, 0x040abcde).scale == 1.17f);
+    CHECK(run(SwapVersion::v35, fixed, 0xfe012900).scale == 1.17f);
+    CHECK(run(SwapVersion::v35, fixed, 0xfe034900).scale == 1.17f);
+    constexpr auto chance = "[Forms]\n0x830|0x2|NONE|chance(43.25)";
+    CHECK(run(SwapVersion::v30, chance, 0xabcde).base == 2);
+    CHECK(run(SwapVersion::v31, chance, 0xabcde).base == 0x830);
+    constexpr auto local = "[Transforms]\n0x830|scale(1/2)|chanceL(100)";
+    CHECK(run(SwapVersion::v33, local, 0x900, 0x810).scale == 1.63f);
+    CHECK(run(SwapVersion::v35, local, 0x901, 0x810).scale == 1.18f);
+    CHECK(run(SwapVersion::v35, local, 0x902, 0x810).scale == 1.18f);
+    constexpr auto seeded = "[Forms]\n0x830|0x4,0x3,0x2|scale(1/2)|chanceR(8.4, 42)";
+    CHECK(run(SwapVersion::v31, seeded, 0x900).base == 0x830);
+    CHECK(run(SwapVersion::v32, seeded, 0x900).base == 4);
+    CHECK(run(SwapVersion::v35, seeded, 0x902).base == 2);
+    CHECK(run(SwapVersion::v35, seeded, 0x903).scale == 1.08f);
+    CHECK(run(SwapVersion::v35, "[Forms]\n0x830|0x2|NONE|chanceR(100)", 1).base == 2);
+}
+
+TEST_CASE("BOS 3 skips uncertain and malformed entries without applying partial overrides", "[synthetic][swaps]") {
+    const auto find = [](std::string_view) { return 0u; };
+    const auto nowhere = [](uint32_t) { return false; };
+    BaseSwaps swaps;
+    swaps.Read("[Forms]\n0x1|0x2|flags(0x800)|chanceR(50)\n0x1|0x2,0x3|NONE|chanceR(100)\n"
+               "0x1|0x3|scale(1/2)|chanceR(100,0)\n0x1|0x3|posA(2,3)\n0x1|0x3|scale(nan)\n"
+               "0x1|0x2|posR(1,1,1),flags(bad-mask)\n0x1|0x2,Missing\n0x1|0x2|NONE|chanceS(??)\n"
+               "0x1|0x2|NONE|seed(12)\n0x1|0x2|rotR(0,0,90/-90)\n"
+               "[Transforms]\n0x1|flags(0x800)|chanceR(10,xyz)\n"
+               "[Forms|]\n0x1|0x3\n[Forms|Missing|-Town]\n0x1|0x3\n[Unknown]\n0x1|0x3\n", find);
+    CHECK(swaps.Empty());
+    SwapPose pose{1};
+    CHECK_FALSE(swaps.Apply(1, pose, nowhere));
+    CHECK(pose.flags == 0);
+    CHECK(pose.base == 1);
+    swaps.Read("[Forms]\n0x1|0x2,0x3\n", find);
+    CHECK_FALSE(swaps.Apply(1, pose, nowhere)); // No owning file for a fixed 3.5 roll.
+    swaps.Read("[Forms]\n0x1|0x2|posA(1e32,0,0),flags(0x800)\n", find);
+    CHECK_FALSE(swaps.Apply(1, pose, nowhere));
+    CHECK(pose.base == 1);
+    CHECK(pose.flags == 0);
+
+    BaseSwaps multi;
+    multi.Read("[Forms]\n0x1,0x2|0x3\n0x4,0x5|0x7,0x8|NONE|chanceR(100,42)\n", find);
+    CHECK(multi.rules == 4);
+    for (uint32_t id : {1u, 2u, 4u, 5u}) {
+        pose = {id};
+        REQUIRE(multi.Apply(10, pose, nowhere));
+        CHECK(pose.base == (id <= 2 ? 3 : id + 3));
+    }
+}
+
+TEST_CASE("BOS 3 scanner matches cell, region and parent world and omits hidden swaps", "[synthetic][swaps]") {
+    TempDir tmp;
+    const auto esm = tmp.path / "Skyrim.esm", ini = tmp.path / "Test_SWAP.ini";
+    const auto tree = [](uint32_t id, std::string_view name) {
+        return record("TREE", id, 0, join({sub("EDID", zstr(name)), sub("MODL", zstr(std::string(name) + ".nif"))}));
+    };
+    const auto cell = record("CELL", 0x810, 0, join({sub("EDID", zstr("TownCell")), sub("XCLC", Blob(12)),
+                                                      sub("XCLR", pod(0x820u))}));
+    const auto grid = join({cell, children(0x810, 9, join({ref(0x900, 0, 0x830, 1, 2), ref(0x901, 0, 0x831, 3, 4),
+        ref(0x902, 0, 0x832, 5, 6), ref(0x903, 0, 0x830, 7, 8), ref(0x904, 0, 0x830, 9, 10),
+        ref(0x905, 0x800, 0x830, 11, 12)}))});
+    save(esm, join({tes4(1, {}),
+        top("TREE", join({tree(0x830, "Pine"), tree(0x831, "Fir"), tree(0x832, "Oak"), tree(0x833, "Ash")})),
+        top("REGN", record("REGN", 0x820, 0, sub("EDID", zstr("Highland")))),
+        top("WRLD", join({record("WRLD", 0x3d, 0, sub("EDID", zstr("ParentWorld"))),
+            record("WRLD", 0x3c, 0, join({sub("EDID", zstr("TestWorld")), sub("WNAM", pod(0x3du))})),
+            group(pod(0x3cu), 1, group(pod(0u), 4, group(pod(0u), 5, grid)))}))}));
+    std::ofstream(ini) << "[Forms|ParentWorld]\nPine|Ash\n[Forms|TownCell]\nFir|Ash\n[Forms|Highland]\nOak|Ash\n"
+                          "[Properties|TestWorld]\nPine|scale(1/2)\n[References]\n0x903|Ash|flags(0x800)\n"
+                          "[Transforms]\n0x904 ~ Skyrim.esm|flags(0x20)\n0x905|flagsC(0x800)\n";
+    const std::vector<SwapFile> files{{"Test_SWAP.ini", ini, SwapVersion::v35}};
+    const auto scan = [&] {
+        WorldScanOptions options;
+        options.swapFiles = files;
+        return WorldScan({esm}, 0x3c, {}, options).Finish({}, nullptr, true);
+    };
+    const auto first = scan();
+    REQUIRE(first.instances.size() == 3);
+    for (auto& r : first.instances) CHECK(r.baseFormId == 0x833);
+    CHECK(first.instances.front().scale == 1.40f);
+    CHECK(first.stats.swapped == 5);
+    CHECK(first.stats.deleted == 1);
+    CHECK(first.stats.disabled == 2);
+    CHECK(first.stats.swapUnresolved == 0);
+    const auto stamp = fs::last_write_time(ini);
+    fs::last_write_time(ini, stamp + std::chrono::hours(1));
+    CHECK(scan().loadOrderHash == first.loadOrderHash);
+    std::ofstream(ini) << "[Forms]\nPine|Fir\n";
+    fs::last_write_time(ini, stamp);
+    CHECK(scan().loadOrderHash != first.loadOrderHash);
 }
 
 TEST_CASE("Season rules follow the game's switches, order and worldspace list", "[synthetic][seasons]") {
@@ -3493,6 +3679,29 @@ TEST_CASE("EnumerateWorldspaces and ResolveWorldspaceSpec discover exterior, DLC
                       top("WRLD", record("WRLD", 0x01000800, 0x20, {}))}));
     CHECK_THROWS(FindWorldspaceId(plugins, "DLC2SolstheimWorld"));
     CHECK(FindWorldspaceId(plugins, "tamriel") == 0x3cu);
+
+    // Isolate broken optional worlds at known WRLD and child group boundaries.
+    // The ordinary strict scanner must still reject the same malformed data.
+    save(patch, join({tes4(0, {"Skyrim.esm", "Dragonborn.esm"}),
+                      top("WRLD", join({
+                          record("WRLD", 0x02000abc, 0, Blob{1, 2}),
+                          makeWorld(0x02000abd, "BadCells", 0, 0, 0, 0, Blob{1, 2}),
+                          makeWorld(0x02000abe, "StillHere", 0, 0, 0, 0,
+                                    extCell(0x02000ac0, 2, 3, true, ref(0x02000ac1, 0, 0x830, 10, 20))),
+                          record("WRLD", 0x1a26f, 0, sub("EDID", zstr("WhiterunWorld")))
+                      }))}));
+    CHECK_THROWS(EnumerateWorldspaces(plugins));
+    std::vector<std::string> warnings;
+    const auto recovered = EnumerateWorldspaces(plugins, {}, &warnings);
+    REQUIRE(warnings.size() == 2);
+    CHECK(warnings.front().contains("Patch.esp WRLD 02000ABC"));
+    CHECK(warnings.back().contains("Patch.esp WRLD 02000ABD"));
+    CHECK_THROWS(ResolveWorldspaceSpec(recovered, "BadCells"));
+    CHECK(ResolveWorldspaceSpec(recovered, "StillHere") == 0x02000abe);
+    const auto city = std::ranges::find(recovered, 0x1a26fu, &WorldspaceSummary::formId);
+    REQUIRE(city != recovered.end());
+    CHECK(city->parentWorld == 0);
+    CHECK(city->parentUseFlags == 0);
 }
 
 TEST_CASE("All five walled cities support mod-owned, persistent, navmesh-flagged, snowy, and ENB-filtered replacements",

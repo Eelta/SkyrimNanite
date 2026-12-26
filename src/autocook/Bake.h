@@ -18,6 +18,7 @@ struct BakeRequest {
     fs::path log;
     std::string rebuiltFor;
     std::uint64_t key{};
+    Candidates additions; // A validated visit-only update. Keep the current build in place.
 };
 struct BakeProgress {
     std::string step;
@@ -31,6 +32,8 @@ struct BakeResult {
 };
 // report is called from this thread. A stop request ends the running tool and removes everything unfinished.
 BakeResult Bake(const BakeRequest& request, const std::function<void(const BakeProgress&)>& report, std::stop_token stop);
+// Publish only completed additions and retire the attempted candidates for this build.
+void PublishAdditions(const fs::path& build, const fs::path& staged, std::span<const Candidate> attempted);
 
 // The tools print "Building: <step>" and "Progress: <0 to 1>". Turns those into one fraction of a whole cook.
 class CookSteps {
