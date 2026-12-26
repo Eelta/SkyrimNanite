@@ -1,0 +1,11 @@
+#pragma once
+#include <RE/Skyrim.h>
+#include <SKSE/SKSE.h>
+#include <Windows.h>
+#include <d3d11_1.h>
+#include <wrl/client.h>
+#include <spdlog/sinks/basic_file_sink.h>
+#include <atomic>
+#include <filesystem>
+#include <memory>
+#include <string>

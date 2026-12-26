@@ -1,0 +1,140 @@
+#pragma once
+// Shared by the SKSE plugin, which decides at startup whether the distance has to be built, and by
+// SkyrimNaniteBuilder.exe, which builds it. Everything here reads through the game's own paths, so
+// Mod Organizer 2, Vortex and manual installs look alike.
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace snan::autocook {
+namespace fs = std::filesystem;
+
+enum class Detail { Auto, High, Balanced };
+Detail ParseDetail(std::string_view text);
+const char* Name(Detail detail);
+
+// Section [Cache] of SkyrimNanite.ini, then of the user's own file for this profile.
+struct Settings {
+    bool automatic = true;
+    bool seasons = true;
+    Detail detail = Detail::Auto;
+    fs::path location; // Empty chooses a drive.
+    std::vector<std::string> worlds{"Tamriel", "DLC2SolstheimWorld", "DLC01FalmerValley"};
+    static Settings Load(const fs::path& ini, const fs::path& own);
+};
+
+struct Game {
+    fs::path data;        // <game>\Data
+    fs::path pluginLists; // %LOCALAPPDATA%\Skyrim Special Edition, with plugins.txt
+    fs::path prefs;       // Documents\My Games\Skyrim Special Edition\SkyrimPrefs.ini
+};
+// pluginLists is empty when the game has never written a plugin list here.
+Game FindGame(const fs::path& gameFolder);
+
+struct ModOrganizer {
+    fs::path base; // Holds mods, profiles and overwrite.
+    std::string profile;
+};
+// Only below MO2's virtual file system, and only for the usual folder layout. It names the profile and keeps
+// builds out of the mod folders. Its files are read through Data, which is as fast as the mod folders.
+std::optional<ModOrganizer> FindModOrganizer(const Game& game);
+// Where a file really is, seen from below a virtual file system. Empty if that cannot be told.
+fs::path PhysicalPath(const fs::path& file);
+
+// One folder name for this list of mods. Stable across launches.
+std::string ProfileId(const Game& game, const std::optional<ModOrganizer>& mo2);
+
+struct Plan {
+    Detail detail = Detail::High;
+    bool snow{};                      // The game's simple snow, which the bake can repeat exactly.
+    std::vector<std::string> seasons; // win and aut, for a calendar. One for a fixed season.
+    std::vector<std::string> worlds;
+    std::uint32_t AtlasSize() const { return detail == Detail::High ? 512 : 256; }
+    std::uint32_t GrassStride() const { return detail == Detail::High ? 1 : 3; }
+};
+// detail stays Auto here. The builder decides it from the video memory.
+Plan MakePlan(const Game& game, const Settings& settings);
+// Seasons of Skyrim's own setting: 0 off, 1 to 4 fixed, 5 by the calendar.
+std::vector<std::string> SeasonsToBake(std::string_view iniText);
+bool SimpleSnow(std::string_view prefsText);
+
+// Changes with everything that decides what a bake contains, apart from the files it already lists
+// in world.ssrc: load order, archives, swap and season rules, the grass cache and the plan.
+std::uint64_t InputKey(const Game& game, const Plan& plan);
+
+// Private folders. Never below Data, so nothing lands in MO2's Overwrite.
+fs::path UserFolder();                      // %LOCALAPPDATA%\SkyrimNanite
+fs::path OwnSettings(std::string_view id);  // UserFolder\<id>.ini
+fs::path GlobalSettings();                  // UserFolder\settings.ini
+
+struct Drive {
+    fs::path folder;
+    std::uint64_t free{};
+};
+inline constexpr std::uint64_t kGiB = 1ull << 30;
+inline constexpr std::uint64_t kComfortable = 20 * kGiB;
+std::uint64_t FreeSpace(const fs::path& folder);
+// A build of its own needs this much, including the temporary files of the seasons.
+std::uint64_t SpaceNeeded(Detail detail);
+// The user's folder, then a drive that already has this profile, then LOCALAPPDATA with comfortable
+// room, then the game's drive, then the other internal drive with the most room.
+fs::path ChooseLocation(const Settings& settings, const fs::path& gameFolder, std::string_view id);
+// The others are only asked for when no usual drive has the build, so that a sleeping disk does not
+// hold up every launch.
+using OtherDrives = std::function<std::vector<Drive>()>;
+fs::path ChooseDrive(const std::vector<Drive>& usual, const OtherDrives& others, std::string_view id);
+// The first with comfortable room, else the one with the most.
+fs::path PickDrive(const std::vector<Drive>& drives);
+// Folders can be made here. Nothing is written to find out.
+bool Writable(const fs::path& folder);
+// The renderer still opens some files by their ANSI name.
+bool Representable(const fs::path& folder);
+
+// <location>\<id>\cache.ini names the finished build next to it.
+struct Record {
+    std::string build, rebuiltFor;
+    std::uint64_t key{}, bytes{};
+    Detail detail = Detail::High;
+    std::uint32_t failedMeshes{}, failedPlacements{}, seconds{};
+    std::string finished;
+};
+std::optional<Record> LoadRecord(const fs::path& profileFolder);
+void SaveRecord(const fs::path& profileFolder, const Record& record);
+
+// A build that failed is not repeated until its inputs change or the user asks.
+struct Failure {
+    std::uint64_t key{};
+    std::string message;
+};
+std::optional<Failure> LoadFailure(const fs::path& profileFolder);
+void SaveFailure(const fs::path& profileFolder, const Failure& failure);
+
+// The runtime found the build out of step with the loaded game, or the user asked for a new one.
+std::string RebuildReason(const fs::path& profileFolder);
+void RequestRebuild(const fs::path& profileFolder, std::string_view reason);
+// The loaded game does not match the build. False if a build for this reason did not help already.
+bool ReportMismatch(const fs::path& profileFolder, std::string_view reason);
+void ClearRequests(const fs::path& profileFolder);
+
+struct Verdict {
+    fs::path build;     // Folder with 0000003C and so on. Empty when there is nothing to use.
+    std::string reason; // Why it has to be built. Empty when the build is current.
+    std::string failed; // The same inputs failed before.
+    std::uint64_t key{};
+    bool Current() const { return reason.empty() && !build.empty(); }
+};
+Verdict Inspect(const Game& game, const Plan& plan, const fs::path& profileFolder);
+
+// All world folders of a build, with their seasons.
+std::vector<fs::path> WorldFolders(const fs::path& build);
+
+std::string Utf8(const fs::path& path);
+fs::path FromUtf8(std::string_view text);
+std::string ReadText(const fs::path& file);
+
+enum ExitCode : int { Built = 0, Failed = 1, BadArguments = 2, Skipped = 3 };
+} // namespace snan::autocook

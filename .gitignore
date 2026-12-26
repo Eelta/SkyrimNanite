@@ -1,0 +1,14 @@
+out/
+build/
+/third_party/
+__pycache__/
+.vs/
+*.user
+*.suo
+*.pdb
+*.snan
+*.log
+*.csv
+*.png
+*.bmp
+*.dmp

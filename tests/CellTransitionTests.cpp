@@ -1,0 +1,337 @@
+#include "viewer/D3D11NaniteRenderer.h"
+#include "viewer/StandaloneD3D11.h"
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/catch_message.hpp>
+#include <DirectXPackedVector.h>
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <limits>
+
+using namespace snan;
+using namespace snan::viewer;
+using namespace DirectX;
+
+TEST_CASE("Changing cell owners blends only matching surfaces and preserves depth", "[gpu][cell-transition][object-handoff]")
+{
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
+    UINT flags = D3D11_CREATE_DEVICE_DEBUG;
+    if (FAILED(CreateStandaloneDevice(flags, &dev, &ctx))) SKIP("No D3D11 adapter");
+    constexpr UINT size = 64;
+    auto surface = [&](DXGI_FORMAT format, UINT bind) {
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width = d.Height = size;
+        d.MipLevels = d.ArraySize = d.SampleDesc.Count = 1;
+        d.Format = format;
+        d.BindFlags = bind;
+        if (!bind) {
+            d.Usage = D3D11_USAGE_STAGING;
+            d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        }
+        ComPtr<ID3D11Texture2D> t;
+        REQUIRE(SUCCEEDED(dev->CreateTexture2D(&d, nullptr, &t)));
+        return t;
+    };
+    constexpr auto hdr = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    const auto color = surface(hdr, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
+    const auto copy = surface(hdr, D3D11_BIND_RENDER_TARGET);
+    const auto readColor = surface(hdr, 0);
+    const auto readDepth = surface(DXGI_FORMAT_R24G8_TYPELESS, 0);
+    ComPtr<ID3D11RenderTargetView> main, second;
+    ComPtr<ID3D11ShaderResourceView> colorSRV, depthSRV;
+    REQUIRE(SUCCEEDED(dev->CreateRenderTargetView(color.Get(), nullptr, &main)));
+    REQUIRE(SUCCEEDED(dev->CreateRenderTargetView(copy.Get(), nullptr, &second)));
+    REQUIRE(SUCCEEDED(dev->CreateShaderResourceView(color.Get(), nullptr, &colorSRV)));
+    ComPtr<ID3D11DepthStencilView> depth[3];
+    ComPtr<ID3D11Texture2D> depthTextures[3];
+    for (UINT i = 0; i < 3; ++i) {
+        depthTextures[i] = surface(DXGI_FORMAT_R24G8_TYPELESS, D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE);
+        D3D11_DEPTH_STENCIL_VIEW_DESC d{};
+        d.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+        d.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+        REQUIRE(SUCCEEDED(dev->CreateDepthStencilView(depthTextures[i].Get(), &d, &depth[i])));
+    }
+    D3D11_SHADER_RESOURCE_VIEW_DESC srv{};
+    srv.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+    srv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    srv.Texture2D.MipLevels = 1;
+    REQUIRE(SUCCEEDED(dev->CreateShaderResourceView(depthTextures[0].Get(), &srv, &depthSRV)));
+
+    D3D11NaniteRenderer r;
+    RendererConfig config;
+    config.width = config.height = size;
+    config.chunkCapacity = config.candidateCapacity = config.survivorCapacity = config.visibleTriangleCapacity = 4096;
+    std::string err;
+    const bool ready = r.InitializeExternal(dev.Get(), ctx.Get(), config, StandaloneShaders(SNAN_SHADER_DIR), &err);
+    INFO(err);
+    REQUIRE(ready);
+
+    SnanAsset plane;
+    plane.materials.emplace_back().flags = kMaterialFlagDoubleSided;
+    auto& g = plane.groups.emplace_back();
+    g.error = std::numeric_limits<float>::max();
+    g.clusterCount = 1;
+    auto& c = plane.clusters.emplace_back();
+    g.radius = c.radius = 2500;
+    c.refinedGroup = -1;
+    c.packedCone = 0x7f000000u;
+    c.packedCounts = PackClusterCounts(4, 2);
+    c.packedMeta = PackClusterMeta(0, 0, kMaterialFlagDoubleSided);
+    c.aabbMin[0] = c.aabbMin[1] = -1600;
+    c.aabbMax[0] = c.aabbMax[1] = 1600;
+    for (const auto xy : {XMFLOAT2{-1600,-1600}, XMFLOAT2{1600,-1600}, XMFLOAT2{1600,1600}, XMFLOAT2{-1600,1600}}) {
+        auto& v = plane.vertices.emplace_back();
+        v.pos[0] = xy.x;
+        v.pos[1] = xy.y;
+        v.colorRgba8 = 0xffffffffu;
+    }
+    plane.packedTriangles = {0x020100u, 0x030200u};
+    XMFLOAT4X4 world;
+    XMStoreFloat4x4(&world, XMMatrixTranslation(-2048, 2048, 0));
+    auto cell = CellGridIndex(-1, 0);
+    const auto ground = r.AddAsset(plane);
+    r.AddInstance(ground, world, cell, {}, 1, false, false, {}, 0, {}, 101);
+
+    // The same cutout as a TREE in cell 0 and a STAT in cell 1. Its
+    // right edge projects 0.32 pixels to the right of screen centre.
+    plane.materials[0].flags = kMaterialFlagAlphaTest | kMaterialFlagDoubleSided | kMaterialFlagFoliage;
+    c.packedMeta = PackClusterMeta(0, 0, kClusterFlagAlphaTest | kClusterFlagDoubleSided | kClusterFlagFoliage);
+    c.aabbMax[0] = 20;
+    c.aabbMax[2] = 8;
+    for (auto& v : plane.vertices) {
+        if (v.pos[0] > 0) v.pos[0] = 20;
+        else v.pos[2] = 8;
+    }
+    const auto card = r.AddAsset(std::move(plane));
+    for (int x : {0, 1}) {
+        XMStoreFloat4x4(&world, XMMatrixTranslation(2048.f + x * 4096.f, 2048, 0));
+        r.AddInstance(card, world, CellGridIndex(x, 0), {}, 0, x == 0, false, {}, 0, {}, 102 + x);
+    }
+    // Cross an instance-word boundary with a second, offscreen piece.
+    XMStoreFloat4x4(&world, XMMatrixTranslation(50000, 2048, 0));
+    for (int i = 0; i < 30; ++i) r.AddInstance(ground, world, cell);
+    r.AddInstance(ground, world, cell, {}, 1, false, false, {}, 0, {}, 101);
+    XMStoreFloat4x4(&world, XMMatrixTranslation(2048.f - 3 * 4096.f, 2048, 0));
+    r.AddInstance(ground, world, CellGridIndex(-3, 0), {}, 0, false, false, {}, 0, {{}, {0, 0, 1}, 1.f, 0.f});
+    REQUIRE(r.CommitScene(&err, std::array{1u}));
+
+    ExternalRenderParams p;
+    std::array<UINT, kCellMaskWords> mask;
+    p.viewport = {0, 0, float(size), float(size), 0, 1};
+    p.rtWidth = p.rtHeight = size;
+    p.mainRTV = main.Get();
+    p.mainColorSRV = colorSRV.Get();
+    p.mainCopyRTV = second.Get();
+    p.skyrimDSV = depth[0].Get();
+    p.mainCopyDSV = depth[1].Get();
+    p.postZCopyDSV = depth[2].Get();
+    p.skyrimDepthSRV = depthSRV.Get();
+    p.repairWaterHorizon = true;
+    p.smoothCellHandoff = true;
+    p.cellVisibleBitmask = mask;
+    p.cameraWorldPos = p.posAdjust = {-2048, 2048, 12000};
+    p.zNear = 15;
+    p.zFar = 100000;
+    p.projY = 6;
+    XMStoreFloat4x4(&p.viewProj, XMMatrixPerspectiveFovRH(2 * std::atan(1.0f / p.projY), 1, p.zNear, p.zFar));
+    p.enableHiZ = p.enableBackfaceCone = false;
+    p.sunColor = {};
+    p.skyAmbient = p.groundAmbient = {1, 0, 0};
+    const float blue[] = {0,0,1,0.25f};
+    auto sample = [&](ID3D11Texture2D* tex, ID3D11Texture2D* read, auto* value) {
+        ctx->CopyResource(read, tex);
+        D3D11_MAPPED_SUBRESOURCE data{};
+        REQUIRE(SUCCEEDED(ctx->Map(read, 0, D3D11_MAP_READ, 0, &data)));
+        std::memcpy(value, static_cast<char*>(data.pData) + (size / 2) * (data.RowPitch + sizeof(*value)), sizeof(*value));
+        ctx->Unmap(read, 0);
+    };
+    auto depthAt = [&](float distance) { return -p.viewProj._33 + p.viewProj._43 / distance; };
+    auto draw = [&](double t, bool native, float distance = 12000.f, bool cardEdge = false,
+                    bool flipCell = false, bool expectSky = false) {
+        mask.fill(~0u);
+        if (native != flipCell) mask[cell >> 5] &= ~(1u << (cell & 31));
+        ++p.mainFrameNumber;
+        p.mainFrameSeconds = t;
+        for (auto* target : {main.Get(), second.Get()}) ctx->ClearRenderTargetView(target, blue);
+        const float z = native ? depthAt(distance) : 1.f;
+        for (auto& d : depth) ctx->ClearDepthStencilView(d.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, z, 31);
+        if (cardEdge && native) {
+            // Native card on the left half. Its right-hand neighbour
+            // can be either far background or occluding foreground.
+            std::array<UINT, size * size> codes{};
+            for (UINT i = 0; i < codes.size(); ++i) {
+                const float value = (i % size < size / 2) ? depthAt(12000.f) : z;
+                codes[i] = (31u << 24) | UINT(double(value) * 16777215.0 + .5);
+            }
+            D3D11_TEXTURE2D_DESC desc{};
+            depthTextures[0]->GetDesc(&desc);
+            desc.BindFlags = 0;
+            D3D11_SUBRESOURCE_DATA initial{codes.data(), size * sizeof(UINT), 0};
+            ComPtr<ID3D11Texture2D> src;
+            REQUIRE(SUCCEEDED(dev->CreateTexture2D(&desc, &initial, &src)));
+            for (auto& tex : depthTextures) ctx->CopyResource(tex.Get(), src.Get());
+        }
+        REQUIRE(r.RenderIntoExternalTargets(p));
+        std::array<std::uint16_t,4> a{}, b{};
+        sample(color.Get(), readColor.Get(), &a);
+        sample(copy.Get(), readColor.Get(), &b);
+        CHECK(a == b);
+        CHECK(PackedVector::XMConvertHalfToFloat(a[3]) == (native || cardEdge || expectSky ? 0.25f : 1.0f));
+        UINT dz{};
+        sample(depthTextures[0].Get(), readDepth.Get(), &dz);
+        CHECK((dz >> 24) == 31);
+        if (expectSky) CHECK((dz & 0xffffff) == 0xffffff);
+        if (native) CHECK(std::abs(float(dz & 0xffffff) / 16777215.f - z) < 1e-7f);
+        return PackedVector::XMConvertHalfToFloat(a[2]);
+    };
+
+    REQUIRE(draw(0.0, false) == 0);
+    CHECK(draw(0.016, true) < 0.05f);
+    CHECK(std::abs(draw(0.16, true) - .5f) < .02f);
+    // The staging reads in draw() finish the previous frame before the
+    // next call polls the query. Only the first blend in a run is counted.
+    const auto arrival = r.CellFadeResult();
+    REQUIRE(arrival.has_value());
+    CHECK(arrival->frame == 2);
+    CHECK(arrival->cells == 1);
+    CHECK(arrival->pixels > 0);
+    CHECK(arrival->pixels <= size * size);
+    CHECK(draw(0.35, true) == 1);
+    CHECK_FALSE(r.CellFadeResult().has_value());
+    p.posAdjust.x += 16.f;
+    p.cameraWorldPos.x += 16.f;
+    CHECK(draw(0.37, false) > .95f);
+    CHECK(draw(0.70, false) == 0);
+    CHECK(draw(0.72, true, 9000) == 1); // disocclusion
+    CHECK(draw(0.74, false) == 0);
+    const auto occluded = r.CellFadeResult();
+    REQUIRE(occluded.has_value());
+    CHECK(occluded->pixels == 0);
+    ++p.mainFrameNumber; // no interpolation across skipped frames
+    CHECK(draw(0.76, true) == 1);
+    p.smoothCellHandoff = false;
+    CHECK(draw(0.78, false) == 0);
+
+    auto lookAtCard = [&](int x, float move = 0.f) {
+        cell = CellGridIndex(x, 0);
+        p.cameraWorldPos.x = p.posAdjust.x = 2048.f + x * 4096.f - move;
+    };
+    p.smoothCellHandoff = true;
+    // 25 units = 0.4 pixel here. The old nearest tap fell through a gap,
+    // but the left neighbour hit a leaf. Expect 0.4 / 0.6 support, not
+    // a full-strength smear or an abrupt jump to native blue.
+    lookAtCard(0);
+    CHECK(draw(1.0, false, 12000, true) == 1);
+    lookAtCard(0, 25);
+    CHECK(std::abs(draw(1.016, true) - 1.f / 3.f) < .04f);
+    CHECK(draw(1.35, true) == 1);
+
+    // Reverse direction. Accept matching native leaves next to a hole,
+    // but do not reach around an occluder after it leaves the screen.
+    lookAtCard(0);
+    CHECK(draw(1.8, true, 24000, true) == 1);
+    lookAtCard(0, 25);
+    CHECK(std::abs(draw(1.816, false) - 2.f / 3.f) < .04f);
+    lookAtCard(0);
+    CHECK(draw(2.2, true, 9000, true) == 1);
+    lookAtCard(0, 25);
+    CHECK(draw(2.216, false) == 0);
+
+    lookAtCard(0);
+    CHECK(draw(2.6, false, 12000, true) == 1);
+    lookAtCard(0, 25);
+    CHECK(draw(2.616, true, 9000) == 1); // new surface too close
+    lookAtCard(1);
+    CHECK(draw(3.0, false, 12000, true) == 1);
+    lookAtCard(1, 25);
+    CHECK(draw(3.016, true) == 1); // same card as STAT
+    p.smoothCellHandoff = false;
+    lookAtCard(0);
+    CHECK(draw(3.4, false, 12000, true) == 1);
+    lookAtCard(0, 25);
+    CHECK(draw(3.416, true) == 1);
+
+    // Same cell bit throughout the second handover. Only the object's
+    // ownership changes. Validate colour history, ordinary Z and both vetoes.
+    lookAtCard(-1);
+    const auto parts = r.ObjectPlacements(cell);
+    REQUIRE(parts.size() == 2);
+    CHECK(parts[0].instance == 0);
+    CHECK(parts[1].instance == 33);
+    p.objectHandoff = parts;
+    CHECK(draw(4.0, false, 12000, false, true) == 0); // attached, still no native 3D
+    CHECK(draw(4.1, false, 12000, false, false, true) == 1); // early native ownership
+    r.SetHiddenFormIds(std::array{101u});
+    CHECK(draw(4.2, false, 12000, false, true, true) == 1);
+    r.SetHiddenFormIds({});
+    REQUIRE(r.SetConditionVisibilityMask(std::array{0u}));
+    CHECK(draw(4.3, false, 12000, false, true, true) == 1);
+    REQUIRE(r.SetConditionVisibilityMask(std::array{1u}));
+    const std::array stale{ObjectPlacement{cell, 999, 0}};
+    p.objectHandoff = stale;
+    CHECK(draw(4.4, false, 12000, false, true, true) == 1);
+    p.smoothCellHandoff = true;
+    p.objectHandoff = parts;
+    CHECK(draw(4.5, false, 12000, false, true) == 0);
+    p.objectHandoff = {};
+    CHECK(draw(4.516, true) < 0.05f);
+    CHECK(std::abs(draw(4.66, true) - .5f) < .02f);
+    CHECK(draw(4.85, true) == 1);
+    CHECK(draw(5.25, false) == 0);
+
+    // Verify repeated identical hidden-FormID sets across cell transitions are idempotent
+    // (required for NaniteRuntimeBackend's unchanged-span cache in src/skse/).
+    p.smoothCellHandoff = false;
+    p.objectHandoff = {};
+    r.SetHiddenFormIds(std::array{101u});
+    const float hiddenFirst = draw(5.40, false, 12000, false, false, true);
+    const float hiddenSkipped = draw(5.42, false, 12000, false, false, true);
+    r.SetHiddenFormIds(std::array{101u});
+    const float hiddenResent = draw(5.44, false, 12000, false, false, true);
+    CHECK(hiddenFirst == 1.0f);
+    CHECK(hiddenSkipped == hiddenFirst);
+    CHECK(hiddenResent == hiddenFirst);
+    r.SetHiddenFormIds({});
+    CHECK(draw(5.46, false) == 0.0f);
+
+    // Red over the game's finished blue copy at the same place, by weight. Ours is red without any blue.
+    auto mix = [&](bool ourCell) {
+        mask.fill(~0u);
+        if (!ourCell) mask[cell >> 5] &= ~(1u << (cell & 31));
+        ++p.mainFrameNumber;
+        for (auto* target : {main.Get(), second.Get()}) ctx->ClearRenderTargetView(target, blue);
+        for (auto& d : depth) ctx->ClearDepthStencilView(d.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, depthAt(12000.f), 31);
+        REQUIRE(r.RenderIntoExternalTargets(p));
+        std::array<std::uint16_t,4> a{}, b{};
+        sample(color.Get(), readColor.Get(), &a);
+        sample(copy.Get(), readColor.Get(), &b);
+        CHECK(a == b);
+        CHECK(std::abs(1.f - PackedVector::XMConvertHalfToFloat(a[0]) - PackedVector::XMConvertHalfToFloat(a[2])) < .01f);
+        return PackedVector::XMConvertHalfToFloat(a[2]);
+    };
+    p.nativeShadowRange = 40000.f;
+    p.objectDissolve = parts;
+    p.dissolveWeight = .25f;
+    CHECK(std::abs(mix(true) - .75f) < .01f);
+    p.objectHandoff = parts; // the cell has joined in the meantime
+    CHECK(std::abs(mix(false) - .75f) < .01f);
+    p.objectDissolve = {};
+    CHECK(mix(false) == 0.f);
+    p.objectHandoff = {};
+    CHECK(mix(false) == 1.f);
+    CHECK(mix(true) == 0.f);
+    // Loaded, but the game does not shade it yet. The eye is 12000 away, less half the radius.
+    const float reach = 12000.f - .5f * 2500.f;
+    p.nativeShadowRange = reach - 50.f;
+    CHECK(mix(false) == 0.f);
+    p.nativeShadowRange = reach + 300.f;
+    CHECK(std::abs(mix(false) - .5f) < .02f);
+    p.nativeShadowRange = reach + 650.f;
+    CHECK(mix(false) == 1.f);
+    // Ours never stays over the game's copy of something that turns: the two show different angles.
+    lookAtCard(-3);
+    p.nativeShadowRange = reach - 50.f;
+    CHECK(mix(true) == 0.f);
+    CHECK(mix(false) == 1.f);
+}

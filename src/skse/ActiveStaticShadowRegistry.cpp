@@ -1,0 +1,436 @@
+#include "PCH.h"
+#include "ActiveStaticShadowRegistry.h"
+#include "RuntimeBackend.h"
+#include <bit>
+#include <chrono>
+#include <numeric>
+#include <unordered_map>
+#include <RE/B/bhkNiCollisionObject.h>
+#include <RE/B/bhkRigidBody.h>
+#include <RE/H/hkpRigidBody.h>
+
+namespace snan::skse {
+namespace {
+using Microsoft::WRL::ComPtr;
+
+shadow::Transform TransformOf(const RE::NiTransform& world) {
+    shadow::Transform t;
+    t.translate = {world.translate.x, world.translate.y, world.translate.z};
+    std::memcpy(t.rotate.data(), world.rotate.entry, sizeof(t.rotate));
+    t.scale = world.scale;
+    return t;
+}
+
+bool EligibleReference(RE::TESObjectREFR& ref, bool trees) {
+    using Base = shadow::Base;
+    auto* object = ref.GetBaseObject();
+    if (!object)
+        return false;
+    Base base = Base::Other;
+    switch (object->GetFormType()) {
+    case RE::FormType::Static:
+        base = Base::Static;
+        break;
+    case RE::FormType::StaticCollection:
+        base = Base::Collection;
+        break;
+    case RE::FormType::Tree:
+        base = Base::Tree;
+        break;
+    default:
+        return false;
+    }
+    using Extra = RE::ExtraDataType;
+    // Allow kEnableStateParent: TrySuppress validates !ref->IsDisabled() on every draw and auto-evicts immediately.
+    const bool unsafe = ref.extraList.HasType(Extra::kRefrPath) || ref.extraList.HasType(Extra::kAnimGraphManager) ||
+                        ref.extraList.HasType(Extra::kAttachRef);
+    return shadow::ReferenceEligibility{base,
+                                        ref.Is(RE::FormType::Reference),
+                                        ref.IsActor(),
+                                        ref.IsDynamicForm(),
+                                        ref.IsDisabled(),
+                                        ref.IsDeleted(),
+                                        ref.IsDestroyed(),
+                                        ref.IsMarkedForDeletion(),
+                                        unsafe}
+        .Allows(trees);
+}
+
+shadow::Collision CollisionOf(RE::NiAVObject& object) {
+    if (!object.collisionObject)
+        return shadow::Collision::None;
+    auto* collision = object.collisionObject->AsBhkNiCollisionObject();
+    auto* body = collision && collision->body ? collision->body->AsBhkRigidBody() : nullptr;
+    auto* rigid = body ? body->GetRigidBody() : nullptr;
+    if (!rigid)
+        return shadow::Collision::Fixed; // Static bhkSPCollisionObject / non-rigid collider on STAT/SCOL
+    using Motion = RE::hkpMotion::MotionType;
+    const auto mt = rigid->motion.type.get();
+    if (mt == Motion::kFixed || mt == Motion::kKeyframed || mt == Motion::kInvalid)
+        return shadow::Collision::Fixed;
+    return shadow::Collision::UnverifiedOrMoving;
+}
+
+struct ShadowMaterial {
+    std::uint32_t atlasSlice{};
+    float alphaThreshold{};
+    bool operator==(const ShadowMaterial&) const = default;
+};
+struct RebuildStats {
+    unsigned refsTotal{}, refsEligible{}, branchRejected{}, shapesSeen{}, shapeRejected{}, extractFailed{};
+    unsigned alphaMatched{}, alphaNoAtlas{}, treeInstances{};
+};
+bool EligibleShape(RE::BSTriShape& geom, bool includeAlphaTest, const IRuntimeNaniteBackend* atlas,
+                   ShadowMaterial& material, bool& twoSided, RebuildStats& stats) {
+    using Flag = RE::BSShaderProperty::EShaderPropertyFlag;
+    auto& data = geom.GetGeometryRuntimeData();
+    auto* prop = netimmerse_cast<RE::BSLightingShaderProperty*>(data.shaderProperty.get());
+    if (!prop || prop->GetControllers() || (data.alphaProperty && data.alphaProperty->GetControllers()))
+        return false;
+    const auto flags = prop->flags;
+    const bool excluded =
+        data.skinInstance ||
+        flags.any(Flag::kSkinned, Flag::kDecal, Flag::kDynamicDecal, Flag::kLODObjects, Flag::kHDLODObjects,
+                  Flag::kLODLandscape, Flag::kRefraction, Flag::kTempRefraction, Flag::kTreeAnim, Flag::kBillboard);
+    const bool test = data.alphaProperty && data.alphaProperty->GetAlphaTesting();
+    const bool blend = data.alphaProperty && data.alphaProperty->GetAlphaBlending();
+    twoSided = flags.any(Flag::kTwoSided);
+    const shadow::ShapeEligibility eligibility{!geom.AsDynamicTriShape() &&
+                                                   geom.GetType().get() == RE::BSGeometry::Type::kTriShape,
+                                               true,
+                                               flags.any(Flag::kCastShadows),
+                                               excluded,
+                                               blend,
+                                               test};
+    if (!eligibility.Allows(includeAlphaTest))
+        return false;
+    if (!test)
+        return true;
+    if (!atlas || !data.vertexDesc.HasFlag(RE::BSGraphics::Vertex::VF_UV) || !prop->material ||
+        prop->material->GetType() != RE::BSShaderMaterial::Type::kLighting || flags.any(Flag::kVertexAlpha))
+        return false;
+    auto* lighting = static_cast<RE::BSLightingShaderMaterialBase*>(prop->material);
+    if (lighting->materialAlpha != 1 || lighting->texCoordOffset[0].x != 0 || lighting->texCoordOffset[0].y != 0 ||
+        lighting->texCoordScale[0].x != 1 || lighting->texCoordScale[0].y != 1)
+        return false;
+    const auto func = static_cast<RE::NiAlphaProperty::TestFunction>((data.alphaProperty->alphaFlags >> 10) & 7);
+    using Test = RE::NiAlphaProperty::TestFunction;
+    if (func != Test::kGreater && func != Test::kGreaterEqual)
+        return false;
+    material.alphaThreshold = data.alphaProperty->alphaThreshold / 255.f;
+    if (func == Test::kGreater)
+        material.alphaThreshold = std::nextafter(material.alphaThreshold, 2.f);
+    const auto textures = lighting->GetTextureSet();
+    const char* path = textures ? textures->GetTexturePath(RE::BSTextureSet::Texture::kDiffuse) : nullptr;
+    material.atlasSlice = path && *path ? atlas->ResolveShadowDiffuseAtlasSlice(path) : 0;
+    if (material.atlasSlice != 0)
+        ++stats.alphaMatched;
+    else
+        ++stats.alphaNoAtlas;
+    return material.atlasSlice != 0;
+}
+
+class Readback {
+    ID3D11Device* device_;
+    ID3D11DeviceContext* context_;
+    ComPtr<ID3D11Buffer> staging_;
+    UINT capacity_{};
+
+  public:
+    Readback(ID3D11Device* device, ID3D11DeviceContext* context) : device_(device), context_(context) {}
+    template <class Decode> bool Read(ID3D11Buffer* src, UINT bytes, UINT binding, Decode decode) {
+        D3D11_BUFFER_DESC desc{};
+        src->GetDesc(&desc);
+        if (!bytes || desc.ByteWidth < bytes || !(desc.BindFlags & binding))
+            return false;
+        ComPtr<ID3D11Device> owner;
+        src->GetDevice(&owner);
+        if (owner.Get() != device_)
+            return false;
+        if (bytes > capacity_) {
+            D3D11_BUFFER_DESC stage{};
+            stage.ByteWidth = bytes;
+            stage.Usage = D3D11_USAGE_STAGING;
+            stage.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            ComPtr<ID3D11Buffer> next;
+            if (FAILED(device_->CreateBuffer(&stage, nullptr, &next)))
+                return false;
+            staging_ = std::move(next);
+            capacity_ = bytes;
+        }
+        D3D11_BOX range{0, 0, 0, bytes, 1, 1};
+        context_->CopySubresourceRegion(staging_.Get(), 0, 0, 0, 0, src, 0, &range);
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(context_->Map(staging_.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
+            return false;
+        const bool valid = decode(static_cast<const std::byte*>(mapped.pData));
+        context_->Unmap(staging_.Get(), 0);
+        return valid;
+    }
+};
+
+struct Buffers {
+    ID3D11Buffer *vertex{}, *index{};
+    bool operator==(const Buffers&) const = default;
+};
+struct BufferHash {
+    size_t operator()(const Buffers& b) const {
+        return std::hash<void*>{}(b.vertex) ^ std::rotl(std::hash<void*>{}(b.index), 17);
+    }
+};
+struct Layout {
+    std::uint64_t descriptor{};
+    unsigned vertices{}, triangles{};
+    ShadowMaterial material{};
+    bool operator==(const Layout&) const = default;
+};
+struct CachedMesh {
+    Layout layout;
+    std::uint32_t index{UINT32_MAX};
+};
+bool Extract(Readback& reader, Buffers buffers, const Layout& layout, const RE::BSGraphics::VertexDesc& desc,
+             ShadowMeshData& mesh, unsigned& efVb, unsigned& efIb) {
+    using V = RE::BSGraphics::Vertex;
+    // BSGraphics::VertexDesc layout on Skyrim SE/AE (NIF stream 100):
+    //   bits 0..3: vertex stride in DWORDs (4-byte units)
+    //   VA_POSITION is ALWAYS at byte offset 0 and ALWAYS 32-bit float3 (16-byte float4 slot) on Skyrim SE/AE
+    //   even when VF_FULLPREC is not set (half4 positions are Fallout 4 stream 130 only; see nifly Geometry.cpp:1095).
+    const unsigned stride = static_cast<unsigned>(layout.descriptor & 15) * 4;
+    const unsigned pos = 0;
+    const bool needUV = layout.material.atlasSlice != 0 && desc.HasFlag(V::VF_UV);
+    const unsigned uv = desc.GetAttributeOffset(V::VA_TEXCOORD0);
+    if (!desc.HasFlag(V::VF_VERTEX) || desc.HasFlag(V::VF_SKINNED) || desc.HasFlag(V::VF_INSTANCEDATA) ||
+        !layout.vertices || !layout.triangles || stride < 12) {
+        ++efVb;
+        return false;
+    }
+    mesh.vertices.resize(layout.vertices);
+    if (!reader.Read(buffers.vertex, stride * layout.vertices, D3D11_BIND_VERTEX_BUFFER, [&](const std::byte* data) {
+            for (auto& v : mesh.vertices) {
+                if (!shadow::DecodeVertex({data, stride}, pos, /*full=*/true, needUV, uv, v))
+                    return false;
+                data += stride;
+            }
+            return true;
+        })) {
+        ++efVb;
+        return false;
+    }
+    const unsigned indices = 3 * layout.triangles;
+    mesh.indices.resize(indices);
+    if (!reader.Read(buffers.index, indices * 2, D3D11_BIND_INDEX_BUFFER, [&](const std::byte* data) {
+            for (auto& i : mesh.indices) {
+                std::uint16_t index;
+                std::memcpy(&index, data, sizeof(index));
+                if (index >= layout.vertices)
+                    return false;
+                i = index;
+                data += sizeof(index);
+            }
+            return true;
+        })) {
+        ++efIb;
+        return false;
+    }
+    auto lo = mesh.vertices.front(), hi = lo;
+    for (const auto& v : mesh.vertices) {
+        lo.x = std::min(lo.x, v.x);
+        hi.x = std::max(hi.x, v.x);
+        lo.y = std::min(lo.y, v.y);
+        hi.y = std::max(hi.y, v.y);
+        lo.z = std::min(lo.z, v.z);
+        hi.z = std::max(hi.z, v.z);
+    }
+    auto& s = mesh.localSphere;
+    s = {std::midpoint(lo.x, hi.x), std::midpoint(lo.y, hi.y), std::midpoint(lo.z, hi.z), 0};
+    for (const auto& v : mesh.vertices)
+        s[3] = std::max(s[3], std::hypot(v.x - s[0], v.y - s[1], v.z - s[2]));
+    mesh.diffuseAtlasSlice = layout.material.atlasSlice;
+    mesh.isAlphaTest = layout.material.atlasSlice != 0;
+    mesh.alphaThreshold = layout.material.alphaThreshold;
+    return std::isfinite(s[3]);
+}
+
+struct MeshCache {
+    Readback reader;
+    std::vector<ShadowMeshData>& meshes;
+    std::unordered_map<Buffers, CachedMesh, BufferHash> byBuffers;
+    unsigned efNoRd{}, efVb{}, efIb{}, efCol{};
+    // A shared buffer pair can only be substituted when both the draw range and material agree.
+    std::uint32_t Resolve(RE::BSTriShape& shape, const ShadowMaterial& material) {
+        auto& data = shape.GetGeometryRuntimeData();
+        auto* renderer = data.rendererData;
+        if (!renderer || !renderer->vertexBuffer || !renderer->indexBuffer) {
+            ++efNoRd;
+            return UINT32_MAX;
+        }
+        auto& counts = shape.GetTrishapeRuntimeData();
+        // Use renderer->vertexDesc (the actual GPU vertex buffer's descriptor) as authoritative.
+        Layout layout{std::bit_cast<std::uint64_t>(renderer->vertexDesc), counts.vertexCount, counts.triangleCount,
+                      material};
+        Buffers buffers{reinterpret_cast<ID3D11Buffer*>(renderer->vertexBuffer),
+                        reinterpret_cast<ID3D11Buffer*>(renderer->indexBuffer)};
+        auto [it, inserted] = byBuffers.try_emplace(buffers, CachedMesh{layout});
+        auto& cached = it->second;
+        if (inserted) {
+            ShadowMeshData mesh;
+            if (!Extract(reader, buffers, layout, renderer->vertexDesc, mesh, efVb, efIb))
+                return UINT32_MAX;
+            cached.index = static_cast<std::uint32_t>(meshes.size());
+            meshes.push_back(std::move(mesh));
+        }
+        if (cached.index == UINT32_MAX || layout != cached.layout) {
+            ++efCol;
+            return UINT32_MAX;
+        }
+        return cached.index;
+    }
+};
+
+template <class Visit> void Walk(RE::NiAVObject& object, Visit& visit, RebuildStats& stats) {
+    if (!shadow::AllowsBranch(object.GetAppCulled(), object.GetControllers() != nullptr,
+                              object.AsSwitchNode() != nullptr, CollisionOf(object))) {
+        ++stats.branchRejected;
+        return;
+    }
+    if (auto* shape = object.AsTriShape()) {
+        ++stats.shapesSeen;
+        visit(*shape);
+    } else if (auto* node = object.AsNode())
+        for (auto& child : node->GetChildren())
+            if (child)
+                Walk(*child, visit, stats);
+}
+} // namespace
+
+struct ActiveStaticShadowRegistry::Impl {
+    struct RegisteredEntry {
+        RE::NiPointer<RE::TESObjectREFR> ref;
+        RE::NiPointer<RE::BSGeometry> geometry; // Pin both identities across asynchronous detach notifications.
+        shadow::Registration registration;
+    };
+    std::unordered_map<const RE::BSGeometry*, RegisteredEntry> entries;
+};
+ActiveStaticShadowRegistry::ActiveStaticShadowRegistry() : impl_(std::make_unique<Impl>()) {}
+ActiveStaticShadowRegistry::~ActiveStaticShadowRegistry() = default;
+
+void ActiveStaticShadowRegistry::Clear() { impl_->entries.clear(); }
+
+void ActiveStaticShadowRegistry::RebuildFromActiveGrid(ID3D11Device* device, ID3D11DeviceContext* context,
+                                                       RE::TESWorldSpace* world, bool trees, bool alphaTest,
+                                                       std::vector<ShadowMeshData>& meshes,
+                                                       std::vector<ShadowInstanceData>& instances,
+                                                       const IRuntimeNaniteBackend* atlas) {
+    RebuildFromActiveScene(device, context, world, nullptr, trees, alphaTest, meshes, instances, atlas);
+}
+
+void ActiveStaticShadowRegistry::RebuildFromActiveScene(ID3D11Device* device, ID3D11DeviceContext* context,
+                                                        RE::TESWorldSpace* world, RE::TESObjectCELL* interiorCell,
+                                                        bool trees, bool alphaTest, std::vector<ShadowMeshData>& meshes,
+                                                        std::vector<ShadowInstanceData>& instances,
+                                                        const IRuntimeNaniteBackend* atlas) {
+    const auto start = std::chrono::steady_clock::now();
+    Clear();
+    meshes.clear();
+    instances.clear();
+    if (!device || !context)
+        return;
+    std::vector<RE::TESObjectCELL*> targetCells;
+    const bool isInterior = interiorCell != nullptr;
+    if (isInterior) {
+        targetCells.push_back(interiorCell);
+    } else {
+        auto* tes = RE::TES::GetSingleton();
+        auto* grid = tes ? tes->gridCells : nullptr;
+        if (!grid || !grid->cells || !world)
+            return;
+        targetCells.reserve(static_cast<size_t>(grid->length) * grid->length);
+        for (unsigned x = 0; x < grid->length; ++x)
+            for (unsigned y = 0; y < grid->length; ++y)
+                if (auto* cell = grid->GetCell(x, y))
+                    targetCells.push_back(cell);
+    }
+    MeshCache cache{{device, context}, meshes, {}};
+    RebuildStats rstats{};
+    unsigned cells{};
+    for (auto* cell : targetCells) {
+        std::vector<RE::NiPointer<RE::TESObjectREFR>> refs;
+        {
+            auto& cd = cell->GetRuntimeData();
+            RE::BSSpinLockGuard lock(cd.spinLock);
+            if (!cell->IsAttached() || !cd.loadedData || !cd.loadedData->refsFullyLoaded)
+                continue;
+            if (isInterior) {
+                if (!cell->IsInteriorCell())
+                    continue;
+            } else if (cd.worldSpace != world) {
+                continue;
+            }
+            refs.assign(cd.references.begin(), cd.references.end());
+        }
+        ++cells;
+        for (auto& ref : refs) {
+            ++rstats.refsTotal;
+            if (!ref || !EligibleReference(*ref, trees))
+                continue;
+            ++rstats.refsEligible;
+            RE::NiPointer<RE::NiAVObject> root(ref->Get3D());
+            if (!root)
+                continue;
+            auto visit = [&](RE::BSTriShape& shape) {
+                bool twoSided{};
+                ShadowMaterial material;
+                if (impl_->entries.contains(&shape))
+                    return;
+                if (!EligibleShape(shape, alphaTest, atlas, material, twoSided, rstats)) {
+                    ++rstats.shapeRejected;
+                    return;
+                }
+                const auto meshIndex = cache.Resolve(shape, material);
+                if (meshIndex == UINT32_MAX) {
+                    ++rstats.extractFailed;
+                    return;
+                }
+                const auto transform = TransformOf(shape.world);
+                auto instance = shadow::MakeInstance(transform, meshes[meshIndex].localSphere);
+                if (!std::ranges::all_of(instance.worldSphere, [](float v) { return std::isfinite(v); }))
+                    return;
+                instance.meshIndex = meshIndex;
+                instance.flags = twoSided ? kShadowFlagDoubleSided : kShadowFlagNone;
+                if (material.atlasSlice)
+                    instance.flags |= kShadowFlagAlphaTest;
+                if (auto* base = ref->GetBaseObject(); base && base->GetFormType() == RE::FormType::Tree)
+                    ++rstats.treeInstances;
+                const auto index = static_cast<std::uint32_t>(instances.size());
+                instances.push_back(instance);
+                impl_->entries.emplace(
+                    &shape, Impl::RegisteredEntry{ref, RE::NiPointer<RE::BSGeometry>(&shape), {transform, index}});
+            };
+            Walk(*root, visit, rstats);
+        }
+    }
+    const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    spdlog::info("ActiveStaticShadowRegistry: {} meshes, {} instances registered from {} {} cell(s) (id={:08X}) in "
+                 "{:.1f} ms (refs {}/{}, trees={}, alpha={}/{} matched/noAtlas, branchRej {}, shapes {}, shapeRej {}, "
+                 "extractFail {} [noRd={} vb={} ib={} col={}])",
+                 meshes.size(), instances.size(), cells, isInterior ? "interior" : "exterior",
+                 isInterior ? interiorCell->GetFormID() : world->GetFormID(), ms, rstats.refsEligible, rstats.refsTotal,
+                 rstats.treeInstances, rstats.alphaMatched, rstats.alphaNoAtlas, rstats.branchRejected,
+                 rstats.shapesSeen, rstats.shapeRejected, rstats.extractFailed, cache.efNoRd, cache.efVb, cache.efIb,
+                 cache.efCol);
+}
+bool ActiveStaticShadowRegistry::TrySuppress(const RE::BSGeometry* geom, std::uint32_t& evictedIndex,
+                                             std::uint32_t* outSuppressedInstanceIndex) {
+    evictedIndex = UINT32_MAX;
+    auto it = impl_->entries.find(geom);
+    if (it == impl_->entries.end() || it->second.registration.evicted)
+        return false;
+    auto& entry = it->second;
+    const bool live = entry.ref && !entry.ref->IsDisabled() && !entry.ref->IsDeleted() && !geom->GetAppCulled();
+    if (!entry.registration.TrySuppress(live, TransformOf(geom->world), evictedIndex))
+        return false;
+    if (outSuppressedInstanceIndex)
+        *outSuppressedInstanceIndex = entry.registration.instanceIndex;
+    return true;
+}
+} // namespace snan::skse

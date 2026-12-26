@@ -1,0 +1,81 @@
+#pragma once
+
+#include "core/SnanFormat.h"
+
+#include <DirectXMath.h>
+#include <d3d11.h>
+#include <wrl/client.h>
+#include <cstdint>
+#include <vector>
+
+namespace snan::viewer
+{
+    // One of the game's own targets and the view it was made for. The shadow mask must be full but not read yet.
+    struct NativeSunView
+    {
+        ID3D11RenderTargetView* target = nullptr; // the mask, or the colour for the ground
+        ID3D11ShaderResourceView* depth = nullptr;
+        D3D11_VIEWPORT viewport{};
+        DirectX::XMFLOAT4X4 viewProj{}; // relative to eye, matches depth
+        DirectX::XMFLOAT3 eye{};
+        float nativeRange = 0.0f; // the game's own sun shadows end here
+        bool ground = false;      // shade the coarse ground, already drawn, outside the loaded cells
+        std::int32_t loadedOrigin[2]{};
+        std::uint32_t loadedCells[2]{}; // 8 x 8 bits from there, x first
+    };
+
+    // One stable orthographic sun view for the detailed outer grid. Coarse DAG
+    // roots remain addressable even if the camera looks away from the caster.
+    struct DistantSun
+    {
+        static constexpr std::uint32_t resolution = 2048;
+        static constexpr float halfWidth = 24576.0f; // six cells each side
+        static constexpr float halfDepth = 65536.0f;
+        static constexpr float texel = 2 * halfWidth / resolution;
+
+        // The coarsest copy of a cliff can be over a thousand units off: it then blackens the sunny face, or stands
+        // behind it and shades nothing. That of an oak is a few sheets right through its crown. Whatever is further
+        // off than this stays loaded in a finer copy as well.
+        static constexpr float keptError = 100.0f;
+        // World units the copy in the map may be off, for solid surfaces and for leaves.
+        static constexpr float solidError = 200.0f, leafError = 100.0f;
+        // Unused high bits of a group's depth, on the GPU only.
+        static constexpr std::uint32_t rootGroup = 1u << 31, keptGroup = 1u << 30, leafGroup = 1u << 29;
+
+        // Groups that are never streamed out: the roots, and all with an error above keptError. The error never
+        // falls towards the roots, so every parent of such a group is one too.
+        [[nodiscard]] static std::vector<std::uint8_t> KeptGroups(const SnanAsset& asset)
+        {
+            std::vector<std::uint8_t> kept(asset.groups.size(), 1u);
+            for (const auto& c : asset.clusters)
+                if (c.refinedGroup >= 0 && static_cast<std::size_t>(c.refinedGroup) < kept.size())
+                    kept[c.refinedGroup] = asset.groups[c.refinedGroup].error > keptError;
+            return kept;
+        }
+
+        struct Projection {
+            DirectX::XMFLOAT4 x, y, z; // world -> D3D clip, w = 1
+            DirectX::XMFLOAT4 scale;   // x,y,z radius scales, texture dimension
+        };
+        static_assert(sizeof(Projection) == 64);
+        struct Constants {
+            Projection projection;
+            std::uint32_t allCast;
+            float solidError, leafError, pad;
+        };
+        static_assert(sizeof(Constants) == 80);
+        static bool Project(Projection& out, const DirectX::XMFLOAT3& camera,
+                            const DirectX::XMFLOAT3& sun, const Projection* cached) noexcept;
+        bool Allocate(ID3D11Device* device) noexcept;
+
+        Microsoft::WRL::ComPtr<ID3D11DepthStencilView> dsv;
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
+        Microsoft::WRL::ComPtr<ID3D11Buffer> cb;
+        Microsoft::WRL::ComPtr<ID3D11Buffer> counters;
+        Microsoft::WRL::ComPtr<ID3D11RasterizerState> raster;
+        Projection projection{};
+        bool hasProjection{}, valid{}, failed{}; // Caster changes invalidate depth only.
+        enum class Casters : std::uint8_t { Distant, Overlap, All, Parent } casters{};
+        std::uint64_t refreshes{};
+    };
+}

@@ -1,0 +1,413 @@
+#include "viewer/D3D11NaniteRenderer.h"
+
+#include <algorithm>
+#include <d3dcompiler.h>
+#include <d3d11shader.h>
+#include <charconv>
+#include <cstring>
+#include <format>
+#include <fstream>
+#include <iterator>
+#include <utility>
+
+namespace snan::viewer
+{
+    using namespace DirectX;
+
+    namespace
+    {
+        std::optional<std::vector<char>> ReadFile(const std::filesystem::path& path)
+        {
+            std::ifstream in(path, std::ios::binary);
+            if (!in) return {};
+            return std::vector<char>{std::istreambuf_iterator<char>(in), {}};
+        }
+
+        // CS addresses all nested includes from Data/Shaders. Only our own surface
+        // description comes from the plugin. Keep the source buffers alive until
+        // D3DCompile returns, including across nested includes.
+        class CommunityIncludes final : public ID3DInclude
+        {
+        public:
+            std::filesystem::path host, plugin;
+            std::vector<std::vector<char>> files;
+
+            HRESULT STDMETHODCALLTYPE Open(D3D_INCLUDE_TYPE, LPCSTR name, LPCVOID, LPCVOID* data, UINT* size) override
+            {
+                try {
+                    const std::filesystem::path path(name);
+                    if (path.has_root_path() || std::find(path.begin(), path.end(), std::filesystem::path("..")) != path.end()) return E_INVALIDARG;
+                    auto file = ReadFile((path == "NativeSurface.hlsli" ? plugin : host) / path);
+                    if (!file || file->size() > UINT_MAX) return E_FAIL;
+                    const auto& bytes = files.emplace_back(std::move(*file));
+                    *data = bytes.data();
+                    *size = static_cast<UINT>(bytes.size());
+                    return S_OK;
+                } catch (...) { return E_FAIL; }
+            }
+
+            HRESULT STDMETHODCALLTYPE Close(LPCVOID) override { return S_OK; }
+        };
+
+        std::optional<std::vector<char>> CompileCommunityLighting(const std::filesystem::path& directory,
+            const std::filesystem::path& host, UINT& mipBiasRow, std::string* error)
+        {
+            auto fail = [&](std::string message) -> std::optional<std::vector<char>> {
+                if (error) *error = std::move(message);
+                return {};
+            };
+            CommunityIncludes includes;
+            includes.host = host;
+            includes.plugin = directory / "Shaders";
+            const auto source = ReadFile(includes.plugin / "CommunityLighting.hlsl");
+            const auto shared = ReadFile(host / "Common/SharedData.hlsli");
+            if (!source || !shared) return fail("missing CommunityLighting.hlsl or installed SharedData.hlsli");
+
+            const auto settings = ReadFile(directory.parent_path() / "CommunityShaders/SettingsUser.json");
+            const std::string_view json = settings ? std::string_view(settings->data(), settings->size()) : std::string_view{};
+            const auto boot = json.find("\"Disable at Boot\"");
+            const auto disabled = boot == json.npos ? std::string_view{} : json.substr(boot, json.find('}', boot) - boot);
+            auto enabled = [&](const char* feature) {
+                const auto key = disabled.find(std::format("\"{}\"", feature));
+                if (key == disabled.npos) return true;
+                const auto colon = disabled.find(':', key);
+                if (colon == disabled.npos) return true;
+                const auto value = disabled.find_first_not_of(" \t\r\n", colon + 1);
+                return value == disabled.npos || !disabled.substr(value).starts_with("true");
+            };
+            std::vector<D3D_SHADER_MACRO> macros{{"PSHADER", "1"}, {"DEFERRED", "1"}};
+            auto feature = [&](const char* key, const char* define, const char* file) {
+                std::error_code ec;
+                if ((!*key || enabled(key)) && std::filesystem::is_regular_file(host / file, ec)) macros.push_back({define, "1"});
+            };
+            feature("ImageBasedLighting", "IBL", "IBL/IBL.hlsli");
+            feature("TerrainShadows", "TERRAIN_SHADOWS", "TerrainShadows/TerrainShadows.hlsli");
+            feature("CloudShadows", "CLOUD_SHADOWS", "CloudShadows/CloudShadows.hlsli");
+            feature("PhysicalSky", "PHYSICAL_SKY", "PhysicalSky/Common.hlsli");
+            feature("ExponentialHeightFog", "EXP_HEIGHT_FOG", "ExponentialHeightFog/ExponentialHeightFog.hlsli");
+            // Older CS evaluates linear lighting dynamically in Color.hlsli.
+            feature("LinearLighting", "ENABLE_LL", "Common/ColorManagement.hlsli");
+            feature("", "SNAN_COLOR_MANAGEMENT", "Common/ColorManagement.hlsli");
+            feature("", "SNAN_PREEXPOSURE", "Common/PreExposure.hlsli");
+            if (std::string_view(shared->data(), shared->size()).contains("SSGISettings ssgiSettings"))
+                macros.push_back({"SNAN_SSGI", "1"});
+            if (const auto frame = ReadFile(host / "Common/FrameBuffer.hlsli");
+                frame && std::string_view(frame->data(), frame->size()).contains("CameraView[1]"))
+                macros.push_back({"SNAN_EYE_ARRAY", "1"});
+            macros.push_back({});
+            ComPtr<ID3DBlob> code, errors;
+            if (FAILED(D3DCompile(source->data(), source->size(), "CommunityLighting.hlsl", macros.data(), &includes,
+                    "Resolve", "ps_5_0", D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors)))
+                return fail(errors ? static_cast<const char*>(errors->GetBufferPointer()) : "Community lighting compile failed");
+
+            // Locate MipBias in the installed b5. Its row differs across CS releases.
+            ComPtr<ID3D11ShaderReflection> reflection;
+            if (FAILED(D3DReflect(code->GetBufferPointer(), code->GetBufferSize(), IID_PPV_ARGS(&reflection))))
+                return fail("cannot reflect installed shader layout");
+            D3D11_SHADER_DESC desc{};
+            reflection->GetDesc(&desc);
+            bool matched = false;
+            for (UINT i = 0; i < desc.ConstantBuffers; ++i) {
+                auto* cb = reflection->GetConstantBufferByIndex(i);
+                D3D11_SHADER_BUFFER_DESC bd{};
+                cb->GetDesc(&bd);
+                D3D11_SHADER_INPUT_BIND_DESC binding{};
+                if (FAILED(reflection->GetResourceBindingDescByName(bd.Name, &binding)) || binding.BindPoint != 5) continue;
+                for (UINT j = 0; j < bd.Variables; ++j) {
+                    D3D11_SHADER_VARIABLE_DESC v{};
+                    cb->GetVariableByIndex(j)->GetDesc(&v);
+                    if (std::string_view(v.Name).ends_with("MipBias") && v.StartOffset % 16 == 12 && v.StartOffset < 37 * 16) {
+                        mipBiasRow = v.StartOffset / 16;
+                        matched = true;
+                    }
+                }
+            }
+            if (!matched) return fail("unrecognized SharedData layout for grass");
+            const auto* first = static_cast<const char*>(code->GetBufferPointer());
+            return std::vector<char>(first, first + code->GetBufferSize());
+        }
+
+        std::uint64_t Fnv1a(const std::vector<char>& bytes)
+        {
+            std::uint64_t h = 14695981039346656037ull;
+            for (const char b : bytes) h = (h ^ static_cast<std::uint8_t>(b)) * 1099511628211ull;
+            return h;
+        }
+    }
+
+    void NativeLightingInputs::Capture(ID3D11DeviceContext& context)
+    {
+        // Both calls return new references. Attach takes them over.
+        ID3D11ShaderResourceView* views[128]{};
+        ID3D11Buffer* buffers[14]{};
+        context.PSGetShaderResources(0, 128, views);
+        context.PSGetConstantBuffers(0, 14, buffers);
+        for (std::size_t i = 0; i < textures.size(); ++i) textures[i].Attach(views[i]);
+        for (std::size_t i = 0; i < constants.size(); ++i) constants[i].Attach(buffers[i]);
+    }
+
+    bool D3D11NaniteRenderer::LoadNativeLighting(const std::filesystem::path& directory,
+                                                 const std::filesystem::path& hostShaders, std::string* outError)
+    {
+        auto fail = [&](std::string why) {
+            if (outError) *outError = std::move(why);
+            return false;
+        };
+        m_native.resolve.Reset();
+        m_native.grassResolve.Reset();
+        if (!m_device) return fail("no device");
+        auto code = ReadFile(directory / "NativeLighting.cso");
+        m_native.combined = !code;
+        m_native.mipBiasRow = 36;
+        if (m_native.combined) {
+            code = CompileCommunityLighting(directory, hostShaders, m_native.mipBiasRow, outError);
+            if (!code) return false;
+        } else {
+            std::ifstream manifest(directory / "NativeLighting.txt");
+            if (code->empty() || !manifest) return fail("NativeLighting.cso or its manifest is missing");
+            // A renderer update changes its constant layouts. Never run a stale copy against it.
+            std::size_t files = 0;
+            for (std::string line; std::getline(manifest, line);) {
+                if (line.empty()) continue;
+                std::uint64_t hash{};
+                if (line.size() < 18 || std::from_chars(line.data(), line.data() + 16, hash, 16).ptr != line.data() + 16)
+                    return fail("unreadable manifest");
+                const auto name = line.substr(17);
+                const auto source = ReadFile(hostShaders / name);
+                if (!source) return fail(std::format("installed shader {} is missing", name));
+                if (Fnv1a(*source) != hash) return fail(std::format("installed shader {} changed, rebuild NativeLighting.cso", name));
+                ++files;
+            }
+            if (!files) return fail("empty manifest");
+        }
+
+        D3D11_BUFFER_DESC bd{};
+        bd.ByteWidth = sizeof(NativeResolveConstants);
+        bd.Usage = D3D11_USAGE_DYNAMIC;
+        bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        // Large enough for the renderer's per-draw light list and skin constants, both empty here.
+        const std::vector<char> zeros(16384);
+        const D3D11_SUBRESOURCE_DATA empty{zeros.data(), 0, 0};
+        const D3D11_BUFFER_DESC zd{static_cast<UINT>(zeros.size()), D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+        HRESULT hr = m_device->CreateBuffer(&bd, nullptr, m_native.constants.ReleaseAndGetAddressOf());
+        if (SUCCEEDED(hr)) hr = m_device->CreateBuffer(&zd, &empty, m_native.zeros.ReleaseAndGetAddressOf());
+        if (SUCCEEDED(hr)) hr = m_device->CreatePixelShader(code->data(), code->size(), nullptr, m_native.resolve.ReleaseAndGetAddressOf());
+        // Optional. Without it distant grass keeps the built-in lighting.
+        if (const auto grass = ReadFile(directory / "NativeGrass.cso"); !m_native.combined && SUCCEEDED(hr) && grass && !grass->empty())
+            hr = m_device->CreatePixelShader(grass->data(), grass->size(), nullptr, m_native.grassResolve.ReleaseAndGetAddressOf());
+        if (FAILED(hr)) m_native.resolve.Reset();
+        if (FAILED(hr)) return fail(std::format("shader or buffer creation failed 0x{:08X}", static_cast<unsigned>(hr)));
+        return true;
+    }
+
+    bool D3D11NaniteRenderer::EnsureNativeTargets()
+    {
+        if (!m_native.resolve || !m_native.material[0] || !m_native.material[1]) return false;
+        if (m_native.width == m_width && m_native.height == m_height) return m_native.targets[4].rtv != nullptr;
+        m_native.targets = {};
+        m_native.width = m_width;
+        m_native.height = m_height;
+        constexpr DXGI_FORMAT formats[]{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_SNORM,
+                                        DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16_FLOAT};
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width = m_width;
+        d.Height = m_height;
+        d.MipLevels = d.ArraySize = d.SampleDesc.Count = 1;
+        d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        for (std::size_t i = 0; i < m_native.targets.size(); ++i) {
+            auto& t = m_native.targets[i];
+            d.Format = formats[i];
+            ComPtr<ID3D11Texture2D> texture;
+            if (FAILED(m_device->CreateTexture2D(&d, nullptr, &texture)) ||
+                FAILED(m_device->CreateRenderTargetView(texture.Get(), nullptr, &t.rtv)) ||
+                FAILED(m_device->CreateShaderResourceView(texture.Get(), nullptr, &t.srv))) {
+                m_native.targets = {};
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void D3D11NaniteRenderer::ResolveNativeLighting(const ExternalRenderParams& p, const XMFLOAT4X4& viewProjRelRevZ, bool grass)
+    {
+        const auto& in = *p.nativeLighting;
+        NativeResolveConstants c{};
+        XMVECTOR det;
+        XMStoreFloat4x4(&c.invViewProjRel, XMMatrixInverse(&det, XMLoadFloat4x4(&viewProjRelRevZ)));
+        c.skyViewProjRel = p.viewProj;
+        if (p.ambientMatrix) {
+            c.ambient = *p.ambientMatrix;
+        } else {
+            const float up[]{p.skyAmbient.x, p.skyAmbient.y, p.skyAmbient.z};
+            const float down[]{p.groundAmbient.x, p.groundAmbient.y, p.groundAmbient.z};
+            for (std::size_t i = 0; i < 3; ++i) c.ambient[i] = {0, 0, (up[i] - down[i]) * .5f, (up[i] + down[i]) * .5f};
+        }
+        c.viewportOrigin[0] = p.viewport.TopLeftX;
+        c.viewportOrigin[1] = p.viewport.TopLeftY;
+        c.viewportSize[0] = p.viewport.Width;
+        c.viewportSize[1] = p.viewport.Height;
+        c.sourceScale[0] = c.sourceScale[1] = 1.f;
+        const bool reversed = p.ReversedSceneDepth();
+        constexpr float skyMargin = 1.f / 4194304.f;
+        c.minDepth = reversed ? skyMargin : 0.f;
+        c.maxDepth = reversed ? 1.f : 1.f - skyMargin;
+        c.sunDirection = m_frame.sunDir;
+        c.sunColor = p.sunColor;
+        c.emissionScale = c.specularScale = 1.f;
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(m_context->Map(m_native.constants.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return;
+        std::memcpy(mapped.pData, &c, sizeof(c));
+        m_context->Unmap(m_native.constants.Get(), 0);
+
+        // The full range, so nothing from the geometry pass aliases a slot the installed shader reads.
+        ID3D11ShaderResourceView* views[128]{};
+        for (std::size_t i = 17; i < in.textures.size(); ++i) views[i] = in.textures[i].Get();
+        for (std::size_t i = 0; i < m_native.targets.size(); ++i) views[i] = m_native.targets[i].srv.Get();
+        views[5] = m_depthSrv.Get();
+        ID3D11Buffer* buffers[14]{};
+        for (std::size_t i = 0; i < in.constants.size(); ++i) buffers[i] = in.constants[i].Get();
+        buffers[0] = m_native.constants.Get();
+        buffers[3] = buffers[7] = m_native.zeros.Get();
+
+        // Outputs first. Binding the depth SRV while its DSV is attached would silently unbind it.
+        m_context->OMSetRenderTargets(8, in.targets.data(), p.skyrimDSV);
+        m_context->OMSetDepthStencilState(reversed && !p.hostRemapsDepthTest ? m_dsReverseEqual.Get() : m_dsStandardLessEqual.Get(), 0);
+        const float blendFactor[4]{};
+        m_context->OMSetBlendState(m_bsOpaque.Get(), blendFactor, 0xFFFFFFFFu);
+        m_context->RSSetViewports(1, &p.viewport);
+        m_context->RSSetState(m_rsCullNone.Get());
+        m_context->IASetInputLayout(nullptr);
+        m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        m_context->VSSetShader(m_vsFullscreen.Get(), nullptr, 0);
+        m_context->PSSetShader(m_native.resolve.Get(), nullptr, 0);
+        m_context->PSSetShaderResources(0, 128, views);
+        m_context->PSSetConstantBuffers(0, 14, buffers);
+        ID3D11SamplerState* linear = m_native.combined ? m_samplerLinearClamp.Get() : m_samplerLinearWrap.Get();
+        for (const UINT slot : {0u, 1u, 7u, 14u}) m_context->PSSetSamplers(slot, 1, &linear);
+        m_context->Draw(3, 0);
+        // The developer shaders split grass out into a second resolve.
+        if (grass && !m_native.combined) {
+            m_context->PSSetShader(m_native.grassResolve.Get(), nullptr, 0);
+            m_context->Draw(3, 0);
+        }
+
+        ID3D11ShaderResourceView* noViews[128]{};
+        ID3D11Buffer* noBuffers[14]{};
+        m_context->PSSetShaderResources(0, 128, noViews);
+        m_context->PSSetConstantBuffers(0, 14, noBuffers);
+        m_context->OMSetRenderTargets(0, nullptr, nullptr);
+        m_context->VSSetShader(nullptr, nullptr, 0);
+        m_context->PSSetShader(nullptr, nullptr, 0);
+        UpdateHostDepthCopy(p);
+        m_native.viewProjRel = viewProjRelRevZ;
+        m_native.resolved = true;
+    }
+
+    void D3D11NaniteRenderer::UpdateHostDepthCopy(const ExternalRenderParams& p)
+    {
+        // Slot 17 is the depth the renderer's own screen passes read.
+        ComPtr<ID3D11Resource> resource;
+        ComPtr<ID3D11Texture2D> copy, scene;
+        const auto& bound = p.nativeLighting->textures[17];
+        if (!m_csNativeDepth || !bound) return;
+        bound->GetResource(&resource);
+        if (FAILED(resource.As(&copy))) return;
+        p.skyrimDSV->GetResource(resource.ReleaseAndGetAddressOf());
+        if (FAILED(resource.As(&scene)) || copy == scene) return;
+        if (copy != m_native.hostCopy || scene != m_native.sceneDepth) {
+            m_native.hostCopy = copy;
+            m_native.sceneDepth = scene;
+            m_native.hostCopyUav.Reset();
+            m_native.sceneDepthSrv.Reset();
+            D3D11_TEXTURE2D_DESC cd{}, sd{};
+            copy->GetDesc(&cd);
+            scene->GetDesc(&sd);
+            const auto format = sd.Format == DXGI_FORMAT_R32G8X24_TYPELESS ? DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
+                              : sd.Format == DXGI_FORMAT_R24G8_TYPELESS    ? DXGI_FORMAT_R24_UNORM_X8_TYPELESS
+                              : sd.Format == DXGI_FORMAT_R32_TYPELESS      ? DXGI_FORMAT_R32_FLOAT
+                                                                           : DXGI_FORMAT_UNKNOWN;
+            // A plain depth copy cannot be written here. The renderer refreshes that kind itself.
+            if (cd.Format == DXGI_FORMAT_R32_FLOAT && (cd.BindFlags & D3D11_BIND_UNORDERED_ACCESS) &&
+                (sd.BindFlags & D3D11_BIND_SHADER_RESOURCE) && format != DXGI_FORMAT_UNKNOWN &&
+                cd.Width == sd.Width && cd.Height == sd.Height && sd.SampleDesc.Count == 1) {
+                const CD3D11_SHADER_RESOURCE_VIEW_DESC view(D3D11_SRV_DIMENSION_TEXTURE2D, format, 0, 1);
+                if (SUCCEEDED(m_device->CreateShaderResourceView(scene.Get(), &view, &m_native.sceneDepthSrv)))
+                    m_device->CreateUnorderedAccessView(copy.Get(), nullptr, &m_native.hostCopyUav);
+            }
+        }
+        if (!m_native.hostCopyUav || !m_native.sceneDepthSrv) return;
+        ID3D11ShaderResourceView* views[]{m_depthSrv.Get(), m_native.sceneDepthSrv.Get()};
+        m_context->CSSetShaderResources(0, 2, views);
+        m_context->CSSetUnorderedAccessViews(0, 1, m_native.hostCopyUav.GetAddressOf(), nullptr);
+        m_context->CSSetShader(m_csNativeDepth.Get(), nullptr, 0);
+        m_context->Dispatch((static_cast<UINT>(p.viewport.Width) + 7) / 8, (static_cast<UINT>(p.viewport.Height) + 7) / 8, 1);
+        ID3D11ShaderResourceView* noViews[2]{};
+        ID3D11UnorderedAccessView* noUav{};
+        m_context->CSSetShaderResources(0, 2, noViews);
+        m_context->CSSetUnorderedAccessViews(0, 1, &noUav, nullptr);
+        m_context->CSSetShader(nullptr, nullptr, 0);
+    }
+
+    bool D3D11NaniteRenderer::RenderOverlays(const ExternalRenderParams& p)
+    {
+        if (!std::exchange(m_native.resolved, false) || !p.mainRTV || !p.skyrimDSV) return false;
+        // Reflections reuse the frame constants, so restore the ones this depth buffer was drawn with.
+        m_frame = m_native.frame;
+        m_viewW = m_native.viewW;
+        m_viewH = m_native.viewH;
+        SetFrameFog(p);
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(m_context->Map(m_frameCb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return false;
+        std::memcpy(mapped.pData, &m_frame, sizeof(m_frame));
+        m_context->Unmap(m_frameCb.Get(), 0);
+
+        PassTargets t;
+        t.viewport = p.viewport;
+        t.rtvs[0] = m_distantColorRtv.Get();
+        t.rtvs[1] = m_distantNormalRtv.Get();
+        t.rtvCount = 2;
+        t.dsv = m_depthDsv.Get();
+        t.depthSrv = m_depthSrv.Get();
+        t.depthState = m_dsReverse.Get();
+        t.gbuffer = true;
+        t.frontCCW = m_lastFrontCCW;
+        t.composite = &p;
+        t.compositeViewProj = m_native.viewProjRel;
+        if (m_native.grass && p.enableGrass) {
+            const float lit[4]{0, 0, 0, 1}, zero[4]{};
+            m_context->ClearRenderTargetView(t.rtvs[0], lit);
+            m_context->ClearRenderTargetView(t.rtvs[1], zero);
+            ID3D11ShaderResourceView* lightMap = m_frame.hasDistantSun ? m_distantSun.srv.Get() : nullptr;
+            m_context->PSSetShaderResources(7, 1, &lightMap);
+            DrawGrassPass(t, m_prevHiZValid);
+            lightMap = nullptr;
+            m_context->PSSetShaderResources(7, 1, &lightMap);
+            m_native.overlays = true; // grass is the only surface with zero alpha
+            CompositeIntoSkyrim(p, t.compositeViewProj);
+            m_native.overlays = false;
+        }
+        if (p.enableDistantFx && m_fx.ready)
+            DrawFxPass(p.mainRTV, p.skyrimDSV, p.viewport, p.viewProj, p.posAdjust, true,
+                       !p.hostRemapsDepthTest && p.ReversedSceneDepth(), t.frontCCW, &p);
+        return true;
+    }
+
+    void D3D11NaniteRenderer::SetFrameFog(const ExternalRenderParams& p)
+    {
+        auto& f = m_frame;
+        if (p.fogFar > p.fogNear) {
+            f.fogMode = 1u;
+            f.fogColor = p.fogNearColor;
+            f.fogFarColor = p.fogFarColor;
+            f.fogNear = p.fogNear;
+            f.fogFar = p.fogFar;
+            f.fogPower = p.fogPower;
+            f.fogClamp = p.fogClamp;
+        } else {
+            f.fogMode = 0u;
+            f.fogDensity = 0.0f;
+            f.fogClamp = 1.0f;
+        }
+    }
+}

@@ -1,0 +1,6425 @@
+// SkyrimNanite Stage 1 - headless D3D11 GPU tests (real hardware adapter; skipped only if none exists).
+
+#include "viewer/BenchmarkSamples.h"
+#include "viewer/MaterialDetail.h"
+#include "viewer/SurfaceLighting.h"
+#include "viewer/D3D11NaniteRenderer.h"
+#include "viewer/SceneBuilder.h"
+#include "world/FxCatalog.h"
+#include "world/EsmWorldScanner.h"
+#include "viewer/StandaloneD3D11.h"
+#include "viewer/ReplayFrame.h"
+#include "viewer/TreeCanopy.h"
+#include "viewer/TreeSupport.h"
+#include "tools/ReferenceGeometry.h"
+#include "core/Quantization.h"
+
+#include <catch2/catch_message.hpp>
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <exception>
+#include <fstream>
+#include <limits>
+#include <memory>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace DirectX;
+using namespace snan;
+using namespace snan::viewer;
+
+namespace
+{
+    std::unique_ptr<D3D11NaniteRenderer> MakeRenderer(std::uint32_t w, std::uint32_t h, bool indexedObjects = true)
+    {
+        auto r = std::make_unique<D3D11NaniteRenderer>();
+        RendererConfig cfg;
+        cfg.width = w;
+        cfg.height = h;
+        cfg.indexedObjects = indexedObjects;
+        std::string err;
+        if (!r->Initialize(cfg, &err)) {
+            if (err.find("D3D11CreateDevice") != std::string::npos) {
+                SKIP("No hardware D3D11 adapter available: " << err);
+            }
+            FAIL("Renderer initialization failed: " << err);
+        }
+        return r;
+    }
+
+    Camera MakeCamera(XMFLOAT3 pos, XMFLOAT3 forward, float zFar = 1000000.0f)
+    {
+        Camera c;
+        c.position = pos;
+        c.forward = forward;
+        c.zFar = zFar;
+        return c;
+    }
+
+    Camera CameraFromScene(const Scene& s)
+    {
+        XMFLOAT3 f;
+        XMStoreFloat3(&f, XMVector3Normalize(XMLoadFloat3(&s.cameraTarget) - XMLoadFloat3(&s.cameraPosition)));
+        return MakeCamera(s.cameraPosition, f, s.zFar);
+    }
+
+    double ImageMismatch(const std::vector<std::uint32_t>& a, const std::vector<std::uint32_t>& b, int tolerance = 3)
+    {
+        if (a.size() != b.size() || a.empty()) {
+            return 1.0;
+        }
+        std::size_t diff = 0;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            for (int c = 0; c < 3; ++c) {
+                const int ca = static_cast<int>((a[i] >> (c * 8)) & 0xFFu);
+                const int cb = static_cast<int>((b[i] >> (c * 8)) & 0xFFu);
+                if (std::abs(ca - cb) > tolerance) {
+                    ++diff;
+                    break;
+                }
+            }
+        }
+        return static_cast<double>(diff) / static_cast<double>(a.size());
+    }
+
+    GpuFrameStats RenderAndRead(D3D11NaniteRenderer& r, const Camera& cam, const RenderSettings& s, int frames = 1)
+    {
+        for (int i = 0; i < frames; ++i) {
+            r.RenderFrame(cam, s);
+        }
+        return r.ReadbackLastFrameStats();
+    }
+}
+
+TEST_CASE("Offline finest cut keeps every original cluster in both pine materials", "[stage1][cpu][reference-still]")
+{
+    auto a = GenerateProceduralAsset(ProceduralShape::PineTree, 4, 32);
+    REQUIRE(a.submeshes.size() >= 2);
+    // Screen error alone cannot distinguish exact planar simplifications.
+    for (auto& group : a.groups) group.error = 0;
+    const auto originals = [](const SnanAsset& mesh) {
+        std::vector<std::array<std::uint32_t, 4>> result;
+        for (const auto& c : mesh.clusters)
+            if (c.refinedGroup == -1)
+                result.push_back({c.vertexOffset, c.triangleOffset, c.packedCounts, c.packedMeta});
+        return result;
+    };
+    const auto expected = originals(a);
+    REQUIRE(expected.size() < a.clusters.size());
+    auto truncated = a;
+    truncated.vertices.clear();
+    REQUIRE_THROWS(reference::KeepOriginalClusters(truncated));
+    auto missing = a;
+    missing.submeshes.back().clusterCount = 0;
+    REQUIRE_THROWS(reference::KeepOriginalClusters(missing));
+    reference::KeepOriginalClusters(a);
+    REQUIRE(ValidateSnanAsset(a).ok);
+    REQUIRE(a.clusters.size() == expected.size());
+    REQUIRE(originals(a) == expected);
+    REQUIRE(a.bvhNodes.empty());
+    for (const auto& sub : a.submeshes) {
+        REQUIRE(sub.levelCount == 1);
+        REQUIRE(sub.clusterCount > 0);
+        std::size_t next = sub.clusterOffset;
+        for (auto n = sub.groupOffset; n < sub.groupOffset + sub.groupCount; ++n) {
+            const auto& group = a.groups[n];
+            REQUIRE(group.clusterOffset == next);
+            REQUIRE(group.depth == 0);
+            REQUIRE(group.error == std::numeric_limits<float>::max());
+            for (auto i = 0u; i < group.clusterCount; ++i) {
+                const auto& c = a.clusters.at(next++);
+                REQUIRE(c.parentGroup == n);
+                REQUIRE(UnpackClusterMaterial(c.packedMeta) == sub.materialIndex);
+            }
+        }
+        REQUIRE(next == sub.clusterOffset + sub.clusterCount);
+    }
+}
+
+TEST_CASE("Offline batches partition enabled placements and retain the real cells", "[stage1][cpu][reference-still]")
+{
+    Scene scene;
+    auto& a = scene.assets.emplace_back();
+    a.clusters.resize(2);
+    for (auto& c : a.clusters) c.packedCounts = PackClusterCounts(3, 1);
+    for (const auto id : {0u, 1u, 2u, 32u, 33u, 34u}) {
+        auto& p = scene.instances.emplace_back();
+        p.cellIndex = id + 100;
+        p.condition = id;
+    }
+    const std::array<std::uint32_t, 2> input{0x80000002u, 1u};
+    auto invalid = scene;
+    REQUIRE_THROWS(reference::PlanBatches(invalid, {}));
+    invalid = scene;
+    REQUIRE_THROWS(reference::PlanBatches(invalid, input, {1, 100}));
+    invalid = scene;
+    REQUIRE_THROWS(reference::PlanBatches(invalid, input, {100, 1}));
+    for (const auto limit : {reference::Cost{4, 100}, reference::Cost{100, 4}}) {
+        auto copy = scene;
+        REQUIRE(reference::PlanBatches(copy, input, limit) == 2);
+        REQUIRE(copy.instances.size() == 4);
+        const std::array<unsigned, 4> cells{100, 102, 132, 133};
+        for (std::size_t i = 0; i < cells.size(); ++i) {
+            REQUIRE(copy.instances[i].cellIndex == cells[i]);
+            REQUIRE(copy.instances[i].condition == 1 + i / 2);
+        }
+    }
+}
+
+TEST_CASE("Timestamp readback requires a complete monotonic interval", "[stage1][cpu][benchmark-samples]")
+{
+    D3D11_QUERY_DATA_TIMESTAMP_DISJOINT clock{ 1000, FALSE };
+    std::array<UINT64, 10> ticks{ 4000, 4001, 4001, 4001, 4002, 4002, 4002, 4003, 4003, 4005 };
+    auto read = [&](bool complete = true) { return GpuPassTimings::FromTimestamps(9, complete, clock, ticks); };
+    REQUIRE(read().valid);
+    CHECK(read().frameIndex == 9);
+    CHECK(read().totalMs == 5);
+    CHECK(read().phase1DrawMs == 0);
+    CHECK(read().landMs == 1);
+    CHECK(read().grassMs == 0);
+    CHECK(read().compositeMs == 2);
+    CHECK_FALSE(read(false).valid);
+    clock.Disjoint = TRUE;
+    CHECK_FALSE(read().valid);
+    benchmark::GpuSamples samples;
+    samples.Add(read(), 9);
+    CHECK(samples.disjoint == 1);
+    CHECK(samples.Rejected() == 1);
+    clock.Disjoint = FALSE;
+    clock.Frequency = 0;
+    CHECK_FALSE(read().valid);
+    clock.Frequency = 1000;
+    ticks[2] = 3999;
+    CHECK_FALSE(read().valid);
+    ticks.fill(4000);
+    CHECK_FALSE(read().valid);
+}
+
+TEST_CASE("Viewer benchmark excludes unusable GPU timing frames from every pass", "[stage1][cpu][benchmark-samples]")
+{
+    benchmark::GpuSamples samples;
+    GpuPassTimings t{};
+    t.frameIndex = 7;
+    t.phase1CullMs = 0.25;
+    t.totalMs = 0.25;
+    samples.Add(t, 7); // GPU reported a disjoint or missing sample.
+    t.valid = true;
+    samples.Add(t, 8); // Stale query slot.
+    REQUIRE(samples.unavailable == 2);
+    REQUIRE(samples.total.count == 0);
+
+    samples.Add(t, 7); // Zero-length inactive passes are allowed.
+    t.phase1CullMs = 0.0;
+    t.totalMs = 0.0;
+    samples.Add(t, 7);
+    t.phase1CullMs = 0.5;
+    t.totalMs = std::numeric_limits<double>::infinity();
+    samples.Add(t, 7);
+    t.totalMs = 0.375; // An interval exceeded the total.
+    samples.Add(t, 7);
+    t.totalMs = 0.625;
+    t.grassMs = std::numeric_limits<double>::quiet_NaN();
+    samples.Add(t, 7);
+    t.grassMs = -0.125;
+    samples.Add(t, 7);
+    t.grassMs = 0.125;
+    samples.Add(t, 7);
+
+    CHECK(samples.malformed == 5);
+    CHECK(samples.Rejected() == 7);
+    REQUIRE(samples.total.count == 2);
+    CHECK(samples.total.Mean() == 0.4375);
+    CHECK(samples.total.mn == 0.25);
+    CHECK(samples.total.mx == 0.625);
+    CHECK(samples.p1c.Mean() == 0.375);
+    CHECK(samples.grass.Mean() == 0.0625);
+    CHECK(samples.h2.count == 2);
+}
+
+// -----------------------------------------------------------------------------------------------
+// 1. Shader compilation, renderer init, procedural DAG assets
+// -----------------------------------------------------------------------------------------------
+TEST_CASE("Stage1: shaders compile and renderer initializes on the hardware adapter", "[stage1][gpu]")
+{
+    auto r = MakeRenderer(640, 360);
+    std::printf("[init] adapter: %s\n", r->AdapterName().c_str());
+    REQUIRE(r->Device() != nullptr);
+
+    for (ProceduralShape shape : { ProceduralShape::Rock, ProceduralShape::Boulder, ProceduralShape::Mountain, ProceduralShape::Tower,
+                                   ProceduralShape::PineTree, ProceduralShape::TerrainTile, ProceduralShape::Wall, ProceduralShape::HeroRock }) {
+        const SnanAsset& a = GetCachedProceduralAsset(shape, 1u);
+        const auto v = ValidateSnanAsset(a);
+        INFO(ProceduralShapeName(shape) << ": " << v.error);
+        REQUIRE(v.ok);
+        std::uint32_t maxDepth = 0;
+        std::size_t leafTris = 0;
+        for (const auto& c : a.clusters) {
+            maxDepth = std::max<std::uint32_t>(maxDepth, UnpackClusterLodLevel(c.packedMeta));
+            if (c.refinedGroup < 0) {
+                leafTris += UnpackClusterTriangleCount(c.packedCounts);
+            }
+        }
+        std::printf("[init] %-12s clusters=%zu groups=%zu leafTris=%zu lodLevels=%u\n", ProceduralShapeName(shape), a.clusters.size(),
+            a.groups.size(), leafTris, maxDepth + 1u);
+        CHECK(maxDepth + 1u >= 3u);   // genuine multi-level DAG
+        // Monotonic group errors along every refinement edge.
+        for (const auto& c : a.clusters) {
+            if (c.refinedGroup >= 0) {
+                CHECK(a.groups[c.parentGroup].error >= a.groups[static_cast<std::size_t>(c.refinedGroup)].error);
+            }
+        }
+    }
+
+    const Scene scene = BuildSingleHeroFlyInScene();
+    std::string err;
+    REQUIRE(UploadScene(*r, scene, &err));
+    RenderSettings s;
+    const GpuFrameStats st = RenderAndRead(*r, CameraFromScene(scene), s, 2);
+    REQUIRE(st.valid);
+    CHECK(st.VisibleTriangles() > 0u);
+    CHECK(st.OverflowFlags() == 0u);
+}
+
+// -----------------------------------------------------------------------------------------------
+// 2. Continuous LOD distance sweep 200,000 -> 500 units
+// -----------------------------------------------------------------------------------------------
+TEST_CASE("Stage1: continuous LOD distance sweep 200000 -> 500 units", "[stage1][gpu][lod]")
+{
+    auto r = MakeRenderer(1920, 1080);
+    const Scene scene = BuildSingleHeroFlyInScene();
+    std::string err;
+    REQUIRE(UploadScene(*r, scene, &err));
+
+    RenderSettings s;
+    s.enableHiZ = false;
+    s.enableBackfaceCone = false;
+    s.errorThresholdPx = 1.0f;
+
+    const int steps = 48;
+    std::vector<std::uint32_t> tris;
+    std::vector<double> lods;
+    std::set<int> roundedLods;
+    for (int i = 0; i < steps; ++i) {
+        const double t = static_cast<double>(i) / (steps - 1);
+        const float dist = static_cast<float>(200000.0 * std::pow(500.0 / 200000.0, t));
+        const Camera cam = MakeCamera({ 0.0f, -dist, 0.0f }, { 0.0f, 1.0f, 0.0f });
+        const GpuFrameStats st = RenderAndRead(*r, cam, s);
+        REQUIRE(st.valid);
+        tris.push_back(st.VisibleTriangles());
+        lods.push_back(st.AverageLodLevel());
+        roundedLods.insert(static_cast<int>(std::lround(st.AverageLodLevel())));
+        if (i % 6 == 0 || i == steps - 1) {
+            std::printf("[lod] dist=%9.0f tris=%7u clusters=%5u avgLod=%.2f\n", dist, st.VisibleTriangles(), st.DrawnClusters(), st.AverageLodLevel());
+        }
+        INFO("distance " << dist);
+        CHECK(st.VisibleTriangles() > 0u);   // zero dropout frames
+        CHECK(st.OverflowFlags() == 0u);
+    }
+
+    int nonMonotonicTris = 0;
+    int nonMonotonicLod = 0;
+    for (int i = 1; i < steps; ++i) {
+        if (static_cast<double>(tris[static_cast<std::size_t>(i)]) < 0.97 * static_cast<double>(tris[static_cast<std::size_t>(i - 1)])) {
+            ++nonMonotonicTris;
+        }
+        if (lods[static_cast<std::size_t>(i)] > lods[static_cast<std::size_t>(i - 1)] + 0.05) {
+            ++nonMonotonicLod;
+        }
+    }
+    CHECK(nonMonotonicTris == 0);
+    CHECK(nonMonotonicLod == 0);
+    CHECK(tris.back() > tris.front() * 20u);
+    CHECK(lods.front() > lods.back() + 2.0);
+    CHECK(roundedLods.size() >= 4u);
+}
+
+// -----------------------------------------------------------------------------------------------
+// 3. Draw-call collapse at 100,000 instances, 2560x1440
+// -----------------------------------------------------------------------------------------------
+TEST_CASE("Stage1: draw-call collapse at 100,000 instances (2560x1440)", "[stage1][gpu][perf]")
+{
+    auto r = MakeRenderer(2560, 1440);
+    const Scene scene = BuildTamrielScaleBenchmarkScene(100000);
+    REQUIRE(scene.instances.size() >= 100000u);
+    std::string err;
+    REQUIRE(UploadScene(*r, scene, &err));
+
+    RenderSettings s;
+    const Camera cam = CameraFromScene(scene);
+    for (int i = 0; i < 10; ++i) {
+        r->RenderFrame(cam, s);
+    }
+    double total = 0.0, p1c = 0.0, p1d = 0.0, p2c = 0.0, p2d = 0.0, hiz = 0.0;
+    GpuFrameStats st;
+    const int frames = 10;
+    for (int i = 0; i < frames; ++i) {
+        r->RenderFrame(cam, s);
+        const GpuPassTimings t = r->ReadbackLastFrameTimings();
+        st = r->ReadbackLastFrameStats();
+        REQUIRE(t.valid);
+        total += t.totalMs;
+        p1c += t.phase1CullMs;
+        p1d += t.phase1DrawMs;
+        p2c += t.phase2CullMs;
+        p2d += t.phase2DrawMs;
+        hiz += t.hizBuild1Ms + t.hizBuild2Ms;
+    }
+    std::printf("[100k] instances=%u drawCalls=%u visibleInst=%u drawnClusters=%u tris=%u hizCulledInst=%u hizCulledClusters=%u\n",
+        r->Summary().instanceCount, r->IndirectDrawCallsLastFrame(), st.VisibleInstances(), st.DrawnClusters(), st.VisibleTriangles(),
+        st.HiZCulledInstances(), st.HiZCulledClusters());
+    std::printf("[100k] GPU ms: total=%.3f p1cull=%.3f p1draw=%.3f hiz=%.3f p2cull=%.3f p2draw=%.3f (target < 2.0 ms)\n",
+        total / frames, p1c / frames, p1d / frames, hiz / frames, p2c / frames, p2d / frames);
+
+    CHECK(r->IndirectDrawCallsLastFrame() < 100u);
+    CHECK(st.VisibleTriangles() > 0u);
+    CHECK(st.VisibleInstances() > 1000u);
+    CHECK(st.OverflowFlags() == 0u);
+}
+
+// -----------------------------------------------------------------------------------------------
+// 4. 2-phase Hi-Z occlusion culling
+// -----------------------------------------------------------------------------------------------
+TEST_CASE("Mixed tree support is a validated whole DAG in either material order", "[stage1][cpu][tree-support]")
+{
+    // This fixture has no resident vertex data, like a metadata-only page.
+    SnanAsset a;
+    a.materials.resize(2);
+    a.materials[1].flags = kMaterialFlagAlphaTest | kMaterialFlagDoubleSided | kMaterialFlagFoliage;
+    for (std::uint32_t side = 0; side < 2u; ++side) {
+        auto& sub = a.submeshes.emplace_back();
+        sub.materialIndex = side;
+        sub.groupOffset = sub.clusterOffset = 2u * side;
+        sub.groupCount = sub.clusterCount = 2u;
+        for (std::uint32_t level = 0; level < 2u; ++level) {
+            const auto n = sub.groupOffset + level;
+            auto& group = a.groups.emplace_back();
+            group.clusterOffset = n;
+            group.clusterCount = 1;
+            group.error = level ? 1000.0f : 1.25f;
+            group.depth = level;
+            auto& c = a.clusters.emplace_back();
+            c.parentGroup = n;
+            c.refinedGroup = level ? static_cast<std::int32_t>(n - 1u) : -1;
+            c.packedMeta = PackClusterMeta(static_cast<std::uint16_t>(side), static_cast<std::uint8_t>(level),
+                                          side ? kClusterFlagFoliage : kClusterFlagNone);
+        }
+    }
+    constexpr std::uint32_t base = 37u;
+    const auto split = [&] { return TreeSupportSplit(a, base, 512.0f); };
+    const auto support = [](std::uint32_t tag, std::uint32_t group) {
+        return (group < (tag >> 1u)) != ((tag & 1u) != 0u);
+    };
+    REQUIRE(split() == 78u);
+    CHECK(support(split(), base));
+    CHECK(support(split(), base + 1u));
+    CHECK_FALSE(support(split(), base + 2u));
+    CHECK_FALSE(support(0u, base));
+    CHECK(TreeSupportSplit(a, 0u, 1536.0f) == 4u);
+    CHECK(TreeSupportSplit(a, base, 511.99f) == 0u);
+    CHECK(TreeSupportSplit(a, base, std::nanf("")) == 0u);
+    CHECK(TreeSupportSplit(a, 0x7FFFFFFEu, 900.0f) == 0u);
+
+    SECTION("Material order is independent of group order, including alpha-tested bark") {
+        a.materials[0].flags = kMaterialFlagAlphaTest | kMaterialFlagDoubleSided;
+        CHECK(split() == 78u);
+        std::swap(a.submeshes[0].materialIndex, a.submeshes[1].materialIndex);
+        for (auto& c : a.clusters)
+            c.packedMeta ^= 1u | (std::uint32_t(kClusterFlagFoliage) << 24u);
+        REQUIRE(split() == 79u);
+        CHECK_FALSE(support(split(), base + 1u));
+        CHECK(support(split(), base + 2u));
+        CHECK(support(split(), base + 3u));
+    }
+    SECTION("Unrelated materials remain on the original cut") {
+        a.materials[0].flags = kMaterialFlagAlphaBlend;
+        CHECK(split() == 0u);
+        a.materials[0].flags = kMaterialFlagFoliage;
+        CHECK(split() == 0u);
+        a.materials[0].flags = 0u;
+        a.materials[1].flags = kMaterialFlagFoliage | kMaterialFlagDoubleSided;
+        CHECK(split() == 0u);
+        a.materials.clear();
+        CHECK(split() == 0u);
+    }
+    SECTION("No crossing, reverse or non-monotonic edges") {
+        a.clusters[3].refinedGroup = 1;
+        CHECK(split() == 0u);
+        a.clusters[3].refinedGroup = 3;
+        CHECK(split() == 0u);
+        a.clusters[3].refinedGroup = 2;
+        a.groups[2].error = 2000.0f;
+        CHECK(split() == 0u);
+    }
+    SECTION("Inconsistent group and cluster metadata disable the tighter cut") {
+        a.clusters[0].parentGroup = 1;
+        CHECK(split() == 0u);
+        a.clusters[0].parentGroup = 0;
+        a.clusters[0].packedMeta ^= 1u;
+        CHECK(split() == 0u);
+        a.clusters[0].packedMeta ^= 1u | (std::uint32_t(kClusterFlagFoliage) << 24u);
+        CHECK(split() == 0u);
+        a.clusters[0].packedMeta = 0u;
+        a.groups[0].clusterCount = 0xFFFFFFFFu;
+        CHECK(split() == 0u);
+        a.groups[0].clusterCount = 1;
+        a.submeshes[1].groupOffset = 0;
+        CHECK(split() == 0u);
+    }
+}
+
+TEST_CASE("TREE canopy uses finest leaf bounds independently of page residency", "[stage1][cpu][foliage]")
+{
+    SnanAsset asset;
+    constexpr auto leaf = kMaterialFlagAlphaTest | kMaterialFlagDoubleSided | kMaterialFlagFoliage;
+    asset.materials.emplace_back().flags = leaf;
+    asset.materials.emplace_back().flags = kMaterialFlagDoubleSided;
+    SnanGpuCluster c{};
+    c.refinedGroup = -1;
+    c.packedCounts = PackClusterCounts(64, 128);
+    c.aabbMin[0] = -100; c.aabbMax[0] = 300;
+    c.aabbMin[1] = -200; c.aabbMax[1] = 200;
+    c.aabbMin[2] = 256; c.aabbMax[2] = 768;
+    asset.clusters.assign(16, c);
+    // A loose parent and the trunk must not affect the crown.
+    c.aabbMin[2] = -2000;
+    c.refinedGroup = 0;
+    asset.clusters.push_back(c);
+    c.refinedGroup = -1;
+    c.packedMeta = PackClusterMeta(1, 0, 0);
+    asset.clusters.push_back(c);
+    const auto canopy = TreeCanopy::Measure(asset);
+    CHECK(canopy.center[0] == 100.f);
+    CHECK(canopy.center[2] == 512.f);
+    CHECK(canopy.density == 1.f);
+    const auto inner = canopy.Encode(100, 0, 256, 0x1234ab01u);
+    const auto outer = canopy.Encode(300, 0, 768, inner);
+    // Upper nibbles are density, Z, Y, X. The original low half survives every upload.
+    CHECK(inner == 0xf088ab01u);
+    CHECK(outer == 0xff8fab01u);
+    CHECK(canopy.Encode(200, -100, 512, 0xffff4321u) == 0xf84b4321u);
+    CHECK(canopy.Encode(100, 0, 256, inner) == inner);
+    CHECK(canopy.Encode(100, 0, 256, outer) == inner);
+    CHECK(canopy.Encode(700, -900, 1024, outer) == 0xff0fab01u);
+    CHECK(canopy.Encode(-700, 900, -1024, outer) == 0xf0f0ab01u);
+    SECTION("Invalid inputs clear stale canopy data") {
+        auto invalid = canopy;
+        for (float d : {0.f, -1.f, std::nanf(""), std::numeric_limits<float>::infinity()}) {
+            invalid.density = d;
+            CHECK(invalid.Encode(100, 0, 256, outer) == 0xab01u);
+        }
+        for (float p : {std::nanf(""), std::numeric_limits<float>::infinity()}) {
+            CHECK(canopy.Encode(p, 0, 256, outer) == 0xab01u);
+            CHECK(canopy.Encode(100, p, 256, outer) == 0xab01u);
+            CHECK(canopy.Encode(100, 0, p, outer) == 0xab01u);
+        }
+    }
+    SECTION("Shrubs and sparse trees admit more direct sun") {
+        asset.clusters.resize(1);
+        CHECK(TreeCanopy::Measure(asset).density == 1.f / 16);
+        CHECK((TreeCanopy::Measure(asset).Encode(100, 0, 256, outer) >> 28) == 1u);
+        asset.clusters[0].aabbMax[2] = 384;
+        CHECK(TreeCanopy::Measure(asset).density == 1.f / 64);
+        CHECK((TreeCanopy::Measure(asset).Encode(100, 0, 256, outer) >> 28) == 0u);
+    }
+    SECTION("Non-leaf and blended surfaces are excluded") {
+        for (const auto flag : { kMaterialFlagAlphaTest, kMaterialFlagDoubleSided, kMaterialFlagFoliage, kMaterialFlagAlphaBlend }) {
+            asset.materials[0].flags = leaf ^ flag;
+            CHECK(TreeCanopy::Measure(asset).density == 0.f);
+        }
+        asset.materials.clear();
+        CHECK(TreeCanopy::Measure(asset).density == 0.f);
+    }
+    SECTION("Unusable finest bounds fail closed") {
+        asset.clusters.front().aabbMin[2] = std::nanf("");
+        CHECK(TreeCanopy::Measure(asset).density == 0.f);
+        asset.clusters.front().aabbMin[2] = 800;
+        CHECK(TreeCanopy::Measure(asset).density == 0.f);
+        asset.clusters.resize(1);
+        asset.clusters.front().aabbMin[2] = 768;
+        CHECK(TreeCanopy::Measure(asset).density == 0.f);
+    }
+}
+
+TEST_CASE("Only TREE placements light both leaf faces with the authored normal", "[stage1][gpu][foliage]")
+{
+    constexpr unsigned w = 321, h = 179;
+    const bool indexed = GENERATE(true, false);
+    CAPTURE(indexed);
+    auto renderer = MakeRenderer(w, h, indexed);
+    Scene scene;
+    auto& asset = scene.assets.emplace_back();
+    asset.materials.emplace_back().flags = kMaterialFlagAlphaTest | kMaterialFlagDoubleSided | kMaterialFlagFoliage;
+    auto& group = asset.groups.emplace_back();
+    group.clusterCount = 1;
+    group.error = 1.e20f;
+    auto& c = asset.clusters.emplace_back();
+    group.radius = c.radius = 550.f;
+    c.refinedGroup = -1;
+    c.packedCone = 0x7f000000u;
+    c.packedMeta = PackClusterMeta(0, 0, kClusterFlagAlphaTest | kClusterFlagDoubleSided | kClusterFlagFoliage);
+    c.packedCounts = PackClusterCounts(6, 128);
+    c.aabbMin[0] = c.aabbMin[2] = -360;
+    c.aabbMax[0] = c.aabbMax[2] = 360;
+    c.aabbMin[1] = -10;
+    c.aabbMax[1] = 10;
+    // Mirrored leaf cards with the same +Z normal and opposite winding.
+    for (const float side : { -1.f, 1.f }) {
+        for (const auto point : { XMFLOAT3{ 0, -10, -360 }, XMFLOAT3{ 360, -10, -360 }, XMFLOAT3{ 180, 10, 360 } }) {
+            auto& v = asset.vertices.emplace_back();
+            v.pos[0] = side * point.x;
+            v.pos[1] = point.y;
+            v.pos[2] = point.z;
+            v.colorRgba8 = 0xff808080u;
+        }
+    }
+    // Enough triangle density for the canopy term to survive RGBA8 readback.
+    for (int i = 0; i < 64; ++i) {
+        asset.packedTriangles.push_back(0x020100u);
+        asset.packedTriangles.push_back(0x050403u);
+    }
+    scene.instances.push_back({ 0, MakeInstanceTransform(-420, 0, 0, 0, 1) });
+    scene.instances.push_back({ 0, MakeInstanceTransform(420, 0, 0, 0, 1) });
+    scene.instances.back().treePlacement = true;
+    std::string error;
+    REQUIRE(UploadScene(*renderer, scene, &error));
+    for (const bool reverse : { false, true }) {
+        for (const bool hiz : { false, true }) {
+            CAPTURE(reverse, hiz);
+            // The canopy term is evaluated per vertex. For the fade test, keep
+            // even the upper tips below the backlit underside threshold.
+            auto sample = [&](DebugMode mode, float eyeZ = 320.f) {
+                RenderSettings settings;
+                settings.reverseZ = reverse;
+                settings.enableHiZ = hiz;
+                settings.debugMode = mode;
+                const auto pose = MakeCamera({ 0.f, -1000.f, eyeZ }, { 0.f, 1.f, -eyeZ / 1000.f });
+                const auto stats = RenderAndRead(*renderer, pose, settings, hiz ? 3 : 1);
+                REQUIRE(stats.valid);
+                REQUIRE(stats.OverflowFlags() == 0u);
+                REQUIRE(stats.VisibleTriangles() == 256u);
+                std::vector<std::uint32_t> pixels;
+                REQUIRE(renderer->ReadbackColorRgba8(pixels));
+                REQUIRE(pixels.size() == w * h);
+                std::array<int, 4> blue{};
+                // Centers are +/-420 and cards are offset by +/-180, projected at 60 degrees.
+                constexpr unsigned screenX[] = { 71, 125, 195, 249 };
+                constexpr unsigned tiltedX[] = { 86, 130, 190, 234 };
+                for (std::size_t i = 0; i < blue.size(); ++i) {
+                    const auto x = eyeZ == 320.f ? screenX[i] : tiltedX[i];
+                    blue[i] = (pixels[w * (h / 2) + x] >> 16) & 255u;
+                }
+                return blue;
+            };
+            const auto normal = sample(DebugMode::Normals);
+            CHECK(std::min(normal[0], normal[1]) == 0);
+            CHECK(std::max(normal[0], normal[1]) == 255);
+            CHECK(normal[2] == 255);
+            CHECK(normal[3] == 255);
+            const auto lit = sample(DebugMode::Lit);
+            CHECK(std::abs(lit[2] - lit[3]) <= 1);
+            CHECK(std::min(lit[2], lit[3]) > std::min(lit[0], lit[1]) + 25);
+            CHECK(std::max(lit[2], lit[3]) < std::max(lit[0], lit[1]));
+
+            // Move the fade through the cards without changing any geometry.
+            // Only the TREE instances may brighten. Near shadows and the
+            // normal of each shared STAT and TREE face must survive.
+            renderer->SetMaterialDetail(true, true, 0, 1.f, 2000.f);
+            CHECK(sample(DebugMode::Lit) == lit);
+            renderer->SetMaterialDetail(true, true, 0, 1.f, 1180.f);
+            const auto transition = sample(DebugMode::Lit);
+            renderer->SetMaterialDetail(true, true, 0, 1.f, 500.f);
+            const auto distant = sample(DebugMode::Lit);
+            for (unsigned i = 0; i < 2; ++i) {
+                CHECK(transition[i] == lit[i]);
+                CHECK(distant[i] == lit[i]);
+                CHECK(transition[i + 2] >= lit[i + 2]);
+                CHECK(transition[i + 2] <= distant[i + 2]);
+                CHECK(distant[i + 2] > lit[i + 2]);
+            }
+            CHECK(transition != lit);
+            CHECK(transition != distant);
+            CHECK(std::abs(distant[2] - distant[3]) <= 1);
+            CHECK(sample(DebugMode::Normals) == normal);
+            renderer->SetMaterialDetail(true, true);
+            CHECK(sample(DebugMode::Lit) == lit);
+
+            // Looking up through a backlit crown must keep both underside
+            // windings in shade. Looking down must still ease the occlusion.
+            for (const float z : { -750.f, 750.f }) {
+                CAPTURE(z);
+                const auto before = sample(DebugMode::Lit, z);
+                const auto normals = sample(DebugMode::Normals, z);
+                renderer->SetMaterialDetail(true, true, 0, 1.f, 2000.f);
+                CHECK(sample(DebugMode::Lit, z) == before);
+                renderer->SetMaterialDetail(true, true, 0, 1.f, 500.f);
+                const auto after = sample(DebugMode::Lit, z);
+                CHECK(sample(DebugMode::Normals, z) == normals);
+                CHECK(after[0] == before[0]);
+                CHECK(after[1] == before[1]);
+                for (unsigned i : { 2u, 3u }) {
+                    if (z < 0.f)
+                        CHECK(after[i] < before[i]);
+                    else
+                        CHECK(after[i] > before[i]);
+                }
+                renderer->SetMaterialDetail(true, true);
+            }
+        }
+    }
+}
+
+TEST_CASE("Stage1: group ownership is verified before GPU group selection", "[stage1][gpu][lod]")
+{
+    auto r = MakeRenderer(321, 179);
+    Scene scene = BuildSingleHeroFlyInScene();
+    auto& asset = scene.assets.front();
+    REQUIRE(asset.groups.size() > 1u);
+    REQUIRE_FALSE(asset.clusters.empty());
+    auto& owner = asset.clusters.front().parentGroup;
+    owner = owner == 0u ? 1u : 0u;
+    std::string error;
+    REQUIRE_FALSE(UploadScene(*r, scene, &error));
+    CHECK(error.find("parentGroup") != std::string::npos);
+}
+
+TEST_CASE("Stage1: complementary foliage cut masks partition both windings through Hi-Z", "[stage1][gpu][lod][foliage]")
+{
+    constexpr unsigned w = 321, h = 179;
+    auto renderer = MakeRenderer(w, h);
+    if (!renderer->IndexedObjects()) {
+        SKIP("Indexed geometry unavailable");
+    }
+    const auto camera = MakeCamera({ 0, -1000, 0 }, { 0, 1, 0 });
+    Scene scene;
+    SnanAsset& asset = scene.assets.emplace_back();
+    asset.materials.emplace_back().flags = kMaterialFlagAlphaTest | kMaterialFlagDoubleSided | kMaterialFlagFoliage;
+    // The same solid triangle, opposite windings and different colors at each level.
+    // The camera and projected depth stay fixed while error thresholds move across the edge.
+    constexpr float radius = 600.0f;
+    const float focal = h * 0.5f / std::tan(camera.fovYRadians * 0.5f);
+    for (unsigned level : { 0u, 1u }) {
+        auto& group = asset.groups.emplace_back();
+        group.clusterOffset = level;
+        group.clusterCount = 1;
+        group.depth = level;
+        group.radius = radius;
+        group.error = level ? 1.0e20f : 1.96f * (1000.0f - radius) / focal;
+        auto& cluster = asset.clusters.emplace_back();
+        cluster.parentGroup = level;
+        cluster.refinedGroup = level ? 0 : -1;
+        cluster.radius = radius;
+        cluster.aabbMin[0] = cluster.aabbMin[2] = -400.0f;
+        cluster.aabbMax[0] = cluster.aabbMax[2] = 400.0f;
+        cluster.vertexOffset = level * 3;
+        cluster.triangleOffset = level;
+        cluster.packedCounts = PackClusterCounts(3, 1);
+        cluster.packedMeta = PackClusterMeta(0, static_cast<std::uint8_t>(level), kClusterFlagAlphaTest | kClusterFlagDoubleSided);
+        cluster.packedCone = 0x7f000000u;
+        for (const auto point : { XMFLOAT2{ -400, -400 }, XMFLOAT2{ 400, -400 }, XMFLOAT2{ 0, 400 } }) {
+            auto& vertex = asset.vertices.emplace_back();
+            vertex.pos[0] = point.x;
+            vertex.pos[2] = point.y;
+            vertex.colorRgba8 = level ? 0xff0000ffu : 0xff00ff00u;
+        }
+        asset.packedTriangles.push_back(level ? 0x010200u : 0x020100u);
+    }
+    scene.instances.push_back({ 0, MakeInstanceTransform(0, 0, 0, 0, 1) });
+    std::string error;
+    REQUIRE(UploadScene(*renderer, scene, &error));
+    for (const bool reverse : { false, true }) {
+        auto render = [&](float threshold, bool hiz) {
+            RenderSettings settings;
+            settings.reverseZ = reverse;
+            settings.errorThresholdPx = threshold;
+            settings.enableHiZ = hiz;
+            auto stats = RenderAndRead(*renderer, camera, settings, hiz ? 3 : 1);
+            REQUIRE(stats.valid);
+            REQUIRE(stats.OverflowFlags() == 0u);
+            std::vector<std::uint32_t> pixels;
+            REQUIRE(renderer->ReadbackColorRgba8(pixels));
+            REQUIRE(pixels.size() == w * h);
+            return pixels;
+        };
+        const auto coarse = render(2.2f, false);
+        const auto fine = render(1.8f, false);
+        const auto mixed = render(2.0f, false);
+        CHECK(mixed == render(2.0f, true));
+        std::size_t nCoarse = 0, nFine = 0, nOther = 0;
+        for (std::size_t i = 0; i < mixed.size(); ++i) {
+            if (coarse[i] == fine[i]) {
+                nOther += mixed[i] != coarse[i];
+            } else if (mixed[i] == coarse[i]) {
+                ++nCoarse;
+            } else if (mixed[i] == fine[i]) {
+                ++nFine;
+            } else {
+                ++nOther;
+            }
+        }
+        CHECK(nOther == 0u);
+        CHECK(nFine > 1000u);
+        CHECK(nCoarse > 1000u);
+        CHECK(nFine * 10u > 9u * nCoarse);
+        CHECK(nFine * 10u < 11u * nCoarse);
+    }
+}
+
+TEST_CASE("Mixed TREE support refines just the trunk through both Hi-Z phases", "[stage1][gpu][tree-support]")
+{
+    constexpr unsigned w = 321, h = 179;
+    auto renderer = MakeRenderer(w, h);
+    if (!renderer->IndexedObjects()) {
+        SKIP("Indexed geometry unavailable");
+    }
+    const auto camera = MakeCamera({ 0, -1000, 0 }, { 0, 1, 0 });
+    constexpr float radius = 600.0f;
+    const float focal = h * 0.5f / std::tan(camera.fovYRadians * 0.5f);
+    Scene scene;
+    auto& asset = scene.assets.emplace_back();
+    // Left triangle is bark, right triangle is foliage. Both have the same
+    // 1.5px error. Different vertex colors make the selected level observable.
+    for (unsigned side : { 0u, 1u }) {
+        asset.materials.emplace_back().flags = kMaterialFlagDoubleSided |
+            (side ? kMaterialFlagFoliage | kMaterialFlagAlphaTest : 0u);
+        auto& sub = asset.submeshes.emplace_back();
+        sub.materialIndex = side;
+        sub.groupOffset = sub.clusterOffset = 2u * side;
+        sub.groupCount = sub.clusterCount = sub.levelCount = 2;
+        const float cx = side ? 220.0f : -220.0f;
+        for (unsigned level : { 0u, 1u }) {
+            const auto idx = sub.groupOffset + level;
+            auto& group = asset.groups.emplace_back();
+            group.clusterOffset = idx;
+            group.clusterCount = 1;
+            group.depth = level;
+            group.radius = radius;
+            group.error = level ? 1.0e20f : 1.5f * (1000.0f - radius) / focal;
+            auto& c = asset.clusters.emplace_back();
+            c.parentGroup = idx;
+            c.refinedGroup = level ? static_cast<int>(idx - 1u) : -1;
+            c.radius = radius;
+            c.aabbMin[0] = cx - 180.0f;
+            c.aabbMax[0] = cx + 180.0f;
+            c.aabbMin[2] = -360.0f;
+            c.aabbMax[2] = 360.0f;
+            c.vertexOffset = idx * 3;
+            c.triangleOffset = idx;
+            c.packedCounts = PackClusterCounts(3, 1);
+            c.packedMeta = PackClusterMeta(static_cast<std::uint16_t>(side), static_cast<std::uint8_t>(level),
+                kClusterFlagDoubleSided | (side ? kClusterFlagFoliage | kClusterFlagAlphaTest : 0u));
+            c.packedCone = 0x7f000000u;
+            for (const auto p : { XMFLOAT2{ -180, -360 }, XMFLOAT2{ 180, -360 }, XMFLOAT2{ 0, 360 } }) {
+                auto& v = asset.vertices.emplace_back();
+                v.pos[0] = cx + p.x;
+                v.pos[2] = p.y;
+                v.colorRgba8 = level ? 0xff0000ffu : 0xff00ff00u;
+            }
+            asset.packedTriangles.push_back(0x020100u);
+        }
+    }
+    scene.instances.push_back({ 0, MakeInstanceTransform(0, 0, 0, 0, 1), 0, {}, 0, false });
+    auto render = [&](float error, bool reverse, bool hiz) {
+        RenderSettings settings;
+        settings.reverseZ = reverse;
+        settings.errorThresholdPx = error;
+        settings.enableHiZ = hiz;
+        const auto stats = RenderAndRead(*renderer, camera, settings, hiz ? 3 : 1);
+        REQUIRE(stats.valid);
+        REQUIRE(stats.OverflowFlags() == 0u);
+        REQUIRE(stats.VisibleTriangles() == 2u);
+        std::vector<std::uint32_t> pixels;
+        REQUIRE(renderer->ReadbackColorRgba8(pixels));
+        REQUIRE(pixels.size() == w * h);
+        return pixels;
+    };
+    std::string error;
+    REQUIRE(UploadScene(*renderer, scene, &error));
+    const auto coarse = render(2.0f, true, false);
+    const auto fine = render(0.8f, true, false);
+    const auto reflection = render(2.0f, false, false);
+    scene.instances[0].treePlacement = true;
+    REQUIRE(UploadSceneMove(*renderer, scene, &error));
+    const auto mixed = render(2.0f, true, false);
+    CHECK(mixed == render(2.0f, true, true));
+    CHECK(fine == render(0.8f, true, true));
+    CHECK(reflection == render(2.0f, false, true));
+    std::size_t left = 0, right = 0, different = 0;
+    for (std::size_t i = 0; i < mixed.size(); ++i) {
+        const bool bark = i % w < w / 2u;
+        if (coarse[i] != fine[i]) {
+            ++(bark ? left : right);
+        }
+        different += mixed[i] != (bark ? fine[i] : coarse[i]);
+    }
+    CHECK(left > 500u);
+    CHECK(right > 500u);
+    CHECK(different == 0u);
+}
+
+TEST_CASE("Stage1: aligned Hi-Z footprints preserve pixels around a partial wall at odd sizes", "[stage1][gpu][hiz]")
+{
+    auto r = MakeRenderer(997, 563);
+    Scene scene = BuildOcclusionWallScene();
+    // Narrow the wall so AABBs cross the wall silhouette as well as the
+    // trailing odd row and column folded into the pyramid's edge texels.
+    scene.instances.front().world = MakeInstanceTransform(0.0f, 2500.0f, 0.0f, 0.0f, 0.14f);
+    std::string error;
+    REQUIRE(UploadScene(*r, scene, &error));
+    for (bool reverseZ : { false, true }) {
+        for (float offset : { -1137.0f, 1137.0f }) {
+            CAPTURE(reverseZ, offset);
+            auto camera = CameraFromScene(scene);
+            camera.position.x = offset;
+            RenderSettings settings;
+            settings.reverseZ = reverseZ;
+            settings.errorThresholdPx = 2.0f;
+            settings.enableHiZ = false;
+            const auto all = RenderAndRead(*r, camera, settings, 2);
+            std::vector<std::uint32_t> reference, occluded;
+            REQUIRE(r->ReadbackColorRgba8(reference));
+            settings.enableHiZ = true;
+            const auto cut = RenderAndRead(*r, camera, settings, 4);
+            REQUIRE(r->ReadbackColorRgba8(occluded));
+            REQUIRE(all.valid);
+            REQUIRE(cut.valid);
+            CHECK(cut.OverflowFlags() == 0u);
+            CHECK(cut.HiZCulledInstances() > 0u);
+            CHECK(cut.VisibleTriangles() < all.VisibleTriangles());
+            // Equal-depth triangles can resolve in either order across indirect draws.
+            CHECK(ImageMismatch(reference, occluded) < 0.002);
+        }
+    }
+}
+
+TEST_CASE("Stage1: 2-phase Hi-Z occlusion culling and same-frame disocclusion rescue", "[stage1][gpu][hiz]")
+{
+    auto r = MakeRenderer(1920, 1080);
+    const Scene scene = BuildOcclusionWallScene();
+    std::string err;
+    REQUIRE(UploadScene(*r, scene, &err));
+
+    const Camera front = MakeCamera(scene.cameraPosition, { 0.0f, 1.0f, 0.0f }, scene.zFar);
+    const Camera back = MakeCamera(scene.cameraPosition, { 0.0f, -1.0f, 0.0f }, scene.zFar);
+
+    RenderSettings off;
+    off.enableHiZ = false;
+    RenderSettings on;
+    on.enableHiZ = true;
+
+    const GpuFrameStats sOff = RenderAndRead(*r, front, off, 3);
+    const GpuFrameStats sOn = RenderAndRead(*r, front, on, 4);
+    REQUIRE(sOff.valid);
+    REQUIRE(sOn.valid);
+    const double reduction = 1.0 - static_cast<double>(sOn.DrawnClusters()) / std::max(1.0, static_cast<double>(sOff.DrawnClusters()));
+    std::printf("[hiz] Hi-Z off: clusters=%u tris=%u | Hi-Z on: clusters=%u tris=%u hizCulledInst=%u hizCulledClusters=%u -> %.1f%% cluster reduction\n",
+        sOff.DrawnClusters(), sOff.VisibleTriangles(), sOn.DrawnClusters(), sOn.VisibleTriangles(), sOn.HiZCulledInstances(),
+        sOn.HiZCulledClusters(), reduction * 100.0);
+    CHECK(reduction > 0.60);
+    CHECK(sOn.VisibleTriangles() > 0u);
+
+    // Steady-state reference image looking backwards.
+    std::vector<std::uint32_t> steadyBack, turnFrame;
+    {
+        RenderAndRead(*r, back, on, 4);
+        REQUIRE(r->ReadbackColorRgba8(steadyBack));
+    }
+    // Re-establish the front-facing pyramid, then turn 180 degrees in ONE frame.
+    RenderAndRead(*r, front, on, 3);
+    const GpuFrameStats sTurn = RenderAndRead(*r, back, on, 1);
+    REQUIRE(r->ReadbackColorRgba8(turnFrame));
+    const double turnMismatch = ImageMismatch(turnFrame, steadyBack);
+    std::printf("[hiz] 180-degree turn frame: phase2Rescued=%u drawnClusters=%u mismatch vs steady=%.4f%%\n",
+        sTurn.Phase2RescuedClusters(), sTurn.DrawnClusters(), turnMismatch * 100.0);
+    CHECK(sTurn.Phase2RescuedClusters() > 0u);
+    CHECK(turnMismatch < 0.002);   // zero 1-frame pop-in
+
+    // Sudden occluder removal (wall cell toggled off) in a single frame.
+    RenderAndRead(*r, front, on, 3);
+    r->SetCellVisible(scene.occluderCell, false);
+    std::vector<std::uint32_t> removalFrame, removalSteady;
+    const GpuFrameStats sRemoval = RenderAndRead(*r, front, on, 1);
+    REQUIRE(r->ReadbackColorRgba8(removalFrame));
+    RenderAndRead(*r, front, on, 3);
+    REQUIRE(r->ReadbackColorRgba8(removalSteady));
+    const double removalMismatch = ImageMismatch(removalFrame, removalSteady);
+    std::printf("[hiz] occluder removal frame: phase2Rescued=%u (instances %u) mismatch vs steady=%.4f%%\n", sRemoval.Phase2RescuedClusters(),
+        sRemoval.raw[kStatPhase2RescuedInstances], removalMismatch * 100.0);
+    CHECK(sRemoval.Phase2RescuedClusters() > 0u);
+    CHECK(removalMismatch < 0.002);
+    r->SetCellVisible(scene.occluderCell, true);
+}
+
+// -----------------------------------------------------------------------------------------------
+// 5. Reverse-Z D32_FLOAT vs Standard-Z D24
+// -----------------------------------------------------------------------------------------------
+TEST_CASE("Stage1: paired depth reductions preserve every texel including odd edges", "[stage1][gpu][depth][hiz-levels]")
+{
+    auto r = MakeRenderer(321, 189);
+    const Scene hero = BuildSingleHeroFlyInScene();
+    std::string err;
+    REQUIRE(UploadScene(*r, hero, &err));
+    const auto camera = CameraFromScene(hero);
+    // Exercise odd trailing pixels, partial groups, paired and unpaired
+    // levels, power-of-two boundaries, and a degenerate single-texel axis.
+    struct Size { UINT w, h; };
+    for (const auto [w, h] : { Size{321, 189}, Size{319, 181}, Size{256, 128},
+                               Size{65, 1}, Size{1, 18}, Size{8, 7}, Size{1, 1} }) {
+        REQUIRE(r->Resize(w, h, &err));
+        for (bool reverse : {true, false}) {
+            CAPTURE(w, h, reverse);
+            RenderSettings settings;
+            settings.enableHiZ = true;
+            settings.reverseZ = reverse;
+            RenderAndRead(*r, camera, settings, 2);
+            std::vector<float> depth;
+            REQUIRE(r->ReadbackDepth(depth));
+            REQUIRE(depth.size() == size_t(w) * h);
+            ID3D11Texture2D* pyramid = r->HiZTexture();
+            REQUIRE(pyramid);
+            D3D11_TEXTURE2D_DESC desc{};
+            pyramid->GetDesc(&desc);
+            REQUIRE(desc.Width == std::max(1u, w >> 1u));
+            REQUIRE(desc.Height == std::max(1u, h >> 1u));
+            UINT levels = 1;
+            while (((std::max(w, h) - 1u) >> levels) > 3u) ++levels;
+            REQUIRE(desc.MipLevels == levels);
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            desc.BindFlags = desc.MiscFlags = 0;
+            ComPtr<ID3D11Texture2D> readback;
+            REQUIRE(SUCCEEDED(r->Device()->CreateTexture2D(&desc, nullptr, &readback)));
+            auto* ctx = r->Context();
+            ctx->CopyResource(readback.Get(), pyramid);
+            for (UINT i = 0; i < levels; ++i) {
+                CAPTURE(i);
+                // Directly map each full-res pixel using the consumer's footprint.
+                // This does not repeat the GPU's sequence of 2x2 reductions.
+                const auto dw = std::max(1u, w >> (i + 1)), dh = std::max(1u, h >> (i + 1));
+                std::vector<float> ref(dw * dh, reverse ? 1.f : 0.f);
+                for (UINT y = 0; y < h; ++y) {
+                    const auto row = std::min(dh - 1u, y >> (i + 1)) * dw;
+                    for (UINT x = 0; x < w; ++x) {
+                        auto& z = ref[row + std::min(dw - 1u, x >> (i + 1))];
+                        const auto d = depth[y * w + x];
+                        z = reverse ? std::min(z, d) : std::max(z, d);
+                    }
+                }
+                D3D11_MAPPED_SUBRESOURCE data{};
+                REQUIRE(SUCCEEDED(ctx->Map(readback.Get(), i, D3D11_MAP_READ, 0, &data)));
+                UINT errors = 0;
+                for (UINT y = 0; y < dh; ++y) {
+                    const auto* bytes = static_cast<const std::uint8_t*>(data.pData) + size_t(y) * data.RowPitch;
+                    const auto* row = reinterpret_cast<const float*>(bytes);
+                    for (UINT x = 0; x < dw; ++x) {
+                        // Allow one D24 code for GPU UNORM conversion, exact D32 otherwise.
+                        errors += !(std::abs(row[x] - ref[y * dw + x]) <= (reverse ? 0.f : 1.f / 16777215.f));
+                    }
+                }
+                ctx->Unmap(readback.Get(), i);
+                CHECK(errors == 0);
+            }
+        }
+    }
+}
+
+TEST_CASE("Stage1: Reverse-Z D32_FLOAT vs Standard-Z D24 depth modes", "[stage1][gpu][depth]")
+{
+    auto r = MakeRenderer(1920, 1080);
+
+    // Detailed rock scaled to ~3,000 units radius, 150,000 units away.
+    Scene scene;
+    scene.assets.push_back(GetCachedProceduralAsset(ProceduralShape::HeroRock, 1u));
+    scene.assetNames.push_back("HeroRock");
+    SceneInstance inst;
+    inst.assetIndex = 0;
+    inst.world = MakeInstanceTransform(0.0f, 150000.0f, 0.0f, 0.4f, 15.0f);
+    scene.instances.push_back(inst);
+    std::string err;
+    REQUIRE(UploadScene(*r, scene, &err));
+
+    const Camera cam = MakeCamera({ 0.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f }, 1000000.0f);
+    struct Result
+    {
+        std::size_t covered = 0;
+        std::size_t distinctDepths = 0;
+        std::size_t litPixels = 0;
+        std::uint32_t tris = 0;
+    };
+    auto run = [&](bool reverse) {
+        RenderSettings s;
+        s.reverseZ = reverse;
+        const GpuFrameStats st = RenderAndRead(*r, cam, s, 3);
+        std::vector<float> depth;
+        std::vector<std::uint32_t> color;
+        REQUIRE(r->ReadbackDepth(depth));
+        REQUIRE(r->ReadbackColorRgba8(color));
+        Result res;
+        res.tris = st.VisibleTriangles();
+        std::set<float> distinct;
+        const float clearDepth = reverse ? 0.0f : 1.0f;
+        for (float d : depth) {
+            if (d != clearDepth) {
+                ++res.covered;
+                distinct.insert(d);
+            }
+        }
+        res.distinctDepths = distinct.size();
+        const std::uint32_t sky = color.empty() ? 0u : color[0];
+        for (std::uint32_t c : color) {
+            if (c != sky) {
+                ++res.litPixels;
+            }
+        }
+        return res;
+    };
+    const Result rev = run(true);
+    const Result std24 = run(false);
+    std::printf("[depth] @150k units: Reverse-Z D32 covered=%zu distinctDepths=%zu tris=%u | Standard-Z D24 covered=%zu distinctDepths=%zu tris=%u\n",
+        rev.covered, rev.distinctDepths, rev.tris, std24.covered, std24.distinctDepths, std24.tris);
+    CHECK(rev.covered > 500u);
+    CHECK(std24.covered > 500u);
+    CHECK(rev.litPixels > 500u);
+    CHECK(std24.litPixels > 500u);
+    CHECK(rev.distinctDepths >= 200u);                       // no precision collapse under Reverse-Z
+    CHECK(rev.distinctDepths > std24.distinctDepths * 4u);   // D24 standard-Z quantizes the same surface
+
+    // Both modes on a near-field scene.
+    const Scene hero = BuildSingleHeroFlyInScene();
+    REQUIRE(UploadScene(*r, hero, &err));
+    for (bool reverse : { true, false }) {
+        RenderSettings s;
+        s.reverseZ = reverse;
+        const GpuFrameStats st = RenderAndRead(*r, CameraFromScene(hero), s, 3);
+        std::vector<float> depth;
+        REQUIRE(r->ReadbackDepth(depth));
+        const float clearDepth = reverse ? 0.0f : 1.0f;
+        const auto covered = std::count_if(depth.begin(), depth.end(), [&](float d) { return d != clearDepth && d >= 0.0f && d <= 1.0f; });
+        INFO("reverseZ=" << reverse);
+        CHECK(st.VisibleTriangles() > 0u);
+        CHECK(covered > 10000);
+    }
+}
+
+// -----------------------------------------------------------------------------------------------
+// 6. Cell visibility bitmask (Scope A prep)
+// -----------------------------------------------------------------------------------------------
+TEST_CASE("Stage1: cell visibility bitmask toggles instances on the GPU without a rebuild", "[stage1][gpu][cells]")
+{
+    auto r = MakeRenderer(1280, 720);
+    RenderSettings s;
+    s.enableHiZ = false;
+
+    // Single hero instance in cell 0.
+    const Scene hero = BuildSingleHeroFlyInScene();
+    std::string err;
+    REQUIRE(UploadScene(*r, hero, &err));
+    const Camera heroCam = CameraFromScene(hero);
+    const GpuFrameStats a = RenderAndRead(*r, heroCam, s);
+    REQUIRE(a.VisibleTriangles() > 0u);
+    r->SetCellVisible(0, false);
+    const GpuFrameStats b = RenderAndRead(*r, heroCam, s);
+    CHECK(b.VisibleTriangles() == 0u);
+    CHECK(b.VisibleInstances() == 0u);
+    CHECK(b.CellCulledInstances() == 1u);
+    r->SetCellVisible(0, true);
+    const GpuFrameStats c = RenderAndRead(*r, heroCam, s);
+    CHECK(c.VisibleTriangles() == a.VisibleTriangles());
+
+    // The appended mask must remain independent of every cell update,
+    // including an oversized setter. Use a bit past the first 32 parents.
+    r->ClearScene();
+    const auto& inst = hero.instances.at(0);
+    r->AddAsset(hero.assets.at(inst.assetIndex));
+    r->AddInstance(0, inst.world, 0, inst.snow, 66);
+    std::uint32_t states[3]{0, 0, 2};
+    REQUIRE(r->CommitScene(&err, states));
+    CHECK(RenderAndRead(*r, heroCam, s).VisibleTriangles() == a.VisibleTriangles());
+    states[2] = 1;
+    REQUIRE(r->SetConditionVisibilityMask(states));
+    r->SetCellVisible(kCellMaskWords * 32u + 65, true);
+    std::vector<std::uint32_t> all(kCellMaskWords + 3, 0xffffffffu);
+    r->SetCellVisibilityMask(all);
+    CHECK(RenderAndRead(*r, heroCam, s).VisibleInstances() == 0);
+    CHECK_FALSE(r->SetConditionVisibilityMask(all));
+    states[2] = 2;
+    REQUIRE(r->SetConditionVisibilityMask(states));
+    r->SetCellVisible(0, false);
+    CHECK(RenderAndRead(*r, heroCam, s).VisibleInstances() == 0);
+    r->SetCellVisible(0, true);
+    CHECK(RenderAndRead(*r, heroCam, s).VisibleTriangles() == a.VisibleTriangles());
+    r->ClearScene();
+    r->AddAsset(hero.assets.at(inst.assetIndex));
+    r->AddInstance(0, inst.world, 0, {}, 97);
+    CHECK_FALSE(r->CommitScene(&err, states));
+    err.clear();
+
+    // Cross the 64-lane group boundary with separate bounds and transform
+    // records. An unowned placement still obeys its condition, independently
+    // of its neighbors' cell, the first mask word and the last cell bit.
+    r->ClearScene();
+    r->AddAsset(hero.assets.at(inst.assetIndex));
+    constexpr auto lastCell = kCellMaskWords * 32u - 1u;
+    for (unsigned i = 0; i < 64; ++i) r->AddInstance(0, inst.world, lastCell, {}, 1);
+    r->AddInstance(0, inst.world, kInvalidCell, {}, 96);
+    std::uint32_t edgeBits[3]{1u, 0u, 0x80000000u};
+    REQUIRE(r->CommitScene(&err, edgeBits));
+    r->SetCellVisible(lastCell, false);
+    CHECK(RenderAndRead(*r, heroCam, s).VisibleInstances() == 1);
+    edgeBits[2] = 0;
+    REQUIRE(r->SetConditionVisibilityMask(edgeBits));
+    CHECK(RenderAndRead(*r, heroCam, s).VisibleInstances() == 0);
+    r->SetCellVisible(lastCell, true);
+    CHECK(RenderAndRead(*r, heroCam, s).VisibleInstances() == 64);
+
+    // Multi-cell scene: hide only the rear field the camera is looking at.
+    const Scene wall = BuildOcclusionWallScene();
+    REQUIRE(UploadScene(*r, wall, &err));
+    const Camera back = MakeCamera(wall.cameraPosition, { 0.0f, -1.0f, 0.0f }, wall.zFar);
+    const GpuFrameStats d = RenderAndRead(*r, back, s);
+    REQUIRE(d.VisibleTriangles() > 0u);
+    r->SetCellVisible(wall.rearFieldCell, false);
+    const GpuFrameStats e = RenderAndRead(*r, back, s);
+    std::printf("[cells] rear field visible: tris=%u inst=%u | hidden: tris=%u inst=%u cellCulled=%u\n", d.VisibleTriangles(), d.VisibleInstances(),
+        e.VisibleTriangles(), e.VisibleInstances(), e.CellCulledInstances());
+    CHECK(e.VisibleTriangles() == 0u);              // every instance of the hidden cell is gone on the GPU
+    CHECK(e.CellCulledInstances() == 400u);         // exactly the 400 rear-field instances were rejected by the bitmask
+    r->SetCellVisible(wall.rearFieldCell, true);
+    const GpuFrameStats f = RenderAndRead(*r, back, s);
+    CHECK(f.VisibleTriangles() == d.VisibleTriangles());
+}
+
+// ===============================================================================================
+// Grand integration: winding, Skyrim transforms, external (borrowed-device) rendering
+// ===============================================================================================
+#include "core/Quantization.h"
+#include "pipeline/DistantTextureAtlas.h"
+
+#include <DirectXPackedVector.h>
+#include <d3dcompiler.h>
+
+#include <filesystem>
+
+namespace
+{
+    XMFLOAT4X4 Store(FXMMATRIX m)
+    {
+        XMFLOAT4X4 f;
+        XMStoreFloat4x4(&f, m);
+        return f;
+    }
+
+    XMFLOAT3 Apply(const XMFLOAT4X4& m, XMFLOAT3 p)
+    {
+        XMFLOAT3 o;
+        XMStoreFloat3(&o, XMVector3TransformCoord(XMLoadFloat3(&p), XMLoadFloat4x4(&m)));
+        return o;
+    }
+}
+
+// -----------------------------------------------------------------------------------------------
+// 7. Winding / handedness: projection-derived front faces and Skyrim REFR rotations
+// -----------------------------------------------------------------------------------------------
+TEST_CASE("Grand: projection-derived winding and Skyrim REFR Euler transform", "[stage2][winding]")
+{
+    const XMVECTOR eye = XMVectorSet(100.0f, -500.0f, 50.0f, 0.0f);
+    const XMVECTOR fwd = XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
+    const XMVECTOR up = XMVectorSet(0.0f, 0.0f, 1.0f, 0.0f);
+    const XMFLOAT3 eyeF{ 100.0f, -500.0f, 50.0f };
+    // Right-handed (non-mirrored) view of Skyrim's right-handed world: cross(b-a,c-a)-outward faces are CCW.
+    const auto rh = Store(XMMatrixLookToRH(eye, fwd, up) * XMMatrixPerspectiveFovRH(1.0f, 1.6f, 10.0f, 100000.0f));
+    const auto rhRev = Store(XMMatrixLookToRH(eye, fwd, up) * XMMatrixPerspectiveFovRH(1.0f, 1.6f, 100000.0f, 10.0f));
+    const auto lh = Store(XMMatrixLookToLH(eye, fwd, up) * XMMatrixPerspectiveFovLH(1.0f, 1.6f, 10.0f, 100000.0f));
+    CHECK(D3D11NaniteRenderer::ProjectionKeepsCounterClockwise(rh, eyeF));
+    CHECK(D3D11NaniteRenderer::ProjectionKeepsCounterClockwise(rhRev, eyeF));    // Reverse-Z does not flip XY winding
+    CHECK_FALSE(D3D11NaniteRenderer::ProjectionKeepsCounterClockwise(lh, eyeF)); // LH LookTo mirrors a RH world
+
+    // RH view: east (+X) is on the right of the screen when looking north.
+    const XMVECTOR east = XMVector3TransformCoord(XMVectorSet(1100.0f, 1000.0f, 50.0f, 1.0f), XMLoadFloat4x4(&rh));
+    CHECK(XMVectorGetX(east) > 0.0f);
+
+    // Water reflection (mirror about z = 0) flips the winding again.
+    const auto mirror = Store(XMMatrixScaling(1.0f, 1.0f, -1.0f) * XMLoadFloat4x4(&rh));
+    CHECK_FALSE(D3D11NaniteRenderer::ProjectionKeepsCounterClockwise(mirror, { eyeF.x, eyeF.y, -eyeF.z }));
+
+    const XMFLOAT3 recovered = D3D11NaniteRenderer::EyeFromViewProj(rh);
+    CHECK(std::abs(recovered.x - eyeF.x) < 0.05f);
+    CHECK(std::abs(recovered.y - eyeF.y) < 0.05f);
+    CHECK(std::abs(recovered.z - eyeF.z) < 0.05f);
+
+    // Skyrim REFR: positive Z rotation turns north (+Y) to east (+X); X/Y/Z order per NiMatrix3::SetEulerAnglesXYZ.
+    const float pos[3] = { 1000.0f, 2000.0f, 300.0f };
+    const float rotZ[3] = { 0.0f, 0.0f, 1.5707963f };
+    const auto mz = MakeSkyrimRefTransform(pos, rotZ, 2.0f);
+    const XMFLOAT3 north = Apply(mz, { 0.0f, 1.0f, 0.0f });
+    CHECK(std::abs(north.x - 1002.0f) < 1e-3f);
+    CHECK(std::abs(north.y - 2000.0f) < 1e-3f);
+    CHECK(std::abs(north.z - 300.0f) < 1e-3f);
+    // Positive X rotation is clockwise about +X seen from +X: the top (+Z) tips north (+Y).
+    const float rotX[3] = { 1.5707963f, 0.0f, 0.0f };
+    const XMFLOAT3 top = Apply(MakeSkyrimRefTransform(pos, rotX, 1.0f), { 0.0f, 0.0f, 1.0f });
+    CHECK(std::abs(top.y - (2000.0f + 1.0f)) < 1e-3f);
+    CHECK(std::abs(top.z - 300.0f) < 1e-3f);
+    // Composite order: Rx(-x) Ry(-y) Rz(-z) applied to column vectors (Z first).
+    const float rotXZ[3] = { 0.3f, -0.7f, 1.1f };
+    const XMFLOAT3 probe{ 3.0f, -2.0f, 5.0f };
+    const XMMATRIX expect = XMMatrixRotationZ(-1.1f) * XMMatrixRotationY(0.7f) * XMMatrixRotationX(-0.3f) * XMMatrixTranslation(pos[0], pos[1], pos[2]);
+    const XMFLOAT3 a = Apply(MakeSkyrimRefTransform(pos, rotXZ, 1.0f), probe);
+    const XMFLOAT3 b = Apply(Store(expect), probe);
+    CHECK(std::abs(a.x - b.x) < 1e-3f);
+    CHECK(std::abs(a.y - b.y) < 1e-3f);
+    CHECK(std::abs(a.z - b.z) < 1e-3f);
+
+    CHECK(CellGridIndex(0, 0) == 128u * 256u + 128u);
+    CHECK(CellGridIndex(5, -2) == 126u * 256u + 133u);
+    CHECK(CellGridIndex(-128, -128) == 0u);
+    CHECK(CellGridIndex(128, 0) == kInvalidCell);
+}
+
+// -----------------------------------------------------------------------------------------------
+// 8. Real cooked Skyrim meshes: triangle winding agrees with the authored NIF normals
+// -----------------------------------------------------------------------------------------------
+TEST_CASE("Grand: real Tamriel .snan winding is cross(b-a,c-a)-outward (matches vertex normals)", "[stage2][winding][corpus]")
+{
+    const std::filesystem::path dir = std::filesystem::path(PROJECT_ROOT) / "out/build/stage2_pipeline/tamriel_cache/meshes";
+    if (!std::filesystem::is_directory(dir)) {
+        SKIP("Cooked Tamriel cache not present: " << dir.string());
+    }
+    std::size_t files = 0, agree = 0, disagree = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+        if (entry.path().extension() != ".snan" || files >= 300) {
+            continue;
+        }
+        SnanAsset asset;
+        if (!LoadSnanFile(entry.path(), asset)) {
+            continue;
+        }
+        ++files;
+        for (const auto& c : asset.clusters) {
+            if (c.refinedGroup >= 0) {
+                continue;   // leaf geometry only: the original NIF triangles
+            }
+            const std::uint32_t triCount = UnpackClusterTriangleCount(c.packedCounts);
+            for (std::uint32_t t = 0; t < triCount; ++t) {
+                const std::uint32_t packed = asset.packedTriangles[c.triangleOffset + t];
+                const SnanGpuVertex* v[3];
+                for (int k = 0; k < 3; ++k) {
+                    v[k] = &asset.vertices[c.vertexOffset + ((packed >> (k * 8)) & 0xFFu)];
+                }
+                const XMVECTOR p0 = XMLoadFloat3(reinterpret_cast<const XMFLOAT3*>(v[0]->pos));
+                const XMVECTOR p1 = XMLoadFloat3(reinterpret_cast<const XMFLOAT3*>(v[1]->pos));
+                const XMVECTOR p2 = XMLoadFloat3(reinterpret_cast<const XMFLOAT3*>(v[2]->pos));
+                const XMVECTOR face = XMVector3Cross(XMVectorSubtract(p1, p0), XMVectorSubtract(p2, p0));
+                if (XMVectorGetX(XMVector3LengthSq(face)) < 1e-8f) {
+                    continue;
+                }
+                XMVECTOR n = XMVectorZero();
+                for (int k = 0; k < 3; ++k) {
+                    const auto d = DecodeOctahedralSnorm16(v[k]->octNormal);
+                    n = XMVectorAdd(n, XMVectorSet(d[0], d[1], d[2], 0.0f));
+                }
+                const float dp = XMVectorGetX(XMVector3Dot(XMVector3Normalize(face), XMVector3Normalize(n)));
+                if (dp > 0.2f) {
+                    ++agree;
+                } else if (dp < -0.2f) {
+                    ++disagree;
+                }
+            }
+        }
+    }
+    const double ratio = static_cast<double>(agree) / std::max<std::size_t>(1u, agree + disagree);
+    std::printf("[winding] %zu real .snan files: %zu triangles agree / %zu disagree -> %.2f%% cross(b-a,c-a)-outward\n", files, agree,
+        disagree, ratio * 100.0);
+    REQUIRE(files > 50u);
+    CHECK(ratio > 0.95);
+}
+
+// -----------------------------------------------------------------------------------------------
+// 9. External mode: borrowed device + simulated Skyrim G-buffer, Reverse-Z composite, atlas, reflections
+// -----------------------------------------------------------------------------------------------
+namespace
+{
+    struct SimTarget
+    {
+        ComPtr<ID3D11Texture2D> tex;
+        ComPtr<ID3D11RenderTargetView> rtv;
+        ComPtr<ID3D11DepthStencilView> dsv;
+        ComPtr<ID3D11ShaderResourceView> srv;
+    };
+
+    SimTarget MakeColorTarget(ID3D11Device* dev, UINT w, UINT h, DXGI_FORMAT fmt)
+    {
+        SimTarget t;
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width = w;
+        d.Height = h;
+        d.MipLevels = d.ArraySize = 1;
+        d.Format = fmt;
+        d.SampleDesc.Count = 1;
+        d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        REQUIRE(SUCCEEDED(dev->CreateTexture2D(&d, nullptr, &t.tex)));
+        REQUIRE(SUCCEEDED(dev->CreateRenderTargetView(t.tex.Get(), nullptr, &t.rtv)));
+        REQUIRE(SUCCEEDED(dev->CreateShaderResourceView(t.tex.Get(), nullptr, &t.srv)));
+        return t;
+    }
+
+    // Reproduce the native pass inputs, including the truncation of the
+    // winning FP16 colors and neutral auxiliary channels.
+    struct SimImagePass
+    {
+        snan::viewer::NativeFogInput fog{};
+        SimTarget inputs[4];
+
+        SimImagePass(ID3D11Device* dev, UINT w, UINT h)
+        {
+            fog.constants.nearColorDistance = {0.12f, 0.15f, 0.20f, 200.f};
+            fog.constants.farColorDistance = {0.55f, 0.65f, 0.75f, 1700.f};
+            fog.constants.curve = {0.65f, 0.85f, 1.000042439f, 15.000636f};
+            constexpr DXGI_FORMAT formats[] = {DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
+                                               DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8_UNORM};
+            for (int j = 0; j < 4; ++j) {
+                inputs[j] = MakeColorTarget(dev, w, h, formats[j]);
+                fog.views[j] = inputs[j].srv.Get();
+            }
+        }
+
+        void Prepare(ID3D11DeviceContext* ctx, const std::vector<std::uint32_t>& pristine, int changed = 0)
+        {
+            D3D11_TEXTURE2D_DESC d{};
+            inputs[0].tex->GetDesc(&d);
+            REQUIRE(pristine.size() == 2ull * d.Width * d.Height);
+            std::vector<std::uint32_t> packed(pristine.size() / 2);
+            for (std::size_t i = 0; i < packed.size(); ++i) {
+                const auto rg = pristine[2*i];
+                const auto ba = pristine[2*i+1];
+                packed[i] = ((rg >> 4) & 0x7ffu) | (((rg >> 20) & 0x7ffu) << 11) | (((ba >> 5) & 0x3ffu) << 22);
+            }
+            ctx->UpdateSubresource(inputs[0].tex.Get(), 0, nullptr, packed.data(), d.Width * 4u, 0);
+            const float zero[4]{};
+            const float signal[4] = {1.f, 1.f, 1.f, 1.f};
+            for (int j = 1; j < 4; ++j)
+                ctx->ClearRenderTargetView(inputs[j].rtv.Get(), changed == j ? signal : zero);
+            if (changed == 4)
+                ctx->ClearRenderTargetView(inputs[0].rtv.Get(), signal);
+        }
+    };
+
+    SimTarget MakeDepthTarget(ID3D11Device* dev, UINT w, UINT h, bool floatStencil = false)
+    {
+        SimTarget t;
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width = w;
+        d.Height = h;
+        d.MipLevels = d.ArraySize = 1;
+        d.Format = floatStencil ? DXGI_FORMAT_R32G8X24_TYPELESS : DXGI_FORMAT_R24G8_TYPELESS;
+        d.SampleDesc.Count = 1;
+        d.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+        REQUIRE(SUCCEEDED(dev->CreateTexture2D(&d, nullptr, &t.tex)));
+        D3D11_DEPTH_STENCIL_VIEW_DESC dd{};
+        dd.Format = floatStencil ? DXGI_FORMAT_D32_FLOAT_S8X24_UINT : DXGI_FORMAT_D24_UNORM_S8_UINT;
+        dd.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+        REQUIRE(SUCCEEDED(dev->CreateDepthStencilView(t.tex.Get(), &dd, &t.dsv)));
+        D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+        sd.Format = floatStencil ? DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS : DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+        sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        sd.Texture2D.MipLevels = 1;
+        REQUIRE(SUCCEEDED(dev->CreateShaderResourceView(t.tex.Get(), &sd, &t.srv)));
+        return t;
+    }
+
+    std::vector<std::uint32_t> ReadTexels32(ID3D11Device* dev, ID3D11DeviceContext* ctx, ID3D11Texture2D* tex)
+    {
+        D3D11_TEXTURE2D_DESC d{};
+        tex->GetDesc(&d);
+        d.BindFlags = 0;
+        d.Usage = D3D11_USAGE_STAGING;
+        d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ComPtr<ID3D11Texture2D> staging;
+        REQUIRE(SUCCEEDED(dev->CreateTexture2D(&d, nullptr, &staging)));
+        ctx->CopyResource(staging.Get(), tex);
+        D3D11_MAPPED_SUBRESOURCE m{};
+        REQUIRE(SUCCEEDED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m)));
+        const UINT bpp = (d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT || d.Format == DXGI_FORMAT_R32G8X24_TYPELESS) ? 8u : 4u;
+        std::vector<std::uint32_t> out(static_cast<std::size_t>(d.Width) * d.Height * (bpp / 4u));
+        for (UINT y = 0; y < d.Height; ++y) {
+            std::memcpy(out.data() + static_cast<std::size_t>(y) * d.Width * (bpp / 4u), static_cast<const std::uint8_t*>(m.pData) + y * m.RowPitch,
+                static_cast<std::size_t>(d.Width) * bpp);
+        }
+        ctx->Unmap(staging.Get(), 0);
+        return out;
+    }
+
+    float HalfAt(const std::vector<std::uint32_t>& rgba16, std::size_t pixel, int channel)
+    {
+        const std::uint32_t word = rgba16[pixel * 2u + static_cast<std::size_t>(channel / 2)];
+        const auto h = static_cast<PackedVector::HALF>((channel & 1) ? (word >> 16) : (word & 0xFFFFu));
+        return PackedVector::XMConvertHalfToFloat(h);
+    }
+
+    void CheckNearFog(ID3D11Device* dev, ID3D11DeviceContext* ctx, D3D11NaniteRenderer& renderer, ExternalRenderParams p)
+    {
+        // Odd dimensions exercise partial tiles. Alternate solid backdrop columns
+        // with tiles that each contain exactly one clear native depth sample.
+        constexpr UINT w = 329, h = 187, d24 = 0xffffffu;
+        auto color = MakeColorTarget(dev, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        auto depth = MakeDepthTarget(dev, w, h);
+        auto post = MakeDepthTarget(dev, w, h);
+        p.rtWidth = w;
+        p.rtHeight = h;
+        p.viewport = {0, 0, float(w), float(h), 0, 1};
+        p.enableHiZ = p.sceneDepthHiZ = false;
+        p.repairWaterHorizon = true;
+        p.mainRTV = color.rtv.Get();
+        p.normalRTV = p.motionRTV = nullptr;
+        p.skyrimDSV = depth.dsv.Get();
+        p.skyrimDepthSRV = depth.srv.Get();
+        p.postZCopyDSV = post.dsv.Get();
+        p.fogNear = p.fogFar = 0.f;
+
+        SimImagePass image(dev, w, h);
+        auto& fog = image.fog;
+        auto& curve = fog.constants.curve;
+        const UINT soil = UINT((curve.z - curve.w / 1000.f) * d24);
+        constexpr float tint[4]{0.9f, 0.1f, 0.8f, 0.375f};
+        const auto skyTile = [](UINT column) { return column % 5u == 2u; };
+        std::vector<UINT> old(w * h, soil | (39u << 24));
+        for (UINT y = 0; y < h; y += 8)
+            for (UINT x = 0; x < w; x += 8)
+                if (skyTile(x / 8))
+                    old[y * w + x] |= d24;
+        D3D11_TEXTURE2D_DESC desc{};
+        depth.tex->GetDesc(&desc);
+        desc.BindFlags = 0;
+        D3D11_SUBRESOURCE_DATA seed{old.data(), w * 4, 0};
+        ComPtr<ID3D11Texture2D> initial;
+        REQUIRE(SUCCEEDED(dev->CreateTexture2D(&desc, &seed, &initial)));
+
+        std::vector<UINT> z;
+        auto run = [&](bool active, bool packed, bool exterior) {
+            ctx->ClearState();
+            ctx->CopyResource(depth.tex.Get(), initial.Get());
+            ctx->CopyResource(post.tex.Get(), initial.Get());
+            ctx->ClearRenderTargetView(color.rtv.Get(), tint);
+            p.blendNearFog = active;
+            REQUIRE(renderer.RenderIntoExternalTargets(p));
+            ctx->ClearState();
+            const auto before = ReadTexels32(dev, ctx, depth.tex.Get());
+            if (z.empty()) z = before;
+            REQUIRE(z == before);
+            image.Prepare(ctx, ReadTexels32(dev, ctx, color.tex.Get()));
+            const float normal[4]{.5f, .5f, 0, 0};
+            ctx->ClearRenderTargetView(image.inputs[2].rtv.Get(), normal);
+            fog.constants.sunViewAmount = {0, 0, 1, exterior ? 1.f : 0.f};
+            REQUIRE(renderer.CaptureBeforeFog(color.rtv.Get(), packed ? color.srv.Get() : nullptr));
+            REQUIRE(renderer.HasFogMask() == packed);
+            ctx->ClearRenderTargetView(color.rtv.Get(), tint);
+            REQUIRE(renderer.RepairWaterHorizon(color.rtv.Get(), depth.dsv.Get(), p.viewport, post.srv.Get(), &fog));
+            CHECK_FALSE(renderer.RepairWaterHorizon(color.rtv.Get(), depth.dsv.Get(), p.viewport, post.srv.Get(), &fog));
+            REQUIRE(z == ReadTexels32(dev, ctx, depth.tex.Get()));
+            REQUIRE(z == ReadTexels32(dev, ctx, post.tex.Get()));
+            return ReadTexels32(dev, ctx, color.tex.Get());
+        };
+        const auto full = run(false, true, true);
+        const auto mixed = run(true, true, true);
+        CHECK(mixed == run(true, false, true));
+        CHECK(full == run(false, true, true)); // no reuse across frames
+        const auto fallback = run(false, false, false);
+        CHECK(fallback == run(true, true, false));
+
+        UINT partial = 0, nearby = 0, sky = 0, errors = 0;
+        for (UINT i = 0; i < w * h; ++i) {
+            const auto gap = [&](int tile) {
+                return skyTile(UINT(std::clamp(tile, 0, int((w - 1) / 8)))) ? 0.f : 1.f - float(soil) / d24;
+            };
+            const float x = (float(i % w) + .5f) / 8.f - .5f;
+            const int left = int(std::floor(x));
+            const float background = curve.z - 1.f + std::lerp(gap(left), gap(left + 1), x - float(left));
+            const float ratio = background / (curve.z - float(z[i] & d24) / d24);
+            const float t = std::clamp(2.f * ratio - 1.f, 0.f, 1.f);
+            const float native = t * t * (3.f - 2.f * t);
+            if (z[i] != old[i]) {
+                partial += native > .05f && native < .95f;
+                nearby += native > .6f;
+                sky += native == 0.f;
+            }
+            for (int ch = 0; ch < 3; ++ch) {
+                const float expected = std::lerp(HalfAt(full, i, ch), tint[ch], native);
+                errors += !(std::abs(HalfAt(mixed, i, ch) - expected) < .002f);
+            }
+            errors += HalfAt(mixed, i, 3) != tint[3];
+        }
+        CHECK(partial > 100);
+        CHECK(nearby > 100);
+        CHECK(sky > 100);
+        CHECK(errors == 0);
+    }
+}
+
+TEST_CASE("TREE crowns shade ambient and rotated sunlight before exterior fog repair", "[stage1][gpu][foliage][external]")
+{
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
+    UINT flags = D3D11_CREATE_DEVICE_DEBUG;
+    if (FAILED(CreateStandaloneDevice(flags, &dev, &ctx))) SKIP("No D3D11 adapter");
+    constexpr UINT w = 512, h = 256;
+    auto color = MakeColorTarget(dev.Get(), w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    auto depth = MakeDepthTarget(dev.Get(), w, h);
+    auto post = MakeDepthTarget(dev.Get(), w, h);
+    D3D11NaniteRenderer renderer;
+    RendererConfig cfg;
+    cfg.width = w;
+    cfg.height = h;
+    std::string err;
+    REQUIRE(renderer.InitializeExternal(dev.Get(), ctx.Get(), cfg, StandaloneShaders(SNAN_SHADER_DIR), &err));
+
+    // Three +Z leaf cards, opaque bark, and alpha-tested non-foliage bark, shared by STAT and TREE placements.
+    SnanAsset asset;
+    asset.materials.emplace_back().flags = kMaterialFlagAlphaTest | kMaterialFlagDoubleSided | kMaterialFlagFoliage;
+    asset.materials.emplace_back();
+    asset.materials.emplace_back().flags = kMaterialFlagAlphaTest | kMaterialFlagDoubleSided;
+    auto& group = asset.groups.emplace_back();
+    group.clusterCount = 16;
+    group.error = 1.e20f;
+    SnanGpuCluster c{};
+    group.radius = c.radius = 400.f;
+    c.refinedGroup = -1;
+    c.packedCone = 0x7f000000u;
+    c.packedMeta = PackClusterMeta(0, 0, kClusterFlagAlphaTest | kClusterFlagDoubleSided | kClusterFlagFoliage);
+    c.packedCounts = PackClusterCounts(9, 126);
+    c.aabbMin[0] = -288; c.aabbMax[0] = 288;
+    c.aabbMin[1] = -16;  c.aabbMax[1] = 16;
+    c.aabbMin[2] = -256; c.aabbMax[2] = 256;
+    asset.clusters.assign(group.clusterCount, c);
+    // The opaque and alpha-tested bark use the same triangle indices as the first leaf, inside the crown.
+    auto& bark = asset.clusters.emplace_back(c);
+    ++group.clusterCount;
+    bark.vertexOffset = 9;
+    bark.packedCounts = PackClusterCounts(3, 1);
+    bark.packedMeta = PackClusterMeta(1, 0, 0);
+    auto& atBark = asset.clusters.emplace_back(c);
+    ++group.clusterCount;
+    atBark.vertexOffset = 12;
+    atBark.packedCounts = PackClusterCounts(3, 1);
+    atBark.packedMeta = PackClusterMeta(2, 0, kClusterFlagAlphaTest | kClusterFlagDoubleSided);
+    for (auto center : {XMFLOAT2{-256, 192}, XMFLOAT2{0, -128}, XMFLOAT2{256, 192}, XMFLOAT2{0, 0}, XMFLOAT2{0, 128}}) {
+        for (auto offset : {XMFLOAT2{-32, -32}, XMFLOAT2{32, -32}, XMFLOAT2{0, 32}}) {
+            auto& v = asset.vertices.emplace_back();
+            v.pos[0] = center.x + offset.x;
+            v.pos[2] = center.y + offset.y;
+            v.uvHalf = PackHalf2(offset.x / 8.f, offset.y / 8.f);
+            v.colorRgba8 = 0xffffffffu;
+        }
+    }
+    for (int i = 0; i < 42; ++i)
+        asset.packedTriangles.insert(asset.packedTriangles.end(), {0x020100u, 0x050403u, 0x080706u});
+    // Only mip zero contains blue. At unit scale each pixel spans two texels.
+    pipeline::SnanTextureAtlas atlas;
+    atlas.sliceSize = 4;
+    atlas.kind = pipeline::AtlasKind::Diffuse;
+    atlas.paths = {"", "textures\\leaf.dds"};
+    constexpr UINT sliceBytes = (16 + 4 + 1) * 4;
+    atlas.pixels.assign(2 * sliceBytes, 255);
+    for (UINT i = sliceBytes + 16 * 4 + 2; i < atlas.pixels.size(); i += 4) atlas.pixels[i] = 0;
+    const auto views = atlas.UploadToD3D11TextureArrays(dev.Get());
+    renderer.SetDiffuseAtlas(views[0].Get());
+    renderer.AddAsset(std::move(asset), std::array{1u, 0u, 0u});
+    renderer.AddInstance(0, MakeInstanceTransform(-704, 0, 0, 0, 1));
+    renderer.AddInstance(0, MakeInstanceTransform(0, 0, 0, 0, 1), kInvalidCell, {}, 0, true);
+    renderer.AddInstance(0, MakeInstanceTransform(704, 0, 0, XM_PI, .5f), kInvalidCell, {}, 0, true);
+    REQUIRE(renderer.CommitScene(&err));
+
+    ExternalRenderParams p;
+    p.rtWidth = w;
+    p.rtHeight = h;
+    p.viewport = {0, 0, float(w), float(h), 0, 1};
+    const auto view = XMMatrixLookToRH(XMVectorZero(), XMVectorSet(0, 1, 0, 0), XMVectorSet(0, 0, 1, 0));
+    p.view = Store(view);
+    // Keep the same four world units per pixel while varying the angle to the sun.
+    const auto setCamera = [&](float zoom) {
+        p.projY = zoom;
+        const auto proj = XMMatrixPerspectiveFovRH(2.f * std::atan(1.f / zoom), 2.f, p.zNear, 353840.f);
+        p.cameraWorldPos = p.posAdjust = p.prevPosAdjust = {0, -512.f * zoom, 0};
+        p.viewProj = p.viewProjUnjittered = p.prevViewProj = p.prevViewProjUnjittered = Store(view * proj);
+    };
+    p.mainRTV = color.rtv.Get();
+    p.skyrimDSV = depth.dsv.Get();
+    p.skyrimDepthSRV = depth.srv.Get();
+    p.postZCopyDSV = post.dsv.Get();
+    p.repairWaterHorizon = true;
+    p.enableHiZ = false;
+    p.sunDir = {.8f, 0, .6f};
+    p.sunColor = {1, 0, 1}; // Red isolates direct sun, green isolates ambient.
+    p.skyAmbient = p.groundAmbient = {0, .14f, 0};
+    auto draw = [&] {
+        const float black[4]{};
+        ctx->ClearRenderTargetView(color.rtv.Get(), black);
+        for (auto* target : {&depth, &post})
+            ctx->ClearDepthStencilView(target->dsv.Get(), D3D11_CLEAR_DEPTH, 1.f, 0);
+        REQUIRE(renderer.RenderIntoExternalTargets(p));
+        return ReadTexels32(dev.Get(), ctx.Get(), color.tex.Get());
+    };
+    // Narrow the view to isolate crown rotation from forward scattering.
+    // A half turn swaps the local cards. The right edge still faces the sun.
+    setCamera(4.f);
+    const auto lit = draw();
+    for (UINT pixel : {80 * w + 16, 160 * w + 80, 80 * w + 144}) {
+        CHECK(std::abs(HalfAt(lit, pixel, 0) - .6f) < .001f);
+        CHECK(std::abs(HalfAt(lit, pixel, 1) - .14f) < .001f);
+    }
+    const auto checkTree = [&](UINT left, UINT inner, UINT right) {
+        CHECK(HalfAt(lit, right, 0) > HalfAt(lit, left, 0) + .2f);
+        CHECK(HalfAt(lit, right, 0) > HalfAt(lit, inner, 0) + .3f);
+        CHECK(HalfAt(lit, left, 1) > HalfAt(lit, inner, 1) + .03f);
+        CHECK(std::abs(HalfAt(lit, left, 1) - HalfAt(lit, right, 1)) < .002f);
+    };
+    constexpr UINT core = 160 * w + 256;
+    checkTree(80 * w + 192, core, 80 * w + 320);
+    checkTree(104 * w + 400, 144 * w + 432, 104 * w + 464);
+    CHECK(std::abs(HalfAt(lit, 80 * w + 192, 0) - HalfAt(lit, 104 * w + 400, 0)) < .005f);
+
+    // Both placements carry the same packed crown data. Only TREE bark (opaque and alpha-tested) loses sun and sky.
+    constexpr UINT statBark = 128 * w + 80, treeBark = 128 * w + 256;
+    constexpr UINT statAtBark = 96 * w + 80, treeAtBark = 96 * w + 256;
+    for (auto [sPix, tPix] : {std::pair{statBark, treeBark}, std::pair{statAtBark, treeAtBark}}) {
+        CHECK(std::abs(HalfAt(lit, sPix, 0) - .6f) < .001f);
+        CHECK(std::abs(HalfAt(lit, sPix, 1) - .14f) < .001f);
+        CHECK(HalfAt(lit, tPix, 0) > .03f);
+        CHECK(HalfAt(lit, tPix, 0) < HalfAt(lit, sPix, 0) * .5f);
+        CHECK(HalfAt(lit, tPix, 1) > .04f);
+        CHECK(HalfAt(lit, tPix, 1) < HalfAt(lit, sPix, 1) * .75f);
+    }
+
+    // Default needles blend mips 0 and 1. Finer needles reach mip 0 and STATs stay at mip 1.
+    constexpr UINT rim = 80 * w + 320, stat = 80 * w + 144;
+    const float mipZero = 1.f - std::log2(2.f * .55f);
+    CHECK(std::abs(HalfAt(lit, rim, 2) - HalfAt(lit, rim, 0) * mipZero) < .03f);
+    p.nativeDetail = true;
+    const auto nearLeaves = draw();
+    // Face-on coverage stays at the established mip even inside the ring.
+    CHECK(HalfAt(nearLeaves, rim, 2) == HalfAt(lit, rim, 2));
+    CHECK(HalfAt(nearLeaves, stat, 2) == 0.f);
+    p.nativeDetail = false;
+    p.finerNeedles = true;
+    const auto fine = draw();
+    CHECK(std::abs(HalfAt(fine, rim, 2) - HalfAt(lit, rim, 0)) < .01f);
+    CHECK(HalfAt(lit, stat, 2) == 0.f);
+    CHECK(HalfAt(fine, stat, 2) == 0.f);
+
+    // In the original wide view the rotated tree lies closer to the sun direction.
+    setCamera(1.f);
+    p.finerNeedles = false;
+    const auto wide = draw();
+    CHECK(HalfAt(wide, 104 * w + 400, 0) > HalfAt(wide, 80 * w + 192, 0) + .02f);
+
+    // No sun or distance fog. Check the bounded sky fill on a dark green leaf
+    // after the native R11G11B10 truncation and the repair's neutral gain.
+    p.sunColor = {};
+    const auto shadow = draw();
+    REQUIRE(HalfAt(shadow, core, 1) > .05f);
+    CHECK(HalfAt(shadow, core, 1) + .03f < HalfAt(shadow, rim, 1));
+    SimImagePass image(dev.Get(), w, h);
+    image.Prepare(ctx.Get(), shadow);
+    const float normal[4]{.5f, .5f, 0, 0};
+    ctx->ClearRenderTargetView(image.inputs[2].rtv.Get(), normal);
+    image.fog.constants.nearColorDistance.w = 600.f;
+    image.fog.constants.sunViewAmount = {0, 0, 1, 1};
+    REQUIRE(renderer.CaptureBeforeFog(color.rtv.Get(), color.srv.Get()));
+    ctx->ClearRenderTargetView(color.rtv.Get(), normal);
+    REQUIRE(renderer.RepairWaterHorizon(color.rtv.Get(), depth.dsv.Get(), p.viewport, post.srv.Get(), &image.fog));
+    const auto repaired = ReadTexels32(dev.Get(), ctx.Get(), color.tex.Get());
+    const auto bits = PackedVector::XMConvertFloatToHalf(HalfAt(shadow, core, 1));
+    const float source = PackedVector::XMConvertHalfToFloat(static_cast<PackedVector::HALF>(bits & 0x7ff0u));
+    const float expected = (source + .12f * image.fog.constants.farColorDistance.y * source / .7f) / 1.2f;
+    CHECK(std::abs(HalfAt(repaired, core, 1) - expected) < .0002f);
+    CHECK(HalfAt(repaired, core, 0) == 0.f);
+    CHECK(HalfAt(repaired, core, 2) == 0.f);
+
+    // Identical green albedo at every mip. With the sun below the +Z cards and
+    // no ambient, transmission must enrich green beyond the albedo's 3:1 ratio.
+    for (UINT i = sliceBytes; i < atlas.pixels.size(); i += 4)
+        atlas.pixels[i] = atlas.pixels[i + 2] = 85;
+    const auto green = atlas.UploadToD3D11TextureArrays(dev.Get());
+    renderer.SetDiffuseAtlas(green[0].Get());
+    p.sunDir = {0, 0, -1};
+    p.sunColor = {1, 1, 1};
+    p.skyAmbient = p.groundAmbient = {};
+    const auto backlit = draw();
+    for (int ch = 0; ch < 3; ++ch) {
+        CHECK(HalfAt(backlit, stat, ch) == 0.f);
+        CHECK(HalfAt(backlit, treeAtBark, ch) == 0.f);
+    }
+    CHECK(HalfAt(backlit, rim, 1) > .1f);
+    // Isolate the sky-fill correction on back-facing branches. The sun
+    // has no green component, so transmission cannot affect this channel.
+    p.sunColor = {1, 0, 0};
+    p.skyAmbient = p.groundAmbient = {0, .5f, 0};
+    const auto filled = draw();
+    p.nativeDetail = true;
+    const auto covered = draw();
+    CHECK(HalfAt(covered, core, 1) < HalfAt(filled, core, 1) - .01f);
+    CHECK(HalfAt(covered, stat, 1) == HalfAt(filled, stat, 1));
+    // The rim triangle interpolates a small amount of cover from its
+    // inner vertex. Allow <0.4% movement here, well below the core change.
+    CHECK(std::abs(HalfAt(covered, rim, 1) - HalfAt(filled, rim, 1)) < .002f);
+    for (int ch : {0, 2}) {
+        CHECK(HalfAt(backlit, rim, ch) > 0.f);
+        CHECK(HalfAt(backlit, rim, 1) > 3.5f * HalfAt(backlit, rim, ch));
+    }
+    if (flags) CHECK(renderer.DrainDebugMessages().empty());
+}
+
+TEST_CASE("Directional snow respects the static's maximum projection angle", "[materials][snow]")
+{
+    constexpr auto slice = pipeline::kMaxAtlasSlices - 1;
+    const auto bias = [](XMFLOAT2 p) { return static_cast<std::uint32_t>(p.x) & 4095u; };
+    const auto unrestricted = EncodeSnowProjection({}, true, slice);
+    const auto heavy = EncodeSnowProjection({}, false, slice);
+    CHECK(unrestricted.y < 0.f);
+    CHECK(heavy.y == -unrestricted.y);
+    REQUIRE(bias(unrestricted) == 1536u);
+    REQUIRE(bias(EncodeSnowProjection({}, false, slice)) == 1280u);
+    for (const auto degrees : {90.f, 120.f, 180.f}) {
+        const auto p = EncodeSnowProjection({}, true, slice, degrees);
+        CHECK(p.x == unrestricted.x);
+        CHECK(p.y == unrestricted.y);
+    }
+    const auto restricted = EncodeSnowProjection({}, true, slice, 55.f);
+    CHECK(bias(restricted) == 1830u);
+    CHECK((static_cast<std::uint32_t>(restricted.x) >> 12) == slice);
+    CHECK(restricted.y == unrestricted.y);
+    CHECK(bias(EncodeSnowProjection({}, true, slice, 60.f)) == 1792u);
+    CHECK(bias(EncodeSnowProjection({}, false, slice, 60.f)) == 1664u);
+    CHECK(bias(EncodeSnowProjection({1.f, -1.f, 1.f}, false, 0, 60.f)) == 1024u);
+    CHECK(bias(EncodeSnowProjection({1.f, 1.f, 1.f}, true, 0, 45.f)) == 2304u);
+    for (const auto degrees : {-1.f, 0.f, 181.f, std::numeric_limits<float>::quiet_NaN()}) {
+        const auto p = EncodeSnowProjection({}, true, slice, degrees);
+        CHECK(p.x == 0.f);
+        CHECK(p.y == 0.f);
+    }
+    CHECK(EncodeSnowProjection({}, true, slice + 1, 55.f).y == 0.f);
+    CHECK(EncodeSnowProjection({-1.f, 1.f, 1.f}, true, 0, 55.f).y == 0.f);
+}
+
+TEST_CASE("Two-sided normals, normal atlas and per-instance snow survive draw bucketing", "[gpu][materials][snow]")
+{
+    auto r = MakeRenderer(480, 320);
+    // A heightfield viewed from above has only front faces. Enabling back faces cannot
+    // expose additional triangles as it could on an irregular closed rock.
+    Scene scene;
+    scene.assets.push_back(GenerateProceduralAsset(ProceduralShape::TerrainTile, 1));
+    scene.instances.push_back({0, Store(XMMatrixIdentity()), 0});
+    scene.cameraPosition = { 0.f, 0.f, 6500.f };
+    auto& asset = scene.assets.at(0);
+    REQUIRE_FALSE(asset.materials.empty());
+    for (auto& m : asset.materials) {
+        m.flags = 0;
+        m.normalPath = "test/rock_n.dds";
+    }
+    RenderSettings settings;
+    settings.enableHiZ = false;
+    settings.debugMode = DebugMode::Normals;
+    std::string error;
+    std::uint32_t lastTriangles = 0;
+    const auto capture = [&] {
+        const auto stats = RenderAndRead(*r, CameraFromScene(scene), settings);
+        REQUIRE(stats.VisibleTriangles() > 0);
+        lastTriangles = stats.VisibleTriangles();
+        REQUIRE(stats.OverflowFlags() == 0);
+        std::vector<std::uint32_t> pixels;
+        REQUIRE(r->ReadbackColorRgba8(pixels));
+        return pixels;
+    };
+    REQUIRE(UploadScene(*r, scene, &error));
+    const auto single = capture();
+    for (auto& m : asset.materials) m.flags |= kMaterialFlagDoubleSided;
+    REQUIRE(UploadScene(*r, scene, &error));
+    const auto twoSided = capture();
+    CHECK(ImageMismatch(single, twoSided) < 0.001);
+
+    pipeline::SnanTextureAtlas atlas;
+    atlas.sliceSize = 1;
+    atlas.kind = pipeline::AtlasKind::Normal;
+    atlas.paths = { "", "textures\\test\\rock_n.dds" };
+    atlas.pixels = { 128, 128, 255, 255, 225, 128, 210, 255 };
+    {
+        auto& m = asset.materials.front();
+        const auto previous = m.flags;
+        m.flags = kMaterialFlagAlphaTest | kMaterialFlagEmissive;
+        ResolveNormalAtlas(scene, atlas);
+        CHECK(scene.assetNormalSlices[0][0] == 1u);
+        for (auto excluded : { kMaterialFlagDoubleSided, kMaterialFlagFoliage, kMaterialFlagAlphaBlend }) {
+            m.flags = kMaterialFlagAlphaTest | excluded;
+            ResolveNormalAtlas(scene, atlas);
+            CHECK(scene.assetNormalSlices[0][0] == 0u);
+        }
+        m.flags = kMaterialFlagAlphaTest | kMaterialFlagDoubleSided | kMaterialFlagFoliage;
+        ResolveNormalAtlas(scene, atlas);
+        CHECK(scene.assetNormalSlices[0][0] == 1u);
+        m.flags |= kMaterialFlagAlphaBlend;
+        ResolveNormalAtlas(scene, atlas);
+        CHECK(scene.assetNormalSlices[0][0] == 0u);
+        m.flags = previous;
+    }
+    ResolveNormalAtlas(scene, atlas);
+    REQUIRE(scene.normalMaterials == asset.materials.size());
+    REQUIRE(UploadScene(*r, scene, &error));
+    CHECK(ImageMismatch(twoSided, capture()) == 0.0); // no SRV
+    const auto views = atlas.UploadToD3D11TextureArrays(r->Device());
+    r->SetNormalAtlas(views[0].Get());
+    CHECK(ImageMismatch(twoSided, capture()) > 0.01);
+    r->SetMaterialDetail(false, true);
+    CHECK(ImageMismatch(twoSided, capture()) == 0.0);
+
+    settings.debugMode = DebugMode::Lit;
+    const auto bare = capture();
+    scene.instances[0].snow = EncodeSnowProjection({}, false, 0);
+    REQUIRE(UploadScene(*r, scene, &error));
+    CHECK(ImageMismatch(bare, capture()) > 0.005);
+    r->SetMaterialDetail(false, false);
+    CHECK(ImageMismatch(bare, capture()) == 0.0);
+
+    // A white projected-noise texture at unit scale should eliminate snow even on flat surfaces.
+    // Replacing it with black restores full coverage without changing the material or mesh.
+    scene.instances[0].snow = EncodeSnowProjection({1.f, 0.25f, 50.f}, true, 1);
+    REQUIRE(UploadScene(*r, scene, &error));
+    r->SetMaterialDetail(false, true);
+    atlas.kind = pipeline::AtlasKind::Diffuse;
+    atlas.paths[1] = world::projectedNoisePath;
+    atlas.pixels.assign(8, 255);
+    const auto white = atlas.UploadToD3D11TextureArrays(r->Device());
+    r->SetDiffuseAtlas(white[0].Get());
+    CHECK(ImageMismatch(bare, capture()) == 0.0);
+    atlas.pixels[4] = 0;
+    const auto black = atlas.UploadToD3D11TextureArrays(r->Device());
+    r->SetDiffuseAtlas(black[0].Get());
+    const auto snow = capture();
+    CHECK(ImageMismatch(bare, snow) > 0.005);
+
+    r->SetMaterialDetail(false, true, 0, 0.0f);
+    CHECK(ImageMismatch(bare, capture(), 0) == 0.0);
+    r->SetMaterialDetail(false, true, 0, 0.35f);
+    const auto dusting = capture();
+    CHECK(ImageMismatch(bare, dusting) > 0.005);
+    CHECK(ImageMismatch(snow, dusting) > 0.005);
+    // Preserve every uncovered channel and blend between the endpoints
+    // even when a brighter base texture would make the snow darker.
+    REQUIRE(dusting.size() == snow.size());
+    REQUIRE(dusting.size() == bare.size());
+    unsigned outside = 0;
+    for (std::size_t i = 0; i < snow.size(); ++i) {
+        for (unsigned shift : {0u, 8u, 16u}) {
+            const auto a = (bare[i] >> shift) & 255u;
+            const auto b = (snow[i] >> shift) & 255u;
+            const auto v = (dusting[i] >> shift) & 255u;
+            outside += v + 1 < std::min(a, b) || v > std::max(a, b) + 1;
+        }
+    }
+    CHECK(outside == 0);
+    // Two materials can have the same final slope bias but different
+    // amounts of snow. Keep that distinction through upload and draw.
+    const auto light = scene.instances[0].snow;
+    scene.instances[0].snow = EncodeSnowProjection({1.f, 0.50f, 50.f}, false, 1);
+    CHECK(scene.instances[0].snow.x == light.x);
+    REQUIRE(UploadScene(*r, scene, &error));
+    const auto heavy = capture();
+    CHECK(ImageMismatch(heavy, dusting) > 0.005);
+    r->SetMaterialDetail(false, true);
+    CHECK(ImageMismatch(snow, capture(), 0) == 0.0);
+    scene.instances[0].snow = light;
+    REQUIRE(UploadScene(*r, scene, &error));
+    r->SetMaterialDetail(false, true, 0, 0.35f * 1.65f);
+    CHECK(ImageMismatch(heavy, capture(), 1) == 0.0);
+    r->SetMaterialDetail(false, true);
+    CHECK(ImageMismatch(snow, capture(), 0) == 0.0);
+
+    // Zero vertex alpha masks snow only when the source explicitly uses it.
+    // The underlying opaque surface must remain visible in every case.
+    for (auto& v : asset.vertices) v.colorRgba8 &= 0x00ffffffu;
+    REQUIRE(UploadScene(*r, scene, &error));
+    CHECK(ImageMismatch(snow, capture()) == 0.0);
+    for (auto& m : asset.materials) m.flags |= kMaterialFlagProjectionAlpha | kMaterialFlagVertexColor;
+    REQUIRE(UploadScene(*r, scene, &error));
+    CHECK(ImageMismatch(bare, capture()) == 0.0);
+    for (auto& v : asset.vertices) v.colorRgba8 |= 0xff000000u;
+    REQUIRE(UploadScene(*r, scene, &error));
+    CHECK(ImageMismatch(snow, capture()) == 0.0);
+
+    // Compare each cut with its own bare and fully covered endpoints. Changes in
+    // tessellation or lighting alone must not count as changes in the mask.
+    std::vector<int> previous;
+    std::uint32_t fineTriangles = 0;
+    for (float threshold : {0.1f, 8.f}) {
+        settings.errorThresholdPx = threshold;
+        for (auto& v : asset.vertices) v.colorRgba8 |= 0xff000000u;
+        REQUIRE(UploadScene(*r, scene, &error));
+        const auto full = capture();
+        r->SetMaterialDetail(false, false);
+        const auto off = capture();
+        r->SetMaterialDetail(false, true);
+        // A continuous ramp in world X, including the shared vertices of coarse clusters.
+        for (auto& v : asset.vertices) {
+            const float t = std::clamp(0.5f + v.pos[0] / 8192.f, 0.f, 1.f);
+            const auto alpha = static_cast<std::uint32_t>(std::round(t * 255.f));
+            v.colorRgba8 = (v.colorRgba8 & 0xffffffu) | (alpha << 24);
+        }
+        REQUIRE(UploadScene(*r, scene, &error));
+        const auto ramp = capture();
+        REQUIRE(full.size() == 480u * 320u);
+        REQUIRE(off.size() == full.size());
+        REQUIRE(ramp.size() == full.size());
+        const auto triangles = lastTriangles;
+        if (previous.empty()) fineTriangles = triangles;
+        else CHECK(triangles < fineTriangles);
+        std::vector<int> mask(full.size(), -1);
+        int inverted = 0;
+        int bareCount = 0, blendCount = 0, covered = 0, compared = 0, changed = 0;
+        for (std::size_t i = 0; i < full.size(); ++i) {
+            const int a = off[i] & 255, b = full[i] & 255, c = ramp[i] & 255;
+            if (std::abs(a - b) < 12) continue;
+            if (std::abs(c - a) <= 2) { mask[i] = 0; ++bareCount; }
+            else if (std::abs(c - b) <= 2) { mask[i] = 2; ++covered; }
+            else { mask[i] = 1; ++blendCount; }
+            // The right-handed, top-down camera puts east on the right.
+            const auto x = i % 480;
+            inverted += (x < 150 && mask[i] == 2) || (x >= 330 && mask[i] == 0);
+            if (!previous.empty() && previous[i] != -1) {
+                ++compared;
+                changed += previous[i] != mask[i];
+            }
+        }
+        CAPTURE(threshold, triangles, bareCount, blendCount, covered, compared, changed);
+        CHECK(inverted == 0);
+        CHECK(bareCount > 1000);
+        CHECK(covered > 1000);
+        CHECK(blendCount > 1000);
+        if (!previous.empty()) {
+            REQUIRE(compared > 5000);
+            CHECK(100 * changed < 3 * compared);
+        }
+        previous = std::move(mask);
+    }
+}
+
+TEST_CASE("Terrain lighting updates on a worker and hides stale masks after a time jump", "[stage2][gpu][external][terrain]")
+{
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
+    UINT flags = D3D11_CREATE_DEVICE_DEBUG;
+    if (FAILED(CreateStandaloneDevice(flags, dev.GetAddressOf(), ctx.GetAddressOf()))) {
+        SKIP("No hardware D3D11 adapter available");
+    }
+    world::TerrainHeightfield ridge{-512, -256, 5, 3, std::vector<std::uint16_t>(15, 32768)};
+    for (int i : {4, 9, 14}) ridge.samples[i] = 36000;
+    TerrainLighting lighting(std::move(ridge), false);
+    const XMFLOAT3 east{.8f, 0, .6f}, west{-.8f, 0, .6f};
+    auto waitForMask = [&](XMFLOAT3 direction) {
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        TerrainLighting::Binding b{};
+        do {
+            b = lighting.Prepare(dev.Get(), direction);
+            if (b.current) break;
+            std::this_thread::yield();
+        } while (std::chrono::steady_clock::now() < limit);
+        REQUIRE(b.current != nullptr);
+        CHECK(b.previous == b.current);
+        CHECK(b.blend == 1.f);
+        CHECK(std::abs(b.scaleBias.z - .5f) < 1e-6f);
+        CHECK(std::abs(b.scaleBias.w - .5f) < 1e-6f);
+        return ComPtr<ID3D11ShaderResourceView>(b.current);
+    };
+    const auto first = waitForMask(east);
+    CHECK(lighting.Prepare(dev.Get(), east).current == first.Get());
+    CHECK_FALSE(lighting.Prepare(dev.Get(), west).current);
+    const auto second = waitForMask(west);
+    CHECK(second.Get() != first.Get());
+    CHECK_FALSE(lighting.Prepare(dev.Get(), {.8f, 0, -.6f}).current);
+    CHECK_FALSE(lighting.Prepare(dev.Get(), {0, 0, 1}).current);
+    CHECK_FALSE(lighting.Prepare(nullptr, east).current);
+}
+
+TEST_CASE("Prewarm requires new GPU and streaming evidence after the latest change", "[streaming][prewarm]")
+{
+    PrewarmProgress w;
+    GeometryStreamingStats s;
+    s.enabled = s.diskBacked = true;
+    GpuFrameStats gpu;
+    w.Begin(0);
+    for (unsigned i = 0; i < 12; ++i)
+        w.Observe(i, s, gpu);
+    CHECK_FALSE(w.Ready());
+    CHECK_FALSE(w.failed);
+    gpu.valid = true;
+    s.feedbackReadbacks = 2;
+    // Feedback from frame 0 is valid, multiple completions in one poll count once.
+    for (unsigned i = 0; i < 12; ++i)
+        w.Observe(i, s, gpu);
+    CHECK(w.quietBatches == 1u);
+    gpu.frameIndex = s.feedbackFrame = 3;
+    w.Observe(4, s, gpu);
+    REQUIRE(w.quietBatches == 2u);
+    s.streamedInThisFrame = 1;
+    w.Observe(5, s, gpu);
+    s.streamedInThisFrame = 0;
+    gpu.frameIndex = s.feedbackFrame = 4;
+    w.Observe(6, s, gpu);
+    CHECK(w.quietBatches == 0u);
+    s.diskPayloadsReady = 37; // stale read-ahead need not be used
+    for (std::uint64_t i = 5; i < 5 + kQueryRingSize; ++i) {
+        CHECK_FALSE(w.Ready());
+        gpu.frameIndex = s.feedbackFrame = i;
+        w.Observe(i + 1, s, gpu);
+    }
+    REQUIRE(w.Ready());
+    SECTION("read failure") { s.diskReadErrors = 1; }
+    SECTION("feedback dropped") { s.feedbackDropped = 1; }
+    SECTION("in flight") { s.diskReadsInFlight = 1; }
+    SECTION("old demand") { s.pendingRequests = 1; }
+    SECTION("oversized") { s.tooLargeThisFrame = 1; }
+    SECTION("blocked") { s.poolBlockedThisFrame = true; }
+    SECTION("evicted") { s.evictedThisFrame = 1; }
+    SECTION("overflow") { gpu.raw[kStatOverflowFlags] = 1; }
+    SECTION("GPU read failed") { gpu.valid = false; w.CheckGpu(gpu); }
+    SECTION("new epoch") { w.Begin(15); }
+    w.Observe(16, s, gpu);
+    CHECK_FALSE(w.Ready());
+}
+
+TEST_CASE("Full geometry accumulates original clusters, honors both masks and returns to adaptive",
+          "[stage2][gpu][external][photo][compact-work]")
+{
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    UINT flags = D3D11_CREATE_DEVICE_DEBUG;
+    if (FAILED(CreateStandaloneDevice(flags, &device, &context))) SKIP("No D3D11 adapter");
+    const auto scene = BuildSingleHeroFlyInScene();
+    const auto& rock = scene.assets.front();
+    UINT original = 0;
+    for (const auto& c : rock.clusters)
+        if (c.refinedGroup == -1) original += UnpackClusterTriangleCount(c.packedCounts);
+    REQUIRE(original > 1);
+    constexpr UINT w = 384, h = 192;
+    RendererConfig cfg;
+    cfg.width = w;
+    cfg.height = h;
+    cfg.visibleTriangleCapacity = original; // exactly one placement per batch
+    cfg.compactWorkBuffers = GENERATE(false, true);
+    CAPTURE(cfg.compactWorkBuffers);
+    cfg.chunkCapacity = cfg.survivorCapacity = cfg.candidateCapacity = UINT(rock.clusters.size());
+    D3D11NaniteRenderer r;
+    std::string err;
+    REQUIRE(r.InitializeExternal(device.Get(), context.Get(), cfg, StandaloneShaders(SNAN_SHADER_DIR), &err));
+    auto color = MakeColorTarget(device.Get(), w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    auto depth = MakeDepthTarget(device.Get(), w, h);
+    auto normals = MakeColorTarget(device.Get(), w, h, DXGI_FORMAT_R8G8B8A8_UNORM);
+    const auto& s = rock.boundingSphere;
+    r.AddAsset(rock);
+    r.AddInstance(0, Store(XMMatrixTranslation(-1.3f * s[3], 0, 0)), 12);
+    r.AddInstance(0, Store(XMMatrixTranslation( 1.3f * s[3], 0, 0)), 13, {}, 33);
+    const std::array visible{0u, 1u};
+    REQUIRE(r.CommitScene(&err, visible));
+    r.ReleaseSceneSourceData();
+    REQUIRE(r.FullGeometryBatches() == 2u);
+    ExternalRenderParams p;
+    p.rtWidth = w;
+    p.rtHeight = h;
+    p.viewport = {0, 0, float(w), float(h), 0, 1};
+    const auto view = XMMatrixLookToRH(XMVectorZero(), XMVectorSet(0,1,0,0), XMVectorSet(0,0,1,0));
+    const auto proj = XMMatrixPerspectiveFovRH(1.f, 2.f, 1.f, 353840.f);
+    p.cameraWorldPos = p.posAdjust = p.prevPosAdjust = {s[0], s[1] - 6 * s[3], s[2]};
+    p.view = Store(view);
+    p.viewProj = p.viewProjUnjittered = p.prevViewProj = p.prevViewProjUnjittered = Store(view * proj);
+    p.projY = XMVectorGetY(proj.r[1]);
+    p.zNear = 1;
+    p.errorThresholdPx = 24;
+    p.mainRTV = color.rtv.Get();
+    p.normalRTV = normals.rtv.Get();
+    p.skyrimDSV = depth.dsv.Get();
+    p.skyrimDepthSRV = depth.srv.Get();
+    p.sceneDepthHiZ = true;
+    auto draw = [&](bool full) {
+        const float zero[4]{};
+        context->ClearRenderTargetView(color.rtv.Get(), zero);
+        context->ClearRenderTargetView(normals.rtv.Get(), zero);
+        context->ClearDepthStencilView(depth.dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.f, 7);
+        p.fullGeometry = full;
+        REQUIRE(r.RenderIntoExternalTargets(p));
+        const auto stats = r.ReadbackLastFrameStats();
+        REQUIRE(stats.valid);
+        REQUIRE(stats.OverflowFlags() == 0);
+        return stats.VisibleTriangles();
+    };
+    const auto adaptive = draw(false);
+    REQUIRE(adaptive > 0);
+    CHECK(adaptive < 2 * original);
+    CHECK(draw(true) == 2 * original);
+    auto both = ReadTexels32(device.Get(), context.Get(), depth.tex.Get());
+    REQUIRE(r.SetConditionVisibilityMask(std::array{0u, 0u}));
+    CHECK(draw(true) == original);
+    auto left = ReadTexels32(device.Get(), context.Get(), depth.tex.Get());
+    r.SetCellVisible(12, false);
+    CHECK(draw(true) == 0);
+    REQUIRE(r.SetConditionVisibilityMask(visible));
+    CHECK(draw(true) == original);
+    const auto right = ReadTexels32(device.Get(), context.Get(), depth.tex.Get());
+    CHECK(left != both);
+    CHECK(right != both);
+    for (std::size_t i = 0; i < both.size(); ++i) left[i] = std::min(left[i], right[i]);
+    CHECK(std::ranges::equal(left, both));
+    r.SetCellVisible(12, true);
+    CHECK(draw(false) == adaptive);
+    CHECK_FALSE(r.RejectedMainFrame());
+    r.ClearScene();
+    CHECK(r.FullGeometryBatches() == 0);
+    if (flags) CHECK(r.DrainDebugMessages().empty());
+}
+
+TEST_CASE("Reused grass matches a full draw of a still view and follows visible changes at once", "[gpu][external][grass][reuse]")
+{
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    UINT flags = D3D11_CREATE_DEVICE_DEBUG;
+    if (FAILED(CreateStandaloneDevice(flags, &device, &context))) SKIP("No D3D11 adapter");
+    constexpr UINT w = 961, h = 301;
+    RendererConfig cfg;
+    cfg.width = w;
+    cfg.height = h;
+    cfg.reuseGrass = true;
+    D3D11NaniteRenderer r;
+    std::string err;
+    REQUIRE(r.InitializeExternal(device.Get(), context.Get(), cfg, StandaloneShaders(SNAN_SHADER_DIR), &err));
+    const auto scene = BuildSingleHeroFlyInScene();
+    const auto& rock = scene.assets.front();
+    const auto& s = rock.boundingSphere;
+    r.AddAsset(rock);
+    // Rocks behind the grass. They are drawn in full every frame.
+    constexpr float radius = 2500.f, distance = 20000.f;
+    const float scale = radius / s[3];
+    for (int i = -4; i <= 4; ++i)
+        r.AddInstance(0, Store(XMMatrixScaling(scale, scale, scale) *
+                               XMMatrixTranslation(1.6f * i * radius - scale * s[0], distance - scale * s[1], -scale * s[2])), 20 + i);
+    REQUIRE(r.CommitScene(&err));
+    // A row of cards facing the camera, far enough away to be reused: nothing within 6144 units is.
+    SgrsGrassCache grass;
+    SgrsMeshRecord mesh;
+    mesh.nifPath = "meshes\\landscape\\grass\\testcard.nif";
+    // Four separate blades. Small plants keep a third of theirs, and these must not count as small.
+    for (std::uint32_t blade = 0; blade < 4; ++blade) {
+        const float left = -100.f + 55.f * blade, right = left + 35.f;
+        for (const auto [y, z] : {std::pair{left, -300.f}, {right, -300.f}, {right, 300.f}, {left, 300.f}}) {
+            SgrsGrassVertex v{};
+            v.pos[1] = y;
+            v.pos[2] = z;
+            grass.vertices.push_back(v);
+        }
+        for (const auto corner : {0u, 1u, 2u, 0u, 2u, 3u}) grass.indices.push_back(4 * blade + corner);
+    }
+    mesh.vertexCount = std::uint32_t(grass.vertices.size());
+    mesh.indexCount = std::uint32_t(grass.indices.size());
+    mesh.boundingRadius = std::hypot(100.f, 300.f);
+    grass.meshes.push_back(mesh);
+    for (int x = -2; x < 2; ++x) {
+        SgrsCellRecord c;
+        c.cellX = x;
+        c.cellY = 1;
+        c.instanceOffset = std::uint32_t(grass.instances.size());
+        c.instanceCount = 8;
+        for (int i = 0; i < 8; ++i) {
+            SgrsGrassInstance g{};
+            g.pos[0] = 4096.f * x + 512.f * i + 100.f;
+            g.pos[1] = 7600.f;
+            g.packed = PackGrassInstanceMeta(0, 1.5707963f, 1.f, 1.f);
+            grass.instances.push_back(g);
+        }
+        grass.cells.push_back(c);
+    }
+    const std::uint32_t untextured = 0;
+    REQUIRE(r.UploadGrassCache(std::move(grass), {&untextured, 1}, &err));
+    r.SetDistantGrass(true, 12000.f);
+    const auto color = MakeColorTarget(device.Get(), w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    const auto normals = MakeColorTarget(device.Get(), w, h, DXGI_FORMAT_R8G8B8A8_UNORM);
+    const auto depth = MakeDepthTarget(device.Get(), w, h);
+    ExternalRenderParams p;
+    p.rtWidth = w;
+    p.rtHeight = h;
+    p.viewport = {0, 0, float(w), float(h), 0, 1};
+    const auto view = XMMatrixLookToRH(XMVectorZero(), XMVectorSet(0,1,0,0), XMVectorSet(0,0,1,0));
+    const auto proj = XMMatrixPerspectiveFovRH(.5f, float(w) / h, 15.f, 353840.f);
+    p.view = Store(view);
+    p.viewProj = p.viewProjUnjittered = p.prevViewProj = p.prevViewProjUnjittered = Store(view * proj);
+    p.projY = XMVectorGetY(proj.r[1]);
+    p.zNear = 15;
+    p.errorThresholdPx = 2;
+    p.mainRTV = color.rtv.Get();
+    p.normalRTV = normals.rtv.Get();
+    p.skyrimDSV = depth.dsv.Get();
+    p.skyrimDepthSRV = depth.srv.Get();
+    p.sceneDepthHiZ = true;
+    std::uint32_t triangles{};
+    const auto draw = [&](bool reuse) {
+        const float zero[4]{};
+        context->ClearRenderTargetView(color.rtv.Get(), zero);
+        context->ClearRenderTargetView(normals.rtv.Get(), zero);
+        context->ClearDepthStencilView(depth.dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.f, 7);
+        p.reuseGrass = reuse;
+        ++p.mainFrameNumber;
+        REQUIRE(r.RenderIntoExternalTargets(p));
+        const auto stats = r.ReadbackLastFrameStats();
+        REQUIRE(stats.valid);
+        REQUIRE(stats.OverflowFlags() == 0);
+        triangles = stats.VisibleTriangles();
+        const auto g = r.ReadbackGrassStats();
+        REQUIRE(g.valid);
+        return g.Visible();
+    };
+    struct Picture { std::vector<std::uint32_t> depth, normals; bool operator==(const Picture&) const = default; };
+    const auto read = [&] {
+        return Picture{ReadTexels32(device.Get(), context.Get(), depth.tex.Get()),
+                       ReadTexels32(device.Get(), context.Get(), normals.tex.Get())};
+    };
+    draw(false);
+    const auto full = draw(false);
+    const auto allTriangles = triangles;
+    CHECK(full > 20);
+    const auto reference = read();
+    REQUIRE(std::ranges::any_of(reference.normals, [](auto v){ return v != 0; }));
+    CHECK(r.ReuseCounts().first == 0);
+
+    std::uint32_t least = UINT_MAX;
+    for (int i = 0; i < 27; ++i) {
+        least = std::min(least, draw(true));
+        CHECK(triangles == allTriangles);
+        CHECK(read() == reference);
+    }
+    CHECK(least < full / 3);
+    CHECK(r.ReuseCounts() == std::pair<std::uint64_t, std::uint64_t>{27, 1});
+
+    // A cell that is handed to the game takes its grass out of every section in the same frame.
+    const auto cell = CellGridIndex(0, 1);
+    r.SetCellVisible(cell, false);
+    draw(true);
+    const auto hidden = read();
+    CHECK(hidden != reference);
+    CHECK(r.ReuseCounts().second == 2);
+    draw(false);
+    CHECK(read() == hidden);
+    r.SetCellVisible(cell, true);
+    draw(true);
+    CHECK(read() == reference);
+
+    // A slow turn keeps using older grass. Holding still afterwards gives the exact picture again.
+    const auto before = r.ReuseCounts().second;
+    const auto turn = [&](float angle) {
+        const auto rotated = XMMatrixRotationZ(angle) * view;
+        p.prevViewProj = p.prevViewProjUnjittered = p.viewProj;
+        p.view = Store(rotated);
+        p.viewProj = p.viewProjUnjittered = Store(rotated * proj);
+    };
+    for (int i = 1; i <= 24; ++i) {
+        turn(.004f * float(i <= 12 ? i : 24 - i));
+        draw(true);
+    }
+    CHECK(r.ReuseCounts().second == before);
+    for (int i = 0; i < 9; ++i) draw(true);
+    CHECK(read() == reference);
+
+    // A jump and a pause both start over.
+    p.posAdjust.x += 1024.f;
+    p.cameraWorldPos = p.prevPosAdjust = p.posAdjust;
+    draw(true);
+    const auto moved = read();
+    CHECK(r.ReuseCounts().second == before + 1);
+    draw(false);
+    CHECK(read() == moved);
+    p.mainFrameNumber += 100;
+    draw(true);
+    CHECK(r.ReuseCounts().second == before + 2);
+    CHECK_FALSE(r.RejectedMainFrame());
+    if (flags) CHECK(r.DrainDebugMessages().empty());
+}
+
+TEST_CASE("Grand: InitializeExternal + RenderIntoExternalTargets composite into simulated Skyrim targets", "[stage2][gpu][external]")
+{
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
+    UINT flags = D3D11_CREATE_DEVICE_DEBUG;
+    const HRESULT hr = CreateStandaloneDevice(flags, dev.GetAddressOf(), ctx.GetAddressOf());
+    REQUIRE(hr != DXGI_ERROR_NOT_FOUND);
+    if (FAILED(hr)) {
+        SKIP("No hardware D3D11 adapter available");
+    }
+    const bool debugLayer = flags != 0;
+    std::printf("[external] borrowed device, debug layer %s\n", debugLayer ? "ON" : "unavailable");
+
+    constexpr UINT W = 640, H = 360;
+    SimTarget color = MakeColorTarget(dev.Get(), W, H, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    SimTarget normal = MakeColorTarget(dev.Get(), W, H, DXGI_FORMAT_R10G10B10A2_UNORM);
+    SimTarget motion = MakeColorTarget(dev.Get(), W, H, DXGI_FORMAT_R16G16_FLOAT);
+    SimTarget depth = MakeDepthTarget(dev.Get(), W, H);
+
+    // Simulated Skyrim foreground: a red near-field occluder covering the left half at standard-Z depth 0.2.
+    const char* occluderSrc = R"(
+        float4 VS(uint id : SV_VertexID) : SV_Position { float2 uv = float2((id << 1) & 2, id & 2); return float4(uv * float2(2, -2) + float2(-1, 1), 0.2, 1); }
+        float4 PS(float4 p : SV_Position) : SV_Target { return float4(1, 0, 0, 1); })";
+    ComPtr<ID3DBlob> vsBlob, psBlob;
+    REQUIRE(SUCCEEDED(D3DCompile(occluderSrc, std::strlen(occluderSrc), nullptr, nullptr, nullptr, "VS", "vs_5_0", 0, 0, &vsBlob, nullptr)));
+    REQUIRE(SUCCEEDED(D3DCompile(occluderSrc, std::strlen(occluderSrc), nullptr, nullptr, nullptr, "PS", "ps_5_0", 0, 0, &psBlob, nullptr)));
+    ComPtr<ID3D11VertexShader> occVs;
+    ComPtr<ID3D11PixelShader> occPs;
+    REQUIRE(SUCCEEDED(dev->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &occVs)));
+    REQUIRE(SUCCEEDED(dev->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &occPs)));
+    D3D11_DEPTH_STENCIL_DESC dsd{};
+    dsd.DepthEnable = TRUE;
+    dsd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+    dsd.DepthFunc = D3D11_COMPARISON_LESS;
+    ComPtr<ID3D11DepthStencilState> occDs;
+    REQUIRE(SUCCEEDED(dev->CreateDepthStencilState(&dsd, &occDs)));
+    const float sky[4] = { 0.1f, 0.2f, 0.9f, 1.0f };
+    auto prepareSkyrimFrame = [&] {
+        // A preceding reflection can leave the opposite front-face winding bound.
+        ctx->ClearState();
+        const float zero[4] = {};
+        ctx->ClearRenderTargetView(color.rtv.Get(), sky);
+        ctx->ClearRenderTargetView(normal.rtv.Get(), zero);
+        ctx->ClearRenderTargetView(motion.rtv.Get(), zero);
+        ctx->ClearDepthStencilView(depth.dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+        ctx->OMSetRenderTargets(1, color.rtv.GetAddressOf(), depth.dsv.Get());
+        ctx->OMSetDepthStencilState(occDs.Get(), 0);
+        const D3D11_VIEWPORT left{ 0.0f, 0.0f, W / 2.0f, static_cast<float>(H), 0.0f, 1.0f };
+        ctx->RSSetViewports(1, &left);
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->IASetInputLayout(nullptr);
+        ctx->VSSetShader(occVs.Get(), nullptr, 0);
+        ctx->PSSetShader(occPs.Get(), nullptr, 0);
+        ctx->Draw(3, 0);
+        ctx->ClearState();   // the hook layer hands the backend a clean pipeline
+    };
+
+    D3D11NaniteRenderer r;
+    RendererConfig cfg;
+    cfg.width = 64;     // deliberately wrong: RenderIntoExternalTargets must auto-resize to rtWidth x rtHeight
+    cfg.height = 64;
+    cfg.visibleTriangleCapacity = 2u << 20;
+    std::string err;
+    REQUIRE(r.InitializeExternal(dev.Get(), ctx.Get(), cfg, StandaloneShaders(SNAN_SHADER_DIR), &err));
+    REQUIRE(r.IsExternal());
+
+    // Only the selected slice is green. Exercise both sides of the array boundary.
+    std::uint32_t greenSlice = 1;
+    SECTION("Single array") {}
+    SECTION("Last primary slice") { greenSlice = snan::pipeline::kAtlasBankSize - 1; }
+    SECTION("First overflow slice") { greenSlice = snan::pipeline::kAtlasBankSize; }
+    SECTION("Last overflow slice") { greenSlice = snan::pipeline::kMaxAtlasSlices - 1; }
+    const Scene hero = BuildSingleHeroFlyInScene();
+    r.ClearScene();
+    const SnanAsset& rock = hero.assets[0];
+    const std::vector<std::uint32_t> slices(std::max<std::size_t>(rock.materials.size(), 1u), greenSlice);
+    r.AddAsset(rock, slices);
+    r.AddInstance(0, hero.instances[0].world, CellGridIndex(0, 0));
+    REQUIRE(r.CommitScene(&err));
+
+    snan::pipeline::SnanTextureAtlas atlas;
+    atlas.sliceSize = 4;
+    atlas.kind = snan::pipeline::AtlasKind::Diffuse;
+    atlas.paths.resize(greenSlice + 1u);
+    atlas.paths.back() = "textures\\test\\green.dds";
+    const std::size_t sliceBytes = (16u + 4u + 1u) * 4u;
+    atlas.pixels.assign(sliceBytes * atlas.paths.size(), 255u);
+    for (std::size_t i = sliceBytes * greenSlice; i < atlas.pixels.size(); i += 4) {
+        atlas.pixels[i + 0] = 0u;
+        atlas.pixels[i + 2] = 0u;
+    }
+    const auto views = atlas.UploadToD3D11TextureArrays(dev.Get());
+    CHECK((views[1].Get() != nullptr) == (greenSlice >= snan::pipeline::kAtlasBankSize));
+    r.SetDiffuseAtlas(views[0].Get(), views[1].Get());
+
+    // Skyrim-like camera: standard-Z, camera-relative matrices (posAdjust = eye), TAA jitter, moving camera.
+    const float aspect = static_cast<float>(W) / H;
+    const XMMATRIX proj = XMMatrixPerspectiveFovRH(1.0471976f, aspect, 15.0f, 353840.0f);
+    auto makeFrame = [&](XMFLOAT3 eyePos, XMFLOAT3 prevEye, float jitter) {
+        ExternalRenderParams p;
+        const XMVECTOR target = XMVectorSet(0.0f, 0.0f, 0.0f, 0.0f);
+        auto viewAt = [&](XMFLOAT3 e) {
+            const XMVECTOR ev = XMLoadFloat3(&e);
+            const XMVECTOR f = XMVector3Normalize(XMVectorSubtract(target, ev));
+            return XMMatrixLookToRH(XMVectorZero(), f, XMVectorSet(0.0f, 0.0f, 1.0f, 0.0f));   // camera-relative
+        };
+        XMFLOAT4X4 projJ;
+        XMStoreFloat4x4(&projJ, proj);
+        projJ._31 += jitter / W;
+        projJ._32 += jitter / H;
+        p.viewProj = Store(viewAt(eyePos) * XMLoadFloat4x4(&projJ));
+        p.viewProjUnjittered = Store(viewAt(eyePos) * proj);
+        p.prevViewProj = Store(viewAt(prevEye) * proj);
+        p.prevViewProjUnjittered = p.prevViewProj;
+        p.view = Store(viewAt(eyePos));
+        p.cameraWorldPos = eyePos;
+        p.posAdjust = eyePos;
+        p.prevPosAdjust = prevEye;
+        p.projY = XMVectorGetY(proj.r[1]);
+        p.zNear = 15.0f;
+        p.zFar = 1000000.0f;
+        p.mainRTV = color.rtv.Get();
+        p.normalRTV = normal.rtv.Get();
+        p.motionRTV = motion.rtv.Get();
+        p.skyrimDSV = depth.dsv.Get();
+        p.skyrimDepthSRV = depth.srv.Get();
+        p.sceneDepthHiZ = true;
+        p.viewport = { 0.0f, 0.0f, static_cast<float>(W), static_cast<float>(H), 0.0f, 1.0f };
+        p.rtWidth = W;
+        p.rtHeight = H;
+        p.sunDir = { 0.3f, -0.4f, 0.85f };
+        p.sunColor = { 1.0f, 1.0f, 1.0f };
+        p.skyAmbient = { 0.4f, 0.4f, 0.4f };
+        p.groundAmbient = { 0.2f, 0.2f, 0.2f };
+        p.fogNearColor = { 0.5f, 0.5f, 0.6f };
+        p.fogFarColor = { 0.6f, 0.6f, 0.7f };
+        p.fogNear = 50000.0f;
+        p.fogFar = 300000.0f;
+        p.fogPower = 1.0f;
+        p.fogClamp = 1.0f;
+        p.errorThresholdPx = 1.0f;
+        return p;
+    };
+
+    std::vector<std::uint32_t> cellWords(kCellMaskWords, 0xFFFFFFFFu);
+    ExternalRenderParams params;
+    if (greenSlice == 1) {
+        const XMFLOAT3 eye{ 0, -900, 150 };
+        params = makeFrame(eye, eye, 0);
+        params.cellVisibleBitmask = cellWords;
+        prepareSkyrimFrame();
+        // With no history, the current native DSV can reject the whole
+        // instance before drawing a single triangle. A different DSV's
+        // read view is never a valid seed, even with identical dimensions.
+        auto foreign = MakeDepthTarget(dev.Get(), W, H);
+        ctx->ClearDepthStencilView(depth.dsv.Get(), D3D11_CLEAR_DEPTH, .2f, 0);
+        ctx->ClearDepthStencilView(foreign.dsv.Get(), D3D11_CLEAR_DEPTH, .2f, 0);
+        REQUIRE(r.RenderIntoExternalTargets(params));
+        const auto seeded = r.ReadbackLastFrameStats();
+        REQUIRE(seeded.valid);
+        CHECK(seeded.HiZCulledInstances() == 1u);
+        CHECK(seeded.VisibleTriangles() == 0u);
+        r.InvalidateHiZHistory();
+        params.skyrimDepthSRV = foreign.srv.Get();
+        REQUIRE(r.RenderIntoExternalTargets(params));
+        CHECK(r.ReadbackLastFrameStats().VisibleTriangles() > 0u);
+        params.skyrimDepthSRV = depth.srv.Get();
+        // Keep the fully occluding depth for the private pass. It includes
+        // native objects about to disappear and must not block requests.
+        auto colorCopy = MakeColorTarget(dev.Get(), W, H, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        auto depthCopy = MakeDepthTarget(dev.Get(), W, H);
+        auto post = MakeDepthTarget(dev.Get(), W, H);
+        auto reflection = MakeColorTarget(dev.Get(), W, H, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        auto reflDepth = MakeDepthTarget(dev.Get(), W, H);
+        params.mainCopyRTV = colorCopy.rtv.Get();
+        params.mainCopyDSV = depthCopy.dsv.Get();
+        params.postZCopyDSV = post.dsv.Get();
+        params.passRTV = reflection.rtv.Get();
+        params.passDSV = reflDepth.dsv.Get();
+        params.repairWaterHorizon = true;
+        for (auto* t : { &colorCopy, &reflection })
+            ctx->ClearRenderTargetView(t->rtv.Get(), sky);
+        for (auto* t : { &depthCopy, &post, &reflDepth })
+            ctx->ClearDepthStencilView(t->dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, .99f, 63);
+        std::array targets{ &color, &normal, &motion, &depth, &colorCopy, &depthCopy, &post, &reflection, &reflDepth };
+        auto snapshot = [&](SimTarget* t) { return ReadTexels32(dev.Get(), ctx.Get(), t->tex.Get()); };
+        std::vector<std::vector<std::uint32_t>> initial;
+        for (auto* t : targets)
+            initial.push_back(snapshot(t));
+        params.isWaterReflection = true;
+        const auto start = r.NextFrameIndex();
+        CHECK_FALSE(r.PrewarmExternalView(params));
+        CHECK(r.NextFrameIndex() == start);
+        params.isWaterReflection = false;
+        for (unsigned j = 0; j < 16 && !r.PrewarmReady(); ++j) {
+            REQUIRE(r.PrewarmExternalView(params));
+            const auto stat = r.ReadbackLastFrameStats();
+            REQUIRE(stat.valid);
+            CHECK(stat.VisibleTriangles() > 0);
+            CHECK_FALSE(r.HasFogMask());
+        }
+        REQUIRE(r.PrewarmReady());
+        CHECK(r.NextFrameIndex() >= start + kQueryRingSize + 1);
+        for (std::size_t i = 0; i < targets.size(); ++i) {
+            CAPTURE(i);
+            CHECK((snapshot(targets[i]) == initial[i]));
+        }
+        params.skyrimDSV = nullptr;
+        CHECK_FALSE(r.PrewarmExternalView(params));
+        CHECK_FALSE(r.PrewarmReady());
+        r.ResetPrewarm();
+    }
+    for (int frame = 0; frame < 4; ++frame) {
+        const XMFLOAT3 eyeNow{ 40.0f * frame, -900.0f, 150.0f };
+        const XMFLOAT3 eyePrev{ 40.0f * (frame - 1), -900.0f, 150.0f };
+        params = makeFrame(eyeNow, eyePrev, (frame & 1) ? 0.5f : -0.5f);
+        params.cellVisibleBitmask = cellWords;
+        prepareSkyrimFrame();
+        REQUIRE(r.RenderIntoExternalTargets(params));
+    }
+    CHECK(r.Width() == W);
+    CHECK(r.Height() == H);
+    const GpuFrameStats st = r.ReadbackLastFrameStats();
+    REQUIRE(st.valid);
+    CHECK(st.VisibleTriangles() > 0u);
+    CHECK(st.OverflowFlags() == 0u);
+    CHECK(r.LastFrontCounterClockwise());   // RH Skyrim-style camera
+    CHECK(r.IndirectDrawCallsLastFrame() <= 4u);
+
+    const auto colorPx = ReadTexels32(dev.Get(), ctx.Get(), color.tex.Get());
+    const auto depthPx = ReadTexels32(dev.Get(), ctx.Get(), depth.tex.Get());
+    {
+        const auto path = std::filesystem::temp_directory_path() /
+            ("snan_replay_" + std::to_string(GetCurrentProcessId()) + "_" + std::to_string(GetTickCount64()) + ".snview");
+        CaptureReplay(path, *ctx.Get(), params, 0x3c, 36000);
+        const auto recorded = ReadReplay(path);
+        CHECK(recorded.world == 0x3c);
+        CHECK(recorded.params.rtWidth == W);
+        CHECK(recorded.params.rtHeight == H);
+        CHECK(recorded.params.cameraWorldPos.x == params.cameraWorldPos.x);
+        CHECK(recorded.params.viewProj._33 == params.viewProj._33);
+        CHECK(recorded.params.mainRTV == nullptr);
+        CHECK(recorded.cellMask == cellWords);
+        CHECK(recorded.depth == depthPx);
+        CHECK_THROWS(SaveReplay(path, recorded));
+        auto colorFile = path;
+        colorFile.replace_extension(".rgba16f");
+        auto invalid = params;
+        invalid.mainRTV = normal.rtv.Get();
+        CHECK_THROWS(CaptureSceneColor(colorFile, *ctx.Get(), invalid));
+        CHECK_FALSE(std::filesystem::exists(colorFile));
+        CaptureSceneColor(colorFile, *ctx.Get(), params);
+        CHECK_THROWS(CaptureSceneColor(colorFile, *ctx.Get(), params));
+        REQUIRE(std::filesystem::file_size(colorFile) == colorPx.size() * sizeof(std::uint32_t));
+        std::vector<std::uint32_t> stored(colorPx.size());
+        {
+            std::ifstream stream(colorFile, std::ios::binary);
+            REQUIRE(stream.read(reinterpret_cast<char*>(stored.data()), stored.size() * sizeof(std::uint32_t)).good());
+        }
+        CHECK(stored == colorPx);
+        std::filesystem::remove(colorFile);
+        std::filesystem::resize_file(path, std::filesystem::file_size(path) - 1);
+        CHECK_THROWS(ReadReplay(path));
+        std::filesystem::remove(path);
+    }
+    const auto normalPx = ReadTexels32(dev.Get(), ctx.Get(), normal.tex.Get());
+    const auto motionPx = ReadTexels32(dev.Get(), ctx.Get(), motion.tex.Get());
+
+    if (greenSlice == 1) {
+        // A high ridge to the south should remove exactly the direct sunlight.
+        // A second draw with the sun turned off is an independent reference.
+        world::TerrainHeightfield ridge{-2048, -2048, 17, 17, std::vector<std::uint16_t>(17 * 17, 32768)};
+        std::fill_n(ridge.samples.begin(), 17, std::uint16_t(40000));
+        REQUIRE(r.SetTerrain(std::move(ridge), true));
+        auto draw = [&](ExternalRenderParams p) {
+            prepareSkyrimFrame();
+            REQUIRE(r.RenderIntoExternalTargets(p));
+            CHECK(ReadTexels32(dev.Get(), ctx.Get(), depth.tex.Get()) == depthPx);
+            CHECK(ReadTexels32(dev.Get(), ctx.Get(), normal.tex.Get()) == normalPx);
+            CHECK(ReadTexels32(dev.Get(), ctx.Get(), motion.tex.Get()) == motionPx);
+            return ReadTexels32(dev.Get(), ctx.Get(), color.tex.Get());
+        };
+        auto blocked = params;
+        blocked.terrainShadows = true;
+        const auto shadow = draw(blocked);
+        CHECK(r.TerrainShadowReady());
+        auto ambient = params;
+        ambient.sunColor = {};
+        CHECK(draw(ambient) == shadow);
+        CHECK_FALSE(r.TerrainShadowReady());
+        CHECK(shadow != colorPx);
+        CHECK(draw(params) == colorPx);
+        REQUIRE(r.SetTerrain({}));
+        CHECK(draw(blocked) == colorPx);
+        CHECK_FALSE(r.TerrainShadowReady());
+    }
+
+    std::size_t leftViolations = 0, rockPixels = 0, greenPixels = 0, rockDepthOk = 0, normalWritten = 0, motionWritten = 0, skyIntact = 0;
+    for (UINT y = 0; y < H; ++y) {
+        for (UINT x = 0; x < W; ++x) {
+            const std::size_t i = static_cast<std::size_t>(y) * W + x;
+            const float cr = HalfAt(colorPx, i, 0), cg = HalfAt(colorPx, i, 1), cb = HalfAt(colorPx, i, 2);
+            const float d = static_cast<float>(depthPx[i] & 0x00FFFFFFu) / 16777215.0f;
+            if (x < W / 2) {
+                // Foreground occluder must win everywhere (hardware LESS_EQUAL against Skyrim's D24 depth).
+                if (!(cr == 1.0f && cg == 0.0f && cb == 0.0f) || std::abs(d - 0.2f) > 1e-4f) {
+                    ++leftViolations;
+                }
+                continue;
+            }
+            const bool isSky = std::abs(cr - sky[0]) < 1e-3f && std::abs(cg - sky[1]) < 1e-3f && std::abs(cb - sky[2]) < 1e-3f;
+            if (isSky) {
+                skyIntact += (d == 1.0f) ? 1u : 0u;
+                continue;
+            }
+            ++rockPixels;
+            if (cg > cr * 1.5f && cg > cb * 1.5f) {
+                ++greenPixels;
+            }
+            if (d > 0.95f && d < 1.0f) {
+                ++rockDepthOk;
+            }
+            if ((normalPx[i] & 0x000FFFFFu) != 0u) {
+                ++normalWritten;
+            }
+            const std::uint32_t mv = motionPx[i];
+            const float mx = PackedVector::XMConvertHalfToFloat(static_cast<PackedVector::HALF>(mv & 0xFFFFu));
+            const float my = PackedVector::XMConvertHalfToFloat(static_cast<PackedVector::HALF>(mv >> 16));
+            if (std::abs(mx) + std::abs(my) > 1e-4f) {
+                ++motionWritten;
+            }
+        }
+    }
+    std::printf("[external] composite %ux%u: rock px=%zu green=%zu depthOk=%zu normal=%zu motion=%zu skyIntact=%zu leftViolations=%zu tris=%u\n",
+        W, H, rockPixels, greenPixels, rockDepthOk, normalWritten, motionWritten, skyIntact, leftViolations, st.VisibleTriangles());
+    CHECK(leftViolations == 0u);
+    CHECK(rockPixels > 5000u);
+    CHECK(greenPixels > rockPixels * 9 / 10);      // selected diffuse slice applied
+    CHECK(rockDepthOk == rockPixels);              // exact Skyrim standard-Z depth written via SV_Depth
+    CHECK(normalWritten > rockPixels * 9 / 10);
+    CHECK(motionWritten > rockPixels * 9 / 10);    // camera moved 40 units: non-zero screen motion
+    CHECK(skyIntact > 1000u);                      // background pixels untouched (Reverse-Z depth == 0 discarded)
+
+    // Foreground-only occlusion should remove even the private geometry workload
+    // once history settles. Revealing the rock must recover it in the same frame.
+    for (int frame = 0; frame < 2; ++frame) {
+        prepareSkyrimFrame();
+        ctx->ClearDepthStencilView(depth.dsv.Get(), D3D11_CLEAR_DEPTH, 0.2f, 0);
+        REQUIRE(r.RenderIntoExternalTargets(params));
+    }
+    CHECK(r.ReadbackLastFrameStats().VisibleTriangles() == 0u);
+    prepareSkyrimFrame();
+    REQUIRE(r.RenderIntoExternalTargets(params));
+    CHECK(r.ReadbackLastFrameStats().VisibleTriangles() > 0u);
+    const auto revealed = ReadTexels32(dev.Get(), ctx.Get(), depth.tex.Get());
+    CHECK(std::equal(revealed.begin(), revealed.end(), depthPx.begin(), depthPx.end()));
+
+    // Hidden cell -> nothing composited.
+    std::vector<std::uint32_t> hidden = cellWords;
+    const std::uint32_t cell = CellGridIndex(0, 0);
+    hidden[cell / 32u] &= ~(1u << (cell % 32u));
+    params.cellVisibleBitmask = hidden;
+    prepareSkyrimFrame();
+    REQUIRE(r.RenderIntoExternalTargets(params));
+    CHECK(r.ReadbackLastFrameStats().VisibleTriangles() == 0u);
+    params.cellVisibleBitmask = cellWords;
+
+    // Water reflection: straight into passRTV/passDSV, coarse LOD, clip plane z >= 0 removes the lower half.
+    SimTarget reflColor = MakeColorTarget(dev.Get(), 256, 256, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    SimTarget reflDepth = MakeDepthTarget(dev.Get(), 256, 256);
+    auto reflectionCoverage = [&](bool clip) {
+        ctx->ClearRenderTargetView(reflColor.rtv.Get(), sky);
+        ctx->ClearDepthStencilView(reflDepth.dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+        ExternalRenderParams rp = params;
+        rp.isWaterReflection = true;
+        rp.preserveNativeDepthTies = true;
+        rp.mainColorSRV = color.srv.Get();
+        rp.passRTV = reflColor.rtv.Get();
+        rp.passDSV = reflDepth.dsv.Get();
+        rp.viewport = { 0.0f, 0.0f, 256.0f, 256.0f, 0.0f, 1.0f };
+        rp.hasClipPlane = clip;
+        rp.clipPlane = { 0.0f, 0.0f, 1.0f, 0.0f };
+        REQUIRE(r.RenderIntoExternalTargets(rp));
+        CHECK_FALSE(r.NativeDepthTiesActive());
+        const auto px = ReadTexels32(dev.Get(), ctx.Get(), reflDepth.tex.Get());
+        return static_cast<std::size_t>(std::count_if(px.begin(), px.end(), [](std::uint32_t v) { return (v & 0x00FFFFFFu) != 0x00FFFFFFu; }));
+    };
+    const std::size_t fullCover = reflectionCoverage(false);
+    const std::size_t clipCover = reflectionCoverage(true);
+    std::printf("[external] water reflection coverage: unclipped=%zu clipped(z>=0)=%zu\n", fullCover, clipCover);
+    CHECK(fullCover > 1000u);
+    CHECK(clipCover > 100u);
+    CHECK(clipCover < fullCover * 8 / 10);
+    CHECK(r.Width() == W);   // reflection passes never resize the private targets
+
+    // Rescale only the private geometry targets, then return to native size.
+    for (const float scale : {0.5f, 0.73f, 1.0f}) {
+        params.distantRenderScale = scale;
+        prepareSkyrimFrame();
+        REQUIRE(r.RenderIntoExternalTargets(params));
+        CHECK(r.Width() == static_cast<UINT>(std::ceil(W * scale)));
+        CHECK(r.Height() == static_cast<UINT>(std::ceil(H * scale)));
+        const auto scaledDepth = ReadTexels32(dev.Get(), ctx.Get(), depth.tex.Get());
+        std::size_t changedForeground = 0, coverage = 0;
+        for (std::size_t i = 0; i < scaledDepth.size(); ++i) {
+            if (i % W < W / 2)
+                changedForeground += scaledDepth[i] != depthPx[i];
+            else
+                coverage += (scaledDepth[i] & 0x00FFFFFFu) < 0x00FFFFFFu;
+        }
+        CHECK(changedForeground == 0);
+        CHECK(coverage > rockPixels * 9 / 10);
+        CHECK(coverage < rockPixels * 11 / 10);
+    }
+
+    // Three independent native targets can contain different occluders.
+    // Exercise the depth-first path with real MRTs and both source scales.
+    {
+        auto copyZ = MakeDepthTarget(dev.Get(), W, H);
+        auto postZ = MakeDepthTarget(dev.Get(), W, H);
+        auto copyColor = MakeColorTarget(dev.Get(), W, H, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        for (float scale : {1.f, 0.73f}) {
+            auto level = makeFrame({0, -900, 0}, {0, -900, 0}, 0);
+            level.cellVisibleBitmask = cellWords;
+            level.distantRenderScale = scale;
+            level.enableHiZ = false;
+            level.sceneDepthHiZ = false;
+            auto draw = [&] {
+                REQUIRE(r.RenderIntoExternalTargets(level));
+                ctx->ClearState();
+            };
+            prepareSkyrimFrame();
+            draw();
+            const auto main = ReadTexels32(dev.Get(), ctx.Get(), color.tex.Get());
+            const auto z = ReadTexels32(dev.Get(), ctx.Get(), depth.tex.Get());
+            const auto n = ReadTexels32(dev.Get(), ctx.Get(), normal.tex.Get());
+            const auto v = ReadTexels32(dev.Get(), ctx.Get(), motion.tex.Get());
+            level.repairWaterHorizon = true;
+            level.mainCopyDSV = copyZ.dsv.Get();
+            level.postZCopyDSV = postZ.dsv.Get();
+            level.mainCopyRTV = copyColor.rtv.Get();
+            for (int blocked = 0; blocked < 3; ++blocked) {
+                prepareSkyrimFrame();
+                ctx->CopyResource(copyColor.tex.Get(), color.tex.Get());
+                ctx->CopyResource(copyZ.tex.Get(), depth.tex.Get());
+                ctx->CopyResource(postZ.tex.Get(), depth.tex.Get());
+                if (blocked)
+                    ctx->ClearDepthStencilView(blocked == 1 ? copyZ.dsv.Get() : postZ.dsv.Get(),
+                        D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 0.1f, 39);
+                auto same = [&](const SimTarget& s, const auto& reference) {
+                    const auto pixels = ReadTexels32(dev.Get(), ctx.Get(), s.tex.Get());
+                    CHECK(std::equal(pixels.begin(), pixels.end(), reference.begin(), reference.end()));
+                };
+                const auto before = ReadTexels32(dev.Get(), ctx.Get(), copyColor.tex.Get());
+                REQUIRE(before != main);
+                const auto locked = ReadTexels32(dev.Get(), ctx.Get(),
+                    blocked == 1 ? copyZ.tex.Get() : postZ.tex.Get());
+                draw();
+                same(color, main);
+                same(depth, z);
+                same(normal, n);
+                same(motion, v);
+                same(copyColor, blocked == 1 ? before : main);
+                same(copyZ, blocked == 1 ? locked : z);
+                same(postZ, blocked == 2 ? locked : z);
+            }
+
+            // Water has written the left half of the main DSV. Both snapshots
+            // predate it. Hidden geometry must not make the water look shallow.
+            for (bool protect : {false, true}) {
+                prepareSkyrimFrame();
+                ctx->CopyResource(copyColor.tex.Get(), color.tex.Get());
+                for (auto* d : {&copyZ, &postZ})
+                    ctx->ClearDepthStencilView(d->dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.f, 0xa5);
+                level.repairWaterHorizon = protect;
+                draw();
+                const auto saved = ReadTexels32(dev.Get(), ctx.Get(), copyZ.tex.Get());
+                const auto after = ReadTexels32(dev.Get(), ctx.Get(), postZ.tex.Get());
+                const auto copied = ReadTexels32(dev.Get(), ctx.Get(), copyColor.tex.Get());
+                REQUIRE(saved.size() == z.size());
+                REQUIRE(saved == after);
+                CHECK(ReadTexels32(dev.Get(), ctx.Get(), depth.tex.Get()) == z);
+                CHECK(ReadTexels32(dev.Get(), ctx.Get(), color.tex.Get()) == main);
+                CHECK(ReadTexels32(dev.Get(), ctx.Get(), normal.tex.Get()) == n);
+                CHECK(ReadTexels32(dev.Get(), ctx.Get(), motion.tex.Get()) == v);
+                std::size_t leftChanges = 0, rightErrors = 0;
+                for (std::size_t i = 0; i < saved.size(); ++i) {
+                    if (i % W < W / 2)
+                        leftChanges += saved[i] != 0xa5ffffffu;
+                    else
+                        rightErrors += saved[i] != (0xa5000000u | (z[i] & 0x00ffffffu));
+                }
+                CHECK(rightErrors == 0);
+                if (protect) {
+                    CHECK(leftChanges == 0);
+                    CHECK(copied == main);
+                } else {
+                    // Positive control. Independent depth tests alone let
+                    // the same submerged geometry into both snapshots.
+                    CHECK(leftChanges > 0);
+                    CHECK(copied != main);
+                }
+            }
+        }
+
+        // Use the hardware's actual stored D24 value. A strict LESS test
+        // would keep black depth-only surfaces and lose the distant color.
+        if (greenSlice == 1) {
+            auto level = makeFrame({0, -9000, 0}, {0, -9000, 0}, 0);
+            level.cellVisibleBitmask = cellWords;
+            level.enableHiZ = level.sceneDepthHiZ = false;
+            level.mainColorSRV = color.srv.Get();
+            level.mainCopyDSV = copyZ.dsv.Get();
+            level.postZCopyDSV = postZ.dsv.Get();
+            level.mainCopyRTV = copyColor.rtv.Get();
+            constexpr UINT maxD24 = 0x00ffffffu;
+            const float lit[4]{0.25f, 0.5f, 0.75f, 1.f};
+            const float black[4]{0.f, 0.f, 0.f, 1.f};
+            const float alphaZero[4]{0.25f, 0.5f, 0.75f, 0.f};
+            const float marker[4]{1.f, 1.f, 1.f, 1.f};
+            auto seed = [&](UINT code, const float* rgb) {
+                ctx->ClearState();
+                for (auto* target : {&depth, &copyZ, &postZ})
+                    ctx->ClearDepthStencilView(target->dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL,
+                                               float(code) / float(maxD24), 39);
+                for (auto* target : {&color, &copyColor})
+                    ctx->ClearRenderTargetView(target->rtv.Get(), rgb);
+                ctx->ClearRenderTargetView(normal.rtv.Get(), marker);
+                ctx->ClearRenderTargetView(motion.rtv.Get(), marker);
+            };
+            auto read = [&](const SimTarget& target) {
+                return ReadTexels32(dev.Get(), ctx.Get(), target.tex.Get());
+            };
+            seed(maxD24, lit);
+            REQUIRE(r.RenderIntoExternalTargets(level));
+            CHECK_FALSE(r.NativeDepthTiesActive());
+            const auto unguarded = read(color);
+            const auto baselineZ = read(depth);
+            const auto hit = std::find_if(baselineZ.begin(), baselineZ.end(), [&](auto d) {
+                return (d & maxD24) < maxD24 - 8u;
+            });
+            REQUIRE(hit != baselineZ.end());
+            const auto pixel = static_cast<std::size_t>(hit - baselineZ.begin());
+            const UINT z = *hit & maxD24;
+            REQUIRE(HalfAt(unguarded, pixel, 2) != lit[2]);
+            auto checkTie = [&](ExternalRenderParams frame, UINT delta, const float* rgb, bool active, bool keep) {
+                CAPTURE(delta, active, keep);
+                seed(z + delta, rgb);
+                REQUIRE(r.RenderIntoExternalTargets(frame));
+                CHECK(r.NativeDepthTiesActive() == active);
+                for (auto* target : {&color, &copyColor}) {
+                    const auto result = read(*target);
+                    for (int c = 0; c < 4; ++c)
+                        CHECK(HalfAt(result, pixel, c) == (keep ? rgb[c] : HalfAt(unguarded, pixel, c)));
+                }
+                const UINT expected = (39u << 24) | (keep ? z + delta : z);
+                for (auto* target : {&depth, &copyZ, &postZ})
+                    CHECK(read(*target)[pixel] == expected);
+                const auto normals = read(normal);
+                const auto velocity = read(motion);
+                CHECK((normals[pixel] == 0xffffffffu) == keep);
+                CHECK((velocity[pixel] == 0x3c003c00u) == keep);
+            };
+            checkTie(level, 0, lit, false, false);
+            level.preserveNativeDepthTies = true;
+            for (UINT delta : {0u, 1u, 2u, 3u})
+                checkTie(level, delta, lit, true, delta <= 2u);
+            checkTie(level, 0, black, true, false);
+            checkTie(level, 0, alphaZero, true, false);
+            auto wrong = level;
+            wrong.mainColorSRV = copyColor.srv.Get();
+            checkTie(wrong, 0, lit, false, false);
+            wrong = level;
+            wrong.skyrimDepthSRV = copyZ.srv.Get();
+            checkTie(wrong, 0, lit, false, false);
+            wrong = level;
+            wrong.distantRenderScale = 0.73f;
+            seed(z, lit);
+            REQUIRE(r.RenderIntoExternalTargets(wrong));
+            CHECK_FALSE(r.NativeDepthTiesActive());
+
+            // A colored native tie won the main surface. The pre-water
+            // snapshots started clear, so neither may acquire its depth.
+            for (UINT delta : {0u, 1u, 2u}) {
+                CAPTURE(delta);
+                seed(z + delta, lit);
+                for (auto* target : {&copyZ, &postZ})
+                    ctx->ClearDepthStencilView(target->dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.f, 39);
+                auto water = level;
+                water.repairWaterHorizon = true;
+                REQUIRE(r.RenderIntoExternalTargets(water));
+                REQUIRE(r.NativeDepthTiesActive());
+                CHECK((read(depth)[pixel] & maxD24) == z + delta);
+                for (auto* target : {&copyZ, &postZ})
+                    CHECK(read(*target)[pixel] == ((39u << 24) | maxD24));
+            }
+
+            // Distant native overlays (e.g. glow windows) can sit in front
+            // of Nanite in MainDSV without writing PostZPrepass.
+            // Verify PSVisibleDepth writes Nanite's deeper depth (candZ > mainZ)
+            // into PostZCopy for distant overlays (>= 6000 units) so fog behind glow
+            // windows is fixed when the overlay is not on a known water plane,
+            // while rejecting foreground water (< 6000) and leaving MainCopy untouched.
+            // A pane just one D24 step in front of the wall must get that
+            // wall's depth even with native ties enabled. At exactly equal
+            // depths it is indistinguishable from the water case above.
+            for (bool preserve : {false, true}) {
+                for (const auto [offset, expectPropagate] :
+                     std::initializer_list<std::pair<UINT, bool>>{{1u, true}, {2u, true}, {4u, true},
+                                                                  {4000u, true}, {150000u, false}}) {
+                    CAPTURE(preserve, offset, expectPropagate);
+                    REQUIRE(z > offset);
+                    const UINT overlayCode = z - offset;
+                    seed(overlayCode, lit);
+                    for (auto* target : {&copyZ, &postZ})
+                        ctx->ClearDepthStencilView(target->dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.f, 39);
+                    auto overlayFrame = level;
+                    overlayFrame.repairWaterHorizon = true;
+                    overlayFrame.preserveNativeDepthTies = preserve;
+                    REQUIRE(r.RenderIntoExternalTargets(overlayFrame));
+                    CHECK(r.NativeDepthTiesActive() == preserve);
+                    CHECK(read(depth)[pixel] == ((39u << 24) | overlayCode));
+                    CHECK(read(postZ)[pixel] == ((39u << 24) | (expectPropagate ? z : maxD24)));
+                    CHECK(read(copyZ)[pixel] == ((39u << 24) | maxD24));
+                    CHECK(HalfAt(read(color), pixel, 2) == lit[2]);
+                }
+            }
+            // Solitude: native water in front of a submerged rock with a
+            // clear pre-water copy. Use a tilted, jittered camera, and
+            // derive the height from the stored surface at a pixel center.
+            auto river = makeFrame({1100, -17000, 9600}, {1100, -17000, 9600}, .62f);
+            river.cellVisibleBitmask = cellWords;
+            river.enableHiZ = river.sceneDepthHiZ = false;
+            river.mainColorSRV = color.srv.Get();
+            river.mainCopyDSV = copyZ.dsv.Get();
+            river.postZCopyDSV = postZ.dsv.Get();
+            river.mainCopyRTV = copyColor.rtv.Get();
+            river.repairWaterHorizon = true;
+            seed(maxD24, lit);
+            REQUIRE(r.RenderIntoExternalTargets(river));
+            const auto rockDepth = read(depth);
+            const auto rockHit = std::find_if(rockDepth.begin(), rockDepth.end(), [&](auto d) {
+                return (d & maxD24) < maxD24 - 8u;
+            });
+            REQUIRE(rockHit != rockDepth.end());
+            const auto i = static_cast<UINT>(rockHit - rockDepth.begin());
+            const UINT bed = rockDepth[i] & maxD24;
+            REQUIRE(bed > 33u);
+            const UINT surface = bed - 33u;
+            const auto clip = XMVectorSet(2.f * (float(i % W) + .5f) / W - 1.f,
+                                           1.f - 2.f * (float(i / W) + .5f) / H, float(surface) / maxD24, 1.f);
+            const auto inv = XMMatrixInverse(nullptr, XMLoadFloat4x4(&river.viewProj));
+            const float waterZ = XMVectorGetZ(XMVector3TransformCoord(clip, inv)) + river.posAdjust.z;
+            for (const bool preserve : {false, true}) {
+                for (const float offset : {0.f, -500.f}) {
+                    CAPTURE(preserve, offset, waterZ, surface, bed);
+                    river.preserveNativeDepthTies = preserve;
+                    river.lodWaterHeight = waterZ + offset;
+                    seed(surface, lit);
+                    for (auto* target : {&copyZ, &postZ})
+                        ctx->ClearDepthStencilView(target->dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.f, 39);
+                    REQUIRE(r.RenderIntoExternalTargets(river));
+                    CHECK(read(postZ)[i] == ((39u << 24) | (offset == 0.f ? maxD24 : bed)));
+                    CHECK(read(depth)[i] == ((39u << 24) | surface));
+                    CHECK(read(copyZ)[i] == ((39u << 24) | maxD24));
+                    CHECK(HalfAt(read(color), i, 2) == lit[2]);
+                }
+            }
+            // Reuse packed storage for deferred fog. A native pixel never acquires ownership.
+            level.repairWaterHorizon = true;
+            checkTie(level, 1, lit, true, true);
+            SimImagePass image(dev.Get(), W, H);
+            image.Prepare(ctx.Get(), read(color));
+            REQUIRE(r.CaptureBeforeFog(color.rtv.Get(), color.srv.Get()));
+            REQUIRE(r.HasFogMask());
+            ctx->ClearRenderTargetView(color.rtv.Get(), marker);
+            REQUIRE(r.RepairWaterHorizon(color.rtv.Get(), depth.dsv.Get(), level.viewport, postZ.srv.Get(), &image.fog));
+            const auto repaired = read(color);
+            for (int c = 0; c < 4; ++c)
+                CHECK(HalfAt(repaired, pixel, c) == marker[c]);
+        }
+    }
+
+    // The native image-space draw changes RGB without a DSV. Only an
+    // unchanged winner of the original main composite may be restored.
+    if (greenSlice == 1) {
+        auto exterior = makeFrame({0, -900, 0}, {0, -900, 0}, 0);
+        exterior.cellVisibleBitmask = cellWords;
+        CheckNearFog(dev.Get(), ctx.Get(), r, exterior);
+    }
+    auto post = MakeDepthTarget(dev.Get(), W, H);
+    const float tint[4]{0.f, 0.f, 1.f, 0.5f};
+    const float transparent[4]{1.f, 0.f, 1.f, 1.f};
+    for (float scale : {1.f, 0.73f}) {
+        auto level = makeFrame({0, -900, 0}, {0, -900, 0}, 0);
+        level.cellVisibleBitmask = cellWords;
+        level.distantRenderScale = scale;
+        level.enableHiZ = false;
+        level.sceneDepthHiZ = false;
+        level.repairWaterHorizon = true;
+        level.postZCopyDSV = post.dsv.Get();
+        auto composite = [&] {
+            prepareSkyrimFrame();
+            ctx->CopyResource(post.tex.Get(), depth.tex.Get());
+            REQUIRE(r.RenderIntoExternalTargets(level));
+            ctx->ClearState();
+        };
+        auto repair = [&] {
+            return r.RepairWaterHorizon(color.rtv.Get(), depth.dsv.Get(), level.viewport, post.srv.Get());
+        };
+        composite();
+        const auto clean = ReadTexels32(dev.Get(), ctx.Get(), color.tex.Get());
+        const auto beforeZ = ReadTexels32(dev.Get(), ctx.Get(), depth.tex.Get());
+        REQUIRE(r.CaptureBeforeFog(color.rtv.Get()));
+        ctx->ClearRenderTargetView(color.rtv.Get(), tint);
+        REQUIRE(repair());
+        CHECK_FALSE(repair());
+        const auto result = ReadTexels32(dev.Get(), ctx.Get(), color.tex.Get());
+        const auto afterZ = ReadTexels32(dev.Get(), ctx.Get(), depth.tex.Get());
+        CHECK(std::equal(beforeZ.begin(), beforeZ.end(), afterZ.begin(), afterZ.end()));
+        std::size_t above = 0, below = 0, errors = 0;
+        for (std::size_t i = 0; i < beforeZ.size(); ++i) {
+            const bool distant = i % W >= W / 2 && (beforeZ[i] & 0x00FFFFFFu) < 0x00FFFFFFu;
+            if (distant) {
+                if (i / W < H / 2) ++above;
+                else ++below;
+            }
+            for (int c = 0; c < 4; ++c)
+                errors += HalfAt(result, i, c) != (distant && c < 3 ? HalfAt(clean, i, c) : tint[c]);
+        }
+        CHECK(above > 500u);
+        CHECK(below > 500u);
+        CHECK(errors == 0u);
+
+        // Intervening transparent RGB, changed main Z and changed post-Z
+        // are independent reasons to leave the native image-space pass alone.
+        for (int changed = 0; changed < 3; ++changed) {
+            composite();
+            if (changed == 0)
+                ctx->ClearRenderTargetView(color.rtv.Get(), transparent);
+            else
+                ctx->ClearDepthStencilView(changed == 1 ? depth.dsv.Get() : post.dsv.Get(), D3D11_CLEAR_DEPTH, 0.2f, 0);
+            REQUIRE(r.CaptureBeforeFog(color.rtv.Get()));
+            ctx->ClearRenderTargetView(color.rtv.Get(), tint);
+            const auto untouched = ReadTexels32(dev.Get(), ctx.Get(), color.tex.Get());
+            REQUIRE(repair());
+            const auto actual = ReadTexels32(dev.Get(), ctx.Get(), color.tex.Get());
+            CHECK(std::equal(actual.begin(), actual.end(), untouched.begin(), untouched.end()));
+        }
+
+        // Match the controlled native draw on untouched depth winners.
+        // A real AO, mask, snow or unrelated t0 contribution must survive.
+        SimImagePass image(dev.Get(), W, H);
+        auto& imageFog = image.fog;
+        for (int variant = 0; variant < 6; ++variant) {
+            if (variant == 5) {
+                // Fully opaque climate: the game's graded tint must survive.
+                imageFog.constants.nearColorDistance.w = 0.f;
+                imageFog.constants.farColorDistance.w = 1.f;
+                imageFog.constants.curve.y = 1.f;
+            }
+            composite();
+            const auto pristine = ReadTexels32(dev.Get(), ctx.Get(), color.tex.Get());
+            image.Prepare(ctx.Get(), pristine, variant);
+            REQUIRE(r.CaptureBeforeFog(color.rtv.Get()));
+            ctx->ClearRenderTargetView(color.rtv.Get(), tint);
+            REQUIRE(r.RepairWaterHorizon(color.rtv.Get(), depth.dsv.Get(), level.viewport, post.srv.Get(), &imageFog));
+            const auto adjusted = ReadTexels32(dev.Get(), ctx.Get(), color.tex.Get());
+            std::size_t mismatch = 0;
+            for (std::size_t i = 0; i < beforeZ.size(); ++i) {
+                const auto z = beforeZ[i] & 0xffffffu;
+                const bool winner = variant == 0 && i % W >= W/2 && z < 0xffffffu;
+                const float distance = 15.000636f / (1.000042439f - static_cast<float>(z) / 16777215.f);
+                const float t = std::clamp((distance - 200.f) / 1500.f, 0.f, 1.f);
+                const float f = std::min(std::pow(t, 0.65f), 0.85f);
+                const float nearRgb[]{0.12f, 0.15f, 0.20f};
+                const float farRgb[]{0.55f, 0.65f, 0.75f};
+                for (int ch = 0; ch < 4; ++ch) {
+                    float expected = tint[ch];
+                    if (winner && ch < 3) {
+                        const auto bits = PackedVector::XMConvertFloatToHalf(HalfAt(pristine, i, ch));
+                        const float src = PackedVector::XMConvertHalfToFloat(static_cast<PackedVector::HALF>(
+                            bits & (ch == 2 ? 0x7fe0u : 0x7ff0u)));
+                        const float fog = nearRgb[ch] + f * (farRgb[ch] - nearRgb[ch]);
+                        expected = ((1.f-f)*src + f*fog) / 1.2f;
+                    }
+                    mismatch += !(std::abs(HalfAt(adjusted, i, ch) - expected) < 0.002f);
+                }
+            }
+            CHECK(mismatch == 0u);
+
+            // The packed comparison must reproduce the FP16 snapshot exactly.
+            // Scaled views deliberately take the full copy fallback.
+            composite();
+            REQUIRE(r.CaptureBeforeFog(color.rtv.Get(), color.srv.Get()));
+            CHECK(r.HasFogMask() == (scale == 1.f));
+            ctx->ClearRenderTargetView(color.rtv.Get(), tint);
+            REQUIRE(r.RepairWaterHorizon(color.rtv.Get(), depth.dsv.Get(), level.viewport, post.srv.Get(), &imageFog));
+            CHECK_FALSE(r.HasFogMask());
+            CHECK(ReadTexels32(dev.Get(), ctx.Get(), color.tex.Get()) == adjusted);
+        }
+
+        // A different texture cannot certify this view. The classic repair
+        // remains valid after falling back to the full snapshot.
+        composite();
+        REQUIRE(r.CaptureBeforeFog(color.rtv.Get(), reflColor.srv.Get()));
+        CHECK_FALSE(r.HasFogMask());
+        CHECK(repair());
+        if (scale == 1.f) {
+            composite();
+            REQUIRE(r.CaptureBeforeFog(color.rtv.Get(), color.srv.Get()));
+            REQUIRE(r.HasFogMask());
+            CHECK_FALSE(repair()); // A deferred-only mask cannot restore classic grass.
+            CHECK_FALSE(r.HasFogMask());
+
+            // A tiny intervening HDR change can disappear in the native
+            // R11G11B10 source. Exercise all four lane positions separately.
+            SimImagePass neutral(dev.Get(), W, H);
+            for (unsigned lane = 0; lane < 4; ++lane) {
+                composite();
+                auto raw = ReadTexels32(dev.Get(), ctx.Get(), color.tex.Get());
+                neutral.Prepare(ctx.Get(), raw);
+                for (UINT y = lane >> 1; y < H; y += 2)
+                    for (UINT x = lane & 1u; x < W; x += 2)
+                        raw[(size_t(y) * W + x) * 2] ^= 1u;
+                ctx->UpdateSubresource(color.tex.Get(), 0, nullptr, raw.data(), W * 8, 0);
+                REQUIRE(r.CaptureBeforeFog(color.rtv.Get(), color.srv.Get()));
+                REQUIRE(r.HasFogMask());
+                ctx->ClearRenderTargetView(color.rtv.Get(), tint);
+                REQUIRE(r.RepairWaterHorizon(color.rtv.Get(), depth.dsv.Get(), level.viewport, post.srv.Get(), &neutral.fog));
+                const auto graded = ReadTexels32(dev.Get(), ctx.Get(), color.tex.Get());
+                std::size_t wrong = 0, protectedPixels = 0, repairedPixels = 0;
+                for (std::size_t i = 0; i < beforeZ.size(); ++i) {
+                    if (i % W < W / 2 || (beforeZ[i] & 0xffffffu) == 0xffffffu) continue;
+                    const bool changed = ((i % W & 1u) | ((i / W & 1u) << 1)) == lane;
+                    const bool untouched = HalfAt(graded, i, 0) == tint[0] && HalfAt(graded, i, 2) == tint[2];
+                    if (changed) ++protectedPixels;
+                    else ++repairedPixels;
+                    wrong += (changed != untouched) || HalfAt(graded, i, 3) != tint[3];
+                }
+                CHECK(protectedPixels > 100u);
+                CHECK(repairedPixels > 100u);
+                CHECK(wrong == 0u);
+            }
+        }
+
+        // A deferred pass has raw surface lighting in the private buffer.
+        // Losing any fog input must leave the native image untouched.
+        for (int slot = 0; slot < 4; ++slot) {
+            auto incomplete = imageFog;
+            incomplete.views[slot] = nullptr;
+            composite();
+            REQUIRE(r.CaptureBeforeFog(color.rtv.Get(), color.srv.Get()));
+            ctx->ClearRenderTargetView(color.rtv.Get(), tint);
+            const auto native = ReadTexels32(dev.Get(), ctx.Get(), color.tex.Get());
+            CHECK_FALSE(r.RepairWaterHorizon(color.rtv.Get(), depth.dsv.Get(), level.viewport, post.srv.Get(),
+                                              &incomplete));
+            CHECK_FALSE(repair());
+            const auto retained = ReadTexels32(dev.Get(), ctx.Get(), color.tex.Get());
+            CHECK(std::equal(native.begin(), native.end(), retained.begin(), retained.end()));
+        }
+
+        // An absent, incompatible, duplicate or prior-frame snapshot fails closed.
+        composite();
+        CHECK_FALSE(repair());
+        composite();
+        CHECK_FALSE(r.CaptureBeforeFog(reflColor.rtv.Get()));
+        CHECK_FALSE(repair());
+        composite();
+        REQUIRE(r.CaptureBeforeFog(color.rtv.Get()));
+        CHECK_FALSE(r.CaptureBeforeFog(color.rtv.Get()));
+        CHECK_FALSE(repair());
+        composite();
+        REQUIRE(r.CaptureBeforeFog(color.rtv.Get()));
+        composite();
+        CHECK_FALSE(repair());
+        composite();
+        REQUIRE(r.CaptureBeforeFog(color.rtv.Get()));
+        CHECK_FALSE(r.RepairWaterHorizon(color.rtv.Get(), depth.dsv.Get(), level.viewport, depth.srv.Get()));
+        CHECK_FALSE(repair());
+    }
+
+    // Atlas removal falls back to the white single-slice array (t10 always valid).
+    r.SetDiffuseAtlas(nullptr);
+    prepareSkyrimFrame();
+    REQUIRE(r.RenderIntoExternalTargets(params));
+
+    // The native G-buffer uses positive Z toward the eye. Skyrim's view
+    // matrix can instead store the forward axis in column three. Render
+    // the same tilted surface under both conventions, including the
+    // oblique hemisphere where clamping Z to zero loses information.
+    if (greenSlice == 1u) {
+        for (const float toward : { .8f, -.8f }) {
+            auto tilted = hero;
+            for (auto& v : tilted.assets.front().vertices)
+                v.octNormal = EncodeOctahedralSnorm16(.6f, -toward, 0.f);
+            REQUIRE(UploadSceneMove(r, tilted, &err));
+            auto view = makeFrame({0, -900, 0}, {0, -900, 0}, 0);
+            const float expected = (.5f + .6f / std::sqrt(8.f * (1.f + toward))) * 1023.f;
+            for (int orientation = 0; orientation < 2; ++orientation) {
+                CAPTURE(toward, orientation);
+                prepareSkyrimFrame();
+                REQUIRE(r.RenderIntoExternalTargets(view));
+                const auto normals = ReadTexels32(dev.Get(), ctx.Get(), normal.tex.Get());
+                size_t written = 0, matched = 0;
+                for (const auto code : normals) {
+                    if (code == 0) continue;
+                    ++written;
+                    const float x = float(code & 1023u), y = float((code >> 10u) & 1023u);
+                    matched += std::abs(x - expected) <= 3.f && std::abs(y - 511.5f) <= 3.f;
+                }
+                CHECK(written > 5000u);
+                CHECK(matched == written);
+                view.view._13 *= -1.f;
+                view.view._23 *= -1.f;
+                view.view._33 *= -1.f;
+            }
+        }
+    }
+
+    if (debugLayer) {
+        const auto msgs = r.DrainDebugMessages();
+        for (std::size_t i = 0; i < msgs.size() && i < 10; ++i) {
+            std::printf("  D3D11: %s\n", msgs[i].c_str());
+        }
+        CHECK(msgs.empty());
+    }
+    r.Shutdown();
+    // The borrowed device and context survive the renderer.
+    CHECK(dev.Get() != nullptr);
+    ctx->ClearState();
+}
+
+// -----------------------------------------------------------------------------------------------
+// Stage 2d-B: GPU paged cluster geometry streaming (fixed-budget VRAM pool)
+// -----------------------------------------------------------------------------------------------
+namespace
+{
+    std::unique_ptr<D3D11NaniteRenderer> MakeStreamingRenderer(std::uint32_t w, std::uint32_t h, std::uint64_t poolBytes,
+        bool& debugLayer, std::uint64_t budgetBytes = 8ull << 20u)
+    {
+        auto r = std::make_unique<D3D11NaniteRenderer>();
+        RendererConfig cfg;
+        cfg.width = w;
+        cfg.height = h;
+        cfg.enableDebugLayer = true;   // falls back silently when the SDK layers are missing
+        std::string err;
+        if (!r->Initialize(cfg, &err)) {
+            if (err.find("D3D11CreateDevice") != std::string::npos) {
+                SKIP("No hardware D3D11 adapter available: " << err);
+            }
+            FAIL("Renderer initialization failed: " << err);
+        }
+        ComPtr<ID3D11InfoQueue> queue;
+        debugLayer = SUCCEEDED(r->Device()->QueryInterface(IID_PPV_ARGS(&queue)));
+        r->SetGeometryStreaming(poolBytes, budgetBytes);
+        return r;
+    }
+
+    SceneInstance PlaceInstance(std::uint32_t asset, float x, float y, float z, float yaw, float scale)
+    {
+        SceneInstance i;
+        i.assetIndex = asset;
+        i.world = MakeInstanceTransform(x, y, z, yaw, scale);
+        return i;
+    }
+
+    void CheckNoDebugMessages(D3D11NaniteRenderer& r, bool debugLayer)
+    {
+        if (!debugLayer) {
+            return;
+        }
+        const auto msgs = r.DrainDebugMessages();
+        for (std::size_t i = 0; i < msgs.size() && i < 10; ++i) {
+            std::printf("  D3D11: %s\n", msgs[i].c_str());
+        }
+        CHECK(msgs.empty());
+    }
+
+    struct StreamTickResult
+    {
+        std::uint32_t ticks = 0;
+        GpuFrameStats stats{};
+        bool converged = false;
+    };
+
+    // tick = FlushStreamingSync (wait for every in-flight feedback readback, service every request that fits) + one
+    // frame. Converged when a tick uploads and evicts nothing. Every tick re-checks the residency invariant.
+    StreamTickResult TickUntilConverged(D3D11NaniteRenderer& r, const Camera& cam, const RenderSettings& s, std::uint32_t maxTicks,
+        const char* label)
+    {
+        StreamTickResult out;
+        for (out.ticks = 1; out.ticks <= maxTicks; ++out.ticks) {
+            const auto before = r.StreamingStats();
+            r.FlushStreamingSync();
+            const auto flushed = r.StreamingStats();
+            out.stats = RenderAndRead(r, cam, s, 1);
+            const auto& ss = r.StreamingStats();
+            const std::string inv = r.ValidateStreamingInvariants();
+            std::printf("[stream] %-8s tick %2u: +%3llu groups -%3llu evicted, resident %4u / %4u, pool %6.3f / %6.3f MiB, pending %3u, tris %8u\n",
+                label, out.ticks, static_cast<unsigned long long>(flushed.totalStreamedIn - before.totalStreamedIn),
+                static_cast<unsigned long long>(flushed.totalEvicted - before.totalEvicted), ss.residentGroups, ss.totalGroups, ss.poolUsedMB,
+                ss.poolBudgetMB, ss.pendingRequests, out.stats.VisibleTriangles());
+            INFO(label << " tick " << out.ticks << ": " << inv);
+            REQUIRE(inv.empty());
+            CHECK(ss.poolUsedMB <= ss.poolBudgetMB + 1e-9);
+            CHECK(out.stats.VisibleTriangles() > 0u);
+            if (flushed.totalStreamedIn == before.totalStreamedIn && flushed.totalEvicted == before.totalEvicted && out.ticks > 1) {
+                out.converged = true;
+                break;
+            }
+        }
+        return out;
+    }
+
+    double RelativeDiff(double a, double b)
+    {
+        return std::abs(a - b) / std::max(1.0, std::max(a, b));
+    }
+
+    void AddRefinementQuad(SnanAsset& asset, float y, float z, float half, float radius, int child, float error,
+        bool backFacing = false)
+    {
+        const auto i = static_cast<unsigned>(asset.groups.size());
+        auto& g = asset.groups.emplace_back();
+        g.clusterOffset = i;
+        g.clusterCount = 1;
+        g.depth = child >= 0 ? 1u : 0u;
+        g.center[1] = y;
+        g.center[2] = z;
+        g.radius = radius;
+        g.error = error;
+        auto& c = asset.clusters.emplace_back();
+        c.parentGroup = i;
+        c.refinedGroup = child;
+        c.center[1] = c.aabbMin[1] = c.aabbMax[1] = y;
+        c.radius = half * 1.42f;
+        c.aabbMin[0] = -half;
+        c.aabbMax[0] = half;
+        c.center[2] = z;
+        c.aabbMin[2] = z - half;
+        c.aabbMax[2] = z + half;
+        c.vertexOffset = i * 4;
+        c.triangleOffset = i * 2;
+        c.packedCounts = PackClusterCounts(4, 2);
+        const bool doubleSided = (asset.materials.front().flags & kMaterialFlagDoubleSided) != 0;
+        c.packedMeta = PackClusterMeta(0, static_cast<std::uint8_t>(g.depth), doubleSided ? kClusterFlagDoubleSided : kClusterFlagNone);
+        c.coneApex[1] = y;
+        c.coneApex[2] = z;
+        c.packedCone = backFacing ? PackConeSnorm8(0, 127, 0, 1) : PackConeSnorm8(0, 0, 0, 127);
+        for (unsigned corner = 0; corner < 4; ++corner) {
+            auto& v = asset.vertices.emplace_back();
+            v.pos[0] = corner & 1u ? half : -half;
+            v.pos[1] = y;
+            v.pos[2] = z + (corner & 2u ? half : -half);
+            v.colorRgba8 = 0xffffffffu;
+        }
+        asset.packedTriangles.push_back(backFacing ? 0x010200u : 0x020100u);
+        asset.packedTriangles.push_back(backFacing ? 0x030201u : 0x020301u);
+    }
+}
+
+TEST_CASE("Stage2d: a hidden coarse cluster can refine beyond an occluder", "[stage2d][gpu][streaming][refine-edge]")
+{
+    const bool reverse = GENERATE(false, true);
+    CAPTURE(reverse);
+    constexpr unsigned w = 481, h = 271;
+    const auto camera = MakeCamera({ 0, -1000, 0 }, { 0, 1, 0 });
+    Scene scene;
+    auto& asset = scene.assets.emplace_back();
+    asset.materials.emplace_back().flags = kMaterialFlagDoubleSided;
+    // The front wall hides both coarse quads. One fine quad extends past
+    // the wall. The other fine group fits entirely inside its silhouette.
+    AddRefinementQuad(asset, -200, 0, 160, 230, -1, 1.e20f);
+    AddRefinementQuad(asset, 0, 0, 300, 430, -1, 90);
+    AddRefinementQuad(asset, 0, 0, 20, 430, 1, 1.e20f);
+    AddRefinementQuad(asset, 40, 0, 24, 35, -1, 12);
+    AddRefinementQuad(asset, 40, 0, 18, 35, 3, 1.e20f);
+    scene.instances.push_back(PlaceInstance(0, 0, 0, 0, 0, 1));
+    std::string error;
+    RenderSettings s;
+    s.reverseZ = reverse;
+    s.enableHiZ = true;
+    s.errorThresholdPx = 1.f;
+    bool debug = false;
+    auto ref = MakeStreamingRenderer(w, h, 0, debug);
+    REQUIRE(UploadScene(*ref, scene, &error));
+    const auto full = RenderAndRead(*ref, camera, s, 3);
+    REQUIRE(full.VisibleTriangles() == 4u);
+    std::vector<std::uint32_t> reference, coarse, streamed;
+    REQUIRE(ref->ReadbackColorRgba8(reference));
+    CheckNoDebugMessages(*ref, debug);
+    ref.reset();
+
+    auto r = MakeStreamingRenderer(w, h, 1u << 20, debug);
+    REQUIRE(UploadScene(*r, scene, &error));
+    // Three pinned roots own no slots. Both refinements fit in two, even
+    // though the configured budget and the minimum group reserve allow more.
+    CHECK(r->StreamingStats().poolSlotsTotal == 2u);
+    // Establish the pyramid before requesting either child. A cold first
+    // frame without Hi-Z would request both through the normal draw path.
+    s.errorThresholdPx = 1000.f;
+    const auto warm = RenderAndRead(*r, camera, s, 3);
+    REQUIRE(warm.HiZCulledClusters() == 2u);
+    REQUIRE(r->ReadbackColorRgba8(coarse));
+    REQUIRE(ImageMismatch(coarse, reference) > 0.01);
+    REQUIRE(r->StreamingStats().residentGroups == 3u);
+    s.errorThresholdPx = 1.f;
+    const auto result = TickUntilConverged(*r, camera, s, 6, "silhouette");
+    REQUIRE(result.converged);
+    CHECK(r->StreamingStats().residentGroups == 4u);
+    CHECK(result.stats.VisibleTriangles() == full.VisibleTriangles());
+    REQUIRE(r->ReadbackColorRgba8(streamed));
+    CHECK(ImageMismatch(streamed, reference, 0) == 0.0);
+    CheckNoDebugMessages(*r, debug);
+}
+
+TEST_CASE("Stage2d: a frustum or cone rejection can still expose a finer silhouette", "[stage2d][gpu][streaming][refine-edge]")
+{
+    const bool reverse = GENERATE(false, true);
+    const bool cone = GENERATE(false, true);
+    CAPTURE(reverse, cone);
+    constexpr unsigned w = 481, h = 271;
+    const auto camera = MakeCamera({ 0, -1000, 0 }, { 0, 1, 0 });
+    Scene scene;
+    auto& asset = scene.assets.emplace_back();
+    asset.materials.emplace_back();
+    // At y=0 the upper frustum plane crosses z=577. The small parent is
+    // wholly above it, but the fine quad reaches down into the image.
+    // The cone variant instead puts a +Y facing parent at screen center.
+    const float z = cone ? 0.f : 690.f;
+    AddRefinementQuad(asset, 0, z, 300, 430, -1, 90);
+    AddRefinementQuad(asset, 0, z, 20, 430, 0, 1.e20f, cone);
+    // In the same visible instance, both bounds of this pair miss the view.
+    AddRefinementQuad(asset, 0, 1000, 24, 35, -1, 80);
+    AddRefinementQuad(asset, 0, 1000, 18, 35, 2, 1.e20f);
+    scene.instances.push_back(PlaceInstance(0, 0, 0, 0, 0, 1));
+    RenderSettings s;
+    s.reverseZ = reverse;
+    s.enableHiZ = false;
+    s.enableBackfaceCone = cone;
+    bool debug = false;
+    std::string error;
+    std::vector<std::uint32_t> reference, coarse, streamed;
+    auto ref = MakeStreamingRenderer(w, h, 0, debug);
+    REQUIRE(UploadScene(*ref, scene, &error));
+    const auto full = RenderAndRead(*ref, camera, s);
+    REQUIRE(full.VisibleTriangles() == 2u);
+    REQUIRE(ref->ReadbackColorRgba8(reference));
+    CheckNoDebugMessages(*ref, debug);
+    ref.reset();
+
+    auto r = MakeStreamingRenderer(w, h, 1u << 20, debug);
+    REQUIRE(UploadScene(*r, scene, &error));
+    const auto first = RenderAndRead(*r, camera, s);
+    REQUIRE(first.VisibleTriangles() == 0u);
+    REQUIRE(first.FrustumCulledClusters() == (cone ? 1u : 2u));
+    REQUIRE(first.ConeCulledClusters() == (cone ? 1u : 0u));
+    REQUIRE(r->ReadbackColorRgba8(coarse));
+    REQUIRE(ImageMismatch(coarse, reference) > 0.01);
+    REQUIRE(r->StreamingStats().residentGroups == 2u);
+    r->FlushStreamingSync();
+    CHECK(r->StreamingStats().totalStreamedIn == 1u);
+    CHECK(r->StreamingStats().residentGroups == 3u);
+    CHECK(RenderAndRead(*r, camera, s).VisibleTriangles() == full.VisibleTriangles());
+    REQUIRE(r->ReadbackColorRgba8(streamed));
+    CHECK(ImageMismatch(streamed, reference, 0) == 0.0);
+    CHECK(r->ValidateStreamingInvariants().empty());
+    CheckNoDebugMessages(*r, debug);
+}
+
+TEST_CASE("Stage2d: tiny-budget GPU paged streaming renders pinned roots on frame 1 and converges crack-free", "[stage2d][gpu][streaming]")
+{
+    // Multi-LOD scene: a dense hero rock flanked by boulders, pines and a tower (every asset is a multi-level DAG).
+    Scene scene;
+    scene.name = "Streaming multi-LOD";
+    scene.assets = { GetCachedProceduralAsset(ProceduralShape::HeroRock, 1u), GetCachedProceduralAsset(ProceduralShape::Boulder, 3u),
+                     GetCachedProceduralAsset(ProceduralShape::PineTree, 5u), GetCachedProceduralAsset(ProceduralShape::Tower, 7u) };
+    scene.assetNames = { "HeroRock", "Boulder", "PineTree", "Tower" };
+    scene.instances = { PlaceInstance(0, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f), PlaceInstance(1, -1500.0f, 700.0f, 0.0f, 0.4f, 1.0f),
+                        PlaceInstance(1, 1500.0f, 900.0f, 0.0f, 1.9f, 1.0f), PlaceInstance(2, -700.0f, 1600.0f, 0.0f, 0.0f, 1.0f),
+                        PlaceInstance(3, 900.0f, 2300.0f, 0.0f, 0.7f, 1.0f) };
+    const Camera cam = MakeCamera({ 0.0f, -5200.0f, 600.0f }, { 0.0f, 0.99f, -0.12f });
+    RenderSettings s;
+    s.enableHiZ = false;            // deterministic cut for the exact static comparison
+    s.enableBackfaceCone = false;
+    s.errorThresholdPx = 1.0f;
+    std::string err;
+
+    // Static reference (every vertex & triangle uploaded).
+    bool debugRef = false;
+    auto ref = MakeStreamingRenderer(1280, 720, 0, debugRef);
+    REQUIRE(UploadScene(*ref, scene, &err));
+    REQUIRE_FALSE(ref->IsStreamingGeometry());
+    const GpuFrameStats refStats = RenderAndRead(*ref, cam, s, 2);
+    std::vector<std::uint32_t> refImage;
+    REQUIRE(ref->ReadbackColorRgba8(refImage));
+    const std::uint64_t staticBytes = ref->Summary().staticGeometryBytes;
+    ref.reset();
+
+    // 2 MiB pool: far smaller than the scene.
+    constexpr std::uint64_t kPool = 2ull << 20u;
+    bool debugLayer = false;
+    auto r = MakeStreamingRenderer(1280, 720, kPool, debugLayer);
+    REQUIRE(UploadScene(*r, scene, &err));
+    REQUIRE(r->IsStreamingGeometry());
+    const auto& ss0 = r->StreamingStats();
+    std::printf("[stream] scene %.2f MiB static geometry, pool %.2f MiB (%u slots), pinned roots %u / %u groups (%.3f MiB), debug layer %s\n",
+        static_cast<double>(staticBytes) / 1048576.0, ss0.poolBudgetMB, ss0.poolSlotsTotal, ss0.pinnedRootGroups, ss0.totalGroups, ss0.pinnedMB,
+        debugLayer ? "ON" : "unavailable");
+    CHECK(staticBytes > kPool);
+    CHECK(ss0.poolBudgetMB <= 2.0 + 1e-9);
+    CHECK(ss0.residentGroups == ss0.pinnedRootGroups);
+    CHECK(r->Summary().geometryBytes < staticBytes);
+
+    // Frame 1: only the pinned roots are resident, and they already cover every instance.
+    const GpuFrameStats first = RenderAndRead(*r, cam, s, 1);
+    REQUIRE(first.valid);
+    std::printf("[stream] frame 1 (roots only): tris=%u clusters=%u | static full-detail cut: tris=%u clusters=%u\n", first.VisibleTriangles(),
+        first.DrawnClusters(), refStats.VisibleTriangles(), refStats.DrawnClusters());
+    CHECK(first.VisibleInstances() == refStats.VisibleInstances());
+    CHECK(first.VisibleTriangles() > 0u);
+    CHECK(first.VisibleTriangles() < refStats.VisibleTriangles());
+    CHECK(first.OverflowFlags() == 0u);
+    CHECK(r->ValidateStreamingInvariants().empty());
+    CheckNoDebugMessages(*r, debugLayer);
+
+    // Streaming ticks (FlushStreamingSync + 1 frame): one DAG level per tick, since requests come from the visible
+    // fallback clusters of the deepest resident level.
+    std::uint32_t prevTris = first.VisibleTriangles();
+    int regressions = 0;
+    StreamTickResult res;
+    for (res.ticks = 1; res.ticks <= 10; ++res.ticks) {
+        const std::uint64_t streamedBefore = r->StreamingStats().totalStreamedIn;
+        r->FlushStreamingSync();
+        const std::uint64_t streamedNow = r->StreamingStats().totalStreamedIn - streamedBefore;
+        res.stats = RenderAndRead(*r, cam, s, 1);
+        const auto& ss = r->StreamingStats();
+        std::printf("[stream] tick %2u: +%3llu groups, resident %3u / %3u groups, pool %.3f / %.3f MiB, tris %u\n", res.ticks,
+            static_cast<unsigned long long>(streamedNow), ss.residentGroups, ss.totalGroups, ss.poolUsedMB, ss.poolBudgetMB,
+            res.stats.VisibleTriangles());
+        const std::string inv = r->ValidateStreamingInvariants();
+        INFO("tick " << res.ticks << ": " << inv);
+        REQUIRE(inv.empty());
+        CHECK(ss.poolUsedMB <= ss.poolBudgetMB + 1e-9);
+        if (res.stats.VisibleTriangles() + res.stats.VisibleTriangles() / 100u < prevTris) {
+            ++regressions;   // refining never removes detail (frustum culling of finer bounds aside)
+        }
+        prevTris = res.stats.VisibleTriangles();
+        if (streamedNow == 0 && ss.pendingRequests == 0) {
+            res.converged = true;   // the GPU asked for nothing new: the cut is the full-detail cut
+            break;
+        }
+    }
+    const auto& ss = r->StreamingStats();
+    std::vector<std::uint32_t> image;
+    REQUIRE(r->ReadbackColorRgba8(image));
+    const double mismatch = ImageMismatch(image, refImage);
+    std::printf("[stream] converged=%d after %u ticks: tris %u vs static %u (%.3f%%), image mismatch %.4f%%, resident %u / %u, pool %.3f / %.3f MiB, "
+                "streamed %llu\n",
+        res.converged ? 1 : 0, res.ticks, res.stats.VisibleTriangles(), refStats.VisibleTriangles(),
+        100.0 * RelativeDiff(res.stats.VisibleTriangles(), refStats.VisibleTriangles()), mismatch * 100.0, ss.residentGroups, ss.totalGroups,
+        ss.poolUsedMB, ss.poolBudgetMB, static_cast<unsigned long long>(ss.totalStreamedIn));
+    CHECK(res.converged);
+    CHECK(regressions == 0);
+    CHECK(res.stats.VisibleTriangles() > first.VisibleTriangles() * 3u);
+    CHECK(RelativeDiff(res.stats.VisibleTriangles(), refStats.VisibleTriangles()) < 0.005);
+    CHECK(mismatch < 0.005);
+    CHECK(res.stats.OverflowFlags() == 0u);
+    CHECK(ss.residentGroups < ss.totalGroups);   // the pool never held the whole scene
+    CHECK(ss.poolUsedMB <= ss.poolBudgetMB + 1e-9);
+    CHECK(r->ValidateStreamingInvariants().empty());
+    CheckNoDebugMessages(*r, debugLayer);
+}
+
+TEST_CASE("Stage2d: LRU eviction on a 180-degree turn keeps the monotonic residency invariant and reconverges", "[stage2d][gpu][streaming]")
+{
+    // Two disjoint fields of different assets: north (hero rocks) and south (towers + boulders). Turning 180 degrees
+    // swaps the whole working set, so a pool that fits one side but not both must evict.
+    Scene scene;
+    scene.name = "Streaming north/south";
+    scene.assets = { GetCachedProceduralAsset(ProceduralShape::HeroRock, 1u), GetCachedProceduralAsset(ProceduralShape::HeroRock, 2u),
+                     GetCachedProceduralAsset(ProceduralShape::Tower, 11u), GetCachedProceduralAsset(ProceduralShape::Boulder, 13u),
+                     GetCachedProceduralAsset(ProceduralShape::HeroRock, 3u) };
+    scene.assetNames = { "HeroRockA", "HeroRockB", "Tower", "Boulder", "HeroRockC" };
+    scene.instances = { PlaceInstance(0, -900.0f, 3500.0f, 0.0f, 0.0f, 1.0f), PlaceInstance(1, 900.0f, 4200.0f, 0.0f, 1.0f, 1.0f),
+                        PlaceInstance(2, -800.0f, -3600.0f, 0.0f, 0.3f, 1.0f), PlaceInstance(3, 600.0f, -3000.0f, 0.0f, 0.0f, 1.0f),
+                        PlaceInstance(4, 1200.0f, -4300.0f, 0.0f, 2.0f, 1.0f) };
+    const Camera north = MakeCamera({ 0.0f, 0.0f, 300.0f }, { 0.0f, 1.0f, -0.05f });
+    const Camera south = MakeCamera({ 0.0f, 0.0f, 300.0f }, { 0.0f, -1.0f, -0.05f });
+    RenderSettings s;
+    s.enableHiZ = false;
+    s.enableBackfaceCone = false;
+    s.errorThresholdPx = 1.0f;
+    std::string err;
+
+    // Static references for both views.
+    bool debugRef = false;
+    auto ref = MakeStreamingRenderer(1280, 720, 0, debugRef);
+    REQUIRE(UploadScene(*ref, scene, &err));
+    const GpuFrameStats refNorth = RenderAndRead(*ref, north, s, 2);
+    std::vector<std::uint32_t> refNorthImg, refSouthImg;
+    REQUIRE(ref->ReadbackColorRgba8(refNorthImg));
+    const GpuFrameStats refSouth = RenderAndRead(*ref, south, s, 2);
+    REQUIRE(ref->ReadbackColorRgba8(refSouthImg));
+    const std::uint64_t staticBytes = ref->Summary().staticGeometryBytes;
+    ref.reset();
+
+    // Working sets (pool large enough for everything).
+    double wsNorth = 0.0, wsBoth = 0.0;
+    {
+        bool dbg = false;
+        auto big = MakeStreamingRenderer(1280, 720, 256ull << 20u, dbg);
+        REQUIRE(UploadScene(*big, scene, &err));
+        RenderAndRead(*big, north, s, 1);
+        REQUIRE(TickUntilConverged(*big, north, s, 40, "size-N").converged);
+        wsNorth = big->StreamingStats().poolUsedMB;
+        RenderAndRead(*big, south, s, 1);
+        REQUIRE(TickUntilConverged(*big, south, s, 40, "size-S").converged);
+        wsBoth = big->StreamingStats().poolUsedMB;
+        CHECK(big->StreamingStats().totalEvicted == 0u);
+    }
+    const double wsSouth = wsBoth - wsNorth;
+    const double poolMB = std::max(wsNorth, wsSouth) * 1.15;
+    std::printf("[stream] static %.2f MiB; working sets north %.3f MiB, south %.3f MiB -> pool %.3f MiB (< %.3f MiB for both)\n",
+        static_cast<double>(staticBytes) / 1048576.0, wsNorth, wsSouth, poolMB, wsBoth);
+    REQUIRE(wsNorth > 0.0);
+    REQUIRE(wsSouth > 0.0);
+    REQUIRE(poolMB < wsBoth);
+
+    bool debugLayer = false;
+    auto r = MakeStreamingRenderer(1280, 720, static_cast<std::uint64_t>(poolMB * 1048576.0), debugLayer);
+    REQUIRE(UploadScene(*r, scene, &err));
+
+    // 1. Converge looking north.
+    RenderAndRead(*r, north, s, 1);
+    const StreamTickResult n1 = TickUntilConverged(*r, north, s, 40, "north");
+    REQUIRE(n1.converged);
+    CHECK(r->StreamingStats().totalEvicted == 0u);
+    CHECK(RelativeDiff(n1.stats.VisibleTriangles(), refNorth.VisibleTriangles()) < 0.005);
+
+    // 2. Instant 180-degree turn: frame 1 shows the pinned coarse south field (no blank view), then LRU eviction
+    //    of the now-invisible north groups makes room for the south working set.
+    const GpuFrameStats turn = RenderAndRead(*r, south, s, 1);
+    std::printf("[stream] turn frame: tris=%u (static south %u)\n", turn.VisibleTriangles(), refSouth.VisibleTriangles());
+    CHECK(turn.VisibleTriangles() > 0u);
+    CHECK(turn.VisibleInstances() == refSouth.VisibleInstances());
+    const StreamTickResult s1 = TickUntilConverged(*r, south, s, 40, "south");
+    REQUIRE(s1.converged);
+    const auto& afterSouth = r->StreamingStats();
+    std::vector<std::uint32_t> southImg;
+    REQUIRE(r->ReadbackColorRgba8(southImg));
+    const double southMismatch = ImageMismatch(southImg, refSouthImg);
+    std::printf("[stream] south settled: tris %u vs static %u, mismatch %.4f%%, evicted %llu groups, pool %.3f / %.3f MiB\n",
+        s1.stats.VisibleTriangles(), refSouth.VisibleTriangles(), southMismatch * 100.0,
+        static_cast<unsigned long long>(afterSouth.totalEvicted), afterSouth.poolUsedMB, afterSouth.poolBudgetMB);
+    CHECK(afterSouth.totalEvicted > 0u);
+    CHECK(afterSouth.poolUsedMB <= afterSouth.poolBudgetMB + 1e-9);
+    CHECK(RelativeDiff(s1.stats.VisibleTriangles(), refSouth.VisibleTriangles()) < 0.005);
+    CHECK(southMismatch < 0.005);
+
+    // 3. Turn back north: reconverges to the static cut again (south evicted in turn).
+    const std::uint64_t evictedBefore = afterSouth.totalEvicted;
+    RenderAndRead(*r, north, s, 1);
+    const StreamTickResult n2 = TickUntilConverged(*r, north, s, 40, "north-2");
+    REQUIRE(n2.converged);
+    std::vector<std::uint32_t> northImg;
+    REQUIRE(r->ReadbackColorRgba8(northImg));
+    const double northMismatch = ImageMismatch(northImg, refNorthImg);
+    std::printf("[stream] north again: tris %u vs static %u, mismatch %.4f%%, evicted +%llu\n", n2.stats.VisibleTriangles(),
+        refNorth.VisibleTriangles(), northMismatch * 100.0,
+        static_cast<unsigned long long>(r->StreamingStats().totalEvicted - evictedBefore));
+    CHECK(r->StreamingStats().totalEvicted > evictedBefore);
+    CHECK(RelativeDiff(n2.stats.VisibleTriangles(), refNorth.VisibleTriangles()) < 0.005);
+    CHECK(northMismatch < 0.005);
+    CHECK(r->ValidateStreamingInvariants().empty());
+    CheckNoDebugMessages(*r, debugLayer);
+}
+
+namespace {
+// A headless D3D11 driver may complete multiple staging copies together.
+// An empty poll is neither proof of convergence nor a residency change.
+// Demand eight different completed feedback batches with no outstanding
+// requests or intervening uploads, evictions, disk reads or dropped frames.
+struct SettledFeedback {
+    std::uint32_t quiet{}, lastBusy{};
+    std::uint64_t lastFrame{};
+    bool observed{};
+    void observe(const GeometryStreamingStats& s, std::uint32_t frame) {
+        const bool fresh = s.feedbackReadbacks && (!observed || s.feedbackFrame > lastFrame);
+        if (fresh) {
+            observed = true;
+            lastFrame = s.feedbackFrame;
+        }
+        if (s.streamedInThisFrame || s.evictedThisFrame || s.pendingRequests || s.diskReadsInFlight ||
+            s.diskReadsThisFrame || s.diskDeferredThisFrame || s.feedbackDropped) {
+            quiet = 0;
+            lastBusy = frame + 1;
+        } else if (fresh) {
+            ++quiet;
+        }
+    }
+};
+}
+
+TEST_CASE("Streaming needs fresh feedback and resets on work between polls", "[streaming][feedback]")
+{
+    SettledFeedback state;
+    GeometryStreamingStats sample{};
+    for (unsigned i = 0; i < 8; ++i) {
+        sample.feedbackFrame = 2 * i;
+        sample.feedbackReadbacks = 2;
+        state.observe(sample, 2 * i);
+        state.observe(sample, 2 * i);
+        sample.feedbackReadbacks = 0;
+        state.observe(sample, 2 * i + 1);
+        CHECK(state.quiet == i + 1);
+    }
+    sample.pendingRequests = 1;
+    state.observe(sample, 16);
+    CHECK(state.quiet == 0);
+    sample.pendingRequests = 0;
+    sample.feedbackReadbacks = 1;
+    state.observe(sample, 17);
+    CHECK(state.quiet == 0);
+    ++sample.feedbackFrame;
+    state.observe(sample, 18);
+    CHECK(state.quiet == 1);
+    sample.feedbackReadbacks = 0;
+    sample.diskReadsInFlight = 1;
+    state.observe(sample, 19);
+    CHECK(state.quiet == 0);
+}
+
+TEST_CASE("Stage2d: non-stalling streaming with Hi-Z and a per-frame upload budget", "[stage2d][gpu][streaming]")
+{
+    // Production path: no FlushStreamingSync, 2-phase Hi-Z + cone culling on, 256 KiB upload budget per frame.
+    const Scene scene = BuildTamrielScaleBenchmarkScene(5000);
+    bool debugLayer = false;
+    auto r = MakeStreamingRenderer(1280, 720, 24ull << 20u, debugLayer, 256ull << 10u);
+    std::string err;
+    REQUIRE(UploadScene(*r, scene, &err));
+    REQUIRE(r->IsStreamingGeometry());
+    RenderSettings s;
+    const Camera cam = CameraFromScene(scene);
+    std::uint32_t maxUploaded = 0;
+    double maxUploadMB = 0.0;
+    SettledFeedback settled;
+    for (std::uint32_t frame = 0; frame < 600 && settled.quiet < 8; ++frame) {
+        r->RenderFrame(cam, s);
+        const auto& ss = r->StreamingStats();
+        maxUploaded = std::max(maxUploaded, ss.streamedInThisFrame);
+        maxUploadMB = std::max(maxUploadMB, ss.uploadedMBThisFrame);
+        settled.observe(ss, frame);
+        REQUIRE(r->ValidateStreamingInvariants().empty());
+    }
+    const GpuFrameStats st = r->ReadbackLastFrameStats();
+    const auto& ss = r->StreamingStats();
+    std::printf("[stream] Hi-Z budgeted: settled after %u frames, peak %u groups / %.3f MiB per frame, resident %u / %u, pool %.2f / %.2f MiB, "
+                "tris %u, readback drops %u\n",
+        settled.lastBusy, maxUploaded, maxUploadMB, ss.residentGroups, ss.totalGroups, ss.poolUsedMB, ss.poolBudgetMB, st.VisibleTriangles(),
+        ss.feedbackDropped);
+    CHECK(settled.quiet >= 8u);
+    CHECK(maxUploadMB <= 0.25 + 0.1);   // budget honoured (one closure may overshoot by at most a few groups)
+    CHECK(st.VisibleTriangles() > 0u);
+    CHECK(st.OverflowFlags() == 0u);
+    CHECK(ss.feedbackDropped == 0u);
+    CheckNoDebugMessages(*r, debugLayer);
+}
+
+// -----------------------------------------------------------------------------------------------
+// Stage 2e-B: disk-backed cluster streaming (metadata + roots in RAM, every other DAG group read from .snan on a
+// background DiskPageLoader thread) and the GPU distant grass renderer.
+// -----------------------------------------------------------------------------------------------
+namespace
+{
+    struct TempDir
+    {
+        std::filesystem::path path;
+        explicit TempDir(const char* name)
+        {
+            path = std::filesystem::temp_directory_path() / (std::string(name) + "_" + std::to_string(GetCurrentProcessId()));
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+            std::filesystem::create_directories(path);
+        }
+        ~TempDir()
+        {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    };
+
+    std::uint64_t GeometryBytes(const SnanAsset& a)
+    {
+        return a.vertices.size() * sizeof(SnanGpuVertex) + a.packedTriangles.size() * 4ull;
+    }
+
+    // Saves every asset of `scene` to <dir>/asset<i>.snan and reloads them with the metadata + roots reader.
+    Scene MakeDiskBackedScene(const Scene& scene, const std::filesystem::path& dir, std::uint64_t& fullBytes, std::uint64_t& rootBytes)
+    {
+        Scene disk = scene;
+        disk.assets.clear();
+        auto store = std::make_shared<DiskBackingStore>();
+        fullBytes = rootBytes = 0;
+        for (std::size_t i = 0; i < scene.assets.size(); ++i) {
+            const auto file = dir / ("asset" + std::to_string(i) + ".snan");
+            std::string err;
+            REQUIRE(SaveSnanFile(file, scene.assets[i], &err));
+            SnanAsset partial;
+            SnanDiskSource source;
+            SnanPartialLoadStats stats;
+            INFO(file.string() << ": " << err);
+            REQUIRE(LoadSnanMetadataAndRoots(file, static_cast<std::uint32_t>(i), true, partial, source, &stats, &err));
+            REQUIRE(source.Valid());
+            REQUIRE_FALSE(stats.fullyFiltered);
+            CHECK(partial.clusters.size() == scene.assets[i].clusters.size());
+            CHECK(partial.groups.size() == scene.assets[i].groups.size());
+            // Only the coarse root groups' geometry is in RAM; the fine LODs stay in the file.
+            CHECK(partial.vertices.size() < scene.assets[i].vertices.size());
+            CHECK(stats.rootGeometryBytes == GeometryBytes(partial));
+            CHECK(stats.rootGeometryBytes + stats.diskGeometryBytes == GeometryBytes(scene.assets[i]));
+            CHECK(stats.bytesRead < std::filesystem::file_size(file));
+            fullBytes += GeometryBytes(scene.assets[i]);
+            rootBytes += GeometryBytes(partial);
+            store->files.push_back(file);
+            disk.assets.push_back(std::move(partial));
+            disk.assetDiskSources.push_back(source);
+        }
+        disk.diskStore = store;
+        return disk;
+    }
+}
+
+TEST_CASE("A detached upload can replace an empty scene without changing the rendered image", "[gpu][upload]")
+{
+    bool debug = false;
+    auto r = MakeStreamingRenderer(512, 256, 0, debug);
+    D3D11_FEATURE_DATA_THREADING caps{};
+    const bool allowed = !(r->Device()->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED) &&
+        SUCCEEDED(r->Device()->CheckFeatureSupport(D3D11_FEATURE_THREADING, &caps, sizeof(caps))) && caps.DriverConcurrentCreates;
+    auto target = r->NewUploadTarget();
+    REQUIRE(bool(target) == allowed);
+    if (!allowed) return;
+    CHECK_FALSE(target->NewUploadTarget());
+    CHECK_FALSE(r->AdoptUpload(*target));
+    const auto scene = BuildSingleHeroFlyInScene();
+    const auto cam = MakeCamera({0, -1800, 0}, {0, 1, 0});
+    RenderSettings settings;
+    settings.enableHiZ = false;
+    std::string err;
+    REQUIRE(UploadScene(*r, scene, &err));
+    const auto stats = RenderAndRead(*r, cam, settings, 2);
+    REQUIRE(stats.VisibleTriangles() > 0);
+    std::vector<std::uint32_t> original;
+    REQUIRE(r->ReadbackColorRgba8(original));
+    TempDir dir("snan_upload_test");
+    for (const bool stream : {true, false}) {
+        CAPTURE(stream);
+        std::uint64_t full{}, roots{};
+        auto source = stream ? MakeDiskBackedScene(scene, dir.path, full, roots) : scene;
+        target = r->NewUploadTarget();
+        REQUIRE(target);
+        target->SetGeometryStreamingMB(stream ? 8 : 0, 8);
+        bool uploaded = false;
+        std::exception_ptr failure;
+        std::jthread worker([&] {
+            try {
+                uploaded = UploadSceneMove(*target, source, &err);
+                target->ReleaseSceneSourceData();
+            } catch (...) { failure = std::current_exception(); }
+        });
+        const auto stillActive = RenderAndRead(*r, cam, settings, 1);
+        worker.join();
+        if (failure) std::rethrow_exception(failure);
+        INFO(err);
+        REQUIRE(uploaded);
+        CHECK(stillActive.VisibleTriangles() == stats.VisibleTriangles());
+        CHECK_FALSE(r->AdoptUpload(*target));
+        r->ReleaseSceneBuffers();
+        REQUIRE(r->AdoptUpload(*target));
+        CHECK_FALSE(r->AdoptUpload(*target));
+        target.reset();
+        CHECK(r->StreamingStats().diskBacked == stream);
+        CHECK(r->FullGeometryBatches() == (stream ? 0u : 1u));
+        if (stream) {
+            const auto result = TickUntilConverged(*r, cam, settings, 20, "upload");
+            REQUIRE(result.converged);
+            CHECK(r->StreamingStats().diskReadsTotal > 0);
+            CHECK(r->StreamingStats().diskReadErrors == 0);
+        } else {
+            CHECK(RenderAndRead(*r, cam, settings, 2).VisibleTriangles() == stats.VisibleTriangles());
+        }
+        std::vector<std::uint32_t> image;
+        REQUIRE(r->ReadbackColorRgba8(image));
+        CHECK(ImageMismatch(original, image, 0) == 0.0);
+        if (debug) CHECK(r->DrainDebugMessages().empty());
+    }
+}
+
+TEST_CASE("Stage2e: disk-backed streaming loads roots only, streams fine LODs from .snan and converges to the static image",
+    "[stage2e][gpu][streaming][disk]")
+{
+    Scene scene;
+    scene.name = "Disk-backed multi-LOD";
+    scene.assets = { GetCachedProceduralAsset(ProceduralShape::HeroRock, 1u), GetCachedProceduralAsset(ProceduralShape::Boulder, 3u),
+                     GetCachedProceduralAsset(ProceduralShape::PineTree, 5u), GetCachedProceduralAsset(ProceduralShape::Tower, 7u) };
+    scene.assetNames = { "HeroRock", "Boulder", "PineTree", "Tower" };
+    scene.instances = { PlaceInstance(0, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f), PlaceInstance(1, -1500.0f, 700.0f, 0.0f, 0.4f, 1.0f),
+                        PlaceInstance(1, 1500.0f, 900.0f, 0.0f, 1.9f, 1.0f), PlaceInstance(2, -700.0f, 1600.0f, 0.0f, 0.0f, 1.0f),
+                        PlaceInstance(3, 900.0f, 2300.0f, 0.0f, 0.7f, 1.0f) };
+    const Camera cam = MakeCamera({ 0.0f, -5200.0f, 600.0f }, { 0.0f, 0.99f, -0.12f });
+    RenderSettings s;
+    s.enableHiZ = false;
+    s.enableBackfaceCone = false;
+    s.errorThresholdPx = 1.0f;
+    std::string err;
+
+    // Static reference: every vertex and triangle uploaded from RAM.
+    bool debugRef = false;
+    auto ref = MakeStreamingRenderer(1280, 720, 0, debugRef);
+    REQUIRE(UploadScene(*ref, scene, &err));
+    const GpuFrameStats refStats = RenderAndRead(*ref, cam, s, 2);
+    std::vector<std::uint32_t> refImage;
+    REQUIRE(ref->ReadbackColorRgba8(refImage));
+    ref.reset();
+
+    TempDir dir("snan_disk_stream_test");
+    std::uint64_t fullBytes = 0, rootBytes = 0;
+    Scene disk = MakeDiskBackedScene(scene, dir.path, fullBytes, rootBytes);
+    std::printf("[disk] %zu .snan files: geometry %.3f MiB total, %.3f MiB (roots) loaded into RAM = %.1f%%\n", disk.assets.size(),
+        static_cast<double>(fullBytes) / 1048576.0, static_cast<double>(rootBytes) / 1048576.0, 100.0 * static_cast<double>(rootBytes) / static_cast<double>(fullBytes));
+    CHECK(rootBytes * 3u < fullBytes);
+
+    // A partial asset can never be committed without a streaming pool.
+    {
+        bool dbg = false;
+        auto noPool = MakeStreamingRenderer(320, 180, 0, dbg);
+        CHECK_FALSE(UploadScene(*noPool, disk, &err));
+    }
+
+    // 1. Deterministic path: FlushStreamingSync waits for the background reads.
+    constexpr std::uint64_t kPool = 2ull << 20u;
+    bool debugLayer = false;
+    auto r = MakeStreamingRenderer(1280, 720, kPool, debugLayer);
+    std::weak_ptr<const DiskBackingStore> oldStore = disk.diskStore;
+    REQUIRE(UploadSceneMove(*r, disk, &err));
+    disk.diskStore.reset();
+    CHECK_FALSE(oldStore.expired());
+    r->ReleaseSceneSourceData();
+    CHECK(disk.assets.empty());
+    REQUIRE(r->IsStreamingGeometry());
+    const auto& ss0 = r->StreamingStats();
+    CHECK(ss0.diskBacked);
+    CHECK(ss0.diskBackedAssets == 4u);
+    CHECK(ss0.cpuBackingStoreMB == 0.0);   // the fine LOD vertex / triangle arrays are NOT retained in RAM
+    CHECK(ss0.residentGroups == ss0.pinnedRootGroups);
+
+    const GpuFrameStats first = RenderAndRead(*r, cam, s, 1);
+    CHECK(first.VisibleInstances() == refStats.VisibleInstances());
+    CHECK(first.VisibleTriangles() > 0u);
+    CHECK(first.VisibleTriangles() < refStats.VisibleTriangles());
+    const StreamTickResult res = TickUntilConverged(*r, cam, s, 20, "disk");
+    REQUIRE(res.converged);
+    std::vector<std::uint32_t> image;
+    REQUIRE(r->ReadbackColorRgba8(image));
+    const double mismatch = ImageMismatch(image, refImage, 0);
+    const auto& ss = r->StreamingStats();
+    std::printf("[disk] sync: converged after %u ticks, tris %u vs static %u, image mismatch %.4f%%, %llu disk reads (%.3f MiB, %.2f ms worker I/O),"
+                " errors %llu, open handles %u, CPU backing store %.1f MiB, payload cache %.3f MiB\n",
+        res.ticks, res.stats.VisibleTriangles(), refStats.VisibleTriangles(), mismatch * 100.0, static_cast<unsigned long long>(ss.diskReadsTotal),
+        ss.diskReadMBTotal, ss.diskReadMsTotal, static_cast<unsigned long long>(ss.diskReadErrors), ss.openFileHandles, ss.cpuBackingStoreMB,
+        ss.diskReadyMB);
+    CHECK(res.stats.VisibleTriangles() == refStats.VisibleTriangles());
+    CHECK(mismatch == 0.0);
+    CHECK(ss.diskReadsTotal > 0u);
+    CHECK(ss.diskReadErrors == 0u);
+    CHECK(ss.cpuBackingStoreMB == 0.0);
+    CHECK(ss.residentGroups < ss.totalGroups);
+    CHECK(r->ValidateStreamingInvariants().empty());
+    r->RenderFrame(cam, s); // unresolved query from the previous world
+    const auto resumeFrame = r->NextFrameIndex();
+    r->InvalidateExternalHistory();
+    CHECK(r->HasScene());
+    CHECK(r->IsStreamingGeometry());
+    CHECK_FALSE(r->ReadbackLastFrameStats().valid);
+    CHECK_FALSE(r->ReadbackLastFrameTimings().valid);
+    CHECK_FALSE(oldStore.expired());
+    CHECK(RenderAndRead(*r, cam, s, 1).VisibleTriangles() == refStats.VisibleTriangles());
+    r->ReleaseSceneBuffers();
+    r->ReleaseSceneBuffers();
+    CHECK(oldStore.expired());
+    CHECK_FALSE(r->HasScene());
+    CHECK_FALSE(r->IsStreamingGeometry());
+    CHECK_FALSE(r->ReadbackLastFrameStats().valid);
+    CHECK_FALSE(r->LatestTimings().valid);
+    CHECK(r->NextFrameIndex() == resumeFrame + 1);
+    CHECK(r->StreamingStats().openFileHandles == 0);
+    CHECK(r->Summary().gpuBytes == 0);
+    CHECK_FALSE(r->SetConditionVisibilityMask({}));
+    r->SetCellVisible(0, false);
+    REQUIRE(UploadScene(*r, scene, &err));
+    REQUIRE(TickUntilConverged(*r, cam, s, 20, "reload").converged);
+    REQUIRE(r->ReadbackColorRgba8(image));
+    CHECK(ImageMismatch(image, refImage, 0) == 0.0);
+    CheckNoDebugMessages(*r, debugLayer);
+    r.reset();
+
+    // 2. Production path: no flush, async reads land over later frames (render thread never touches the disk).
+    std::uint64_t fb = 0, rb = 0;
+    Scene disk2 = MakeDiskBackedScene(scene, dir.path, fb, rb);
+    bool debugAsync = false;
+    auto ra = MakeStreamingRenderer(1280, 720, kPool, debugAsync, 256ull << 10u);
+    REQUIRE(UploadSceneMove(*ra, disk2, &err));
+    SettledFeedback settled;
+    std::uint32_t deferredFrames = 0;
+    for (std::uint32_t frame = 0; frame < 600 && settled.quiet < 8; ++frame) {
+        // Headless rendering has no Present to pace submissions. Give the GPU
+        // time to return feedback under load without forcing a readback.
+        const auto nextFrame = std::chrono::steady_clock::now() + std::chrono::milliseconds(8);
+        ra->RenderFrame(cam, s);
+        const auto& as = ra->StreamingStats();
+        deferredFrames += as.diskDeferredThisFrame > 0 ? 1u : 0u;
+        settled.observe(as, frame);
+        REQUIRE(ra->ValidateStreamingInvariants().empty());
+        std::this_thread::sleep_until(nextFrame);
+    }
+    CHECK(ra->StreamingStats().diskReadErrors == 0u);
+    CHECK(ra->StreamingStats().pendingRequests == 0u);
+    CHECK(ra->StreamingStats().diskReadsInFlight == 0u);
+    CHECK(ra->StreamingStats().feedbackDropped == 0u);
+    const GpuFrameStats asyncStats = RenderAndRead(*ra, cam, s, 1);
+    std::vector<std::uint32_t> asyncImage;
+    REQUIRE(ra->ReadbackColorRgba8(asyncImage));
+    const double asyncMismatch = ImageMismatch(asyncImage, refImage, 0);
+    std::printf("[disk] async: settled after %u frames (%u frames waited on disk), tris %u vs static %u, mismatch %.4f%%, %llu reads\n", settled.lastBusy,
+        deferredFrames, asyncStats.VisibleTriangles(), refStats.VisibleTriangles(), asyncMismatch * 100.0,
+        static_cast<unsigned long long>(ra->StreamingStats().diskReadsTotal));
+    CHECK(settled.quiet >= 8u);
+    CHECK(deferredFrames > 0u);   // requests genuinely waited for the background reader
+    CHECK(asyncStats.VisibleTriangles() == refStats.VisibleTriangles());
+    CHECK(asyncMismatch == 0.0);
+    CheckNoDebugMessages(*ra, debugAsync);
+    ra.reset();
+
+    // 3. A vanished .snan file degrades to its resident coarse LOD (no crash, residency invariant intact).
+    std::uint64_t fc = 0, rc = 0;
+    Scene disk3 = MakeDiskBackedScene(scene, dir.path, fc, rc);
+    bool debugMissing = false;
+    auto rm = MakeStreamingRenderer(1280, 720, kPool, debugMissing);
+    REQUIRE(UploadSceneMove(*rm, disk3, &err));
+    std::filesystem::remove(dir.path / "asset0.snan");   // the hero rock's fine LODs are gone
+    RenderAndRead(*rm, cam, s, 1);
+    for (int tick = 0; tick < 12; ++tick) {
+        rm->FlushStreamingSync();
+        RenderAndRead(*rm, cam, s, 1);
+        REQUIRE(rm->ValidateStreamingInvariants().empty());
+    }
+    const GpuFrameStats missingStats = rm->ReadbackLastFrameStats();
+    std::printf("[disk] missing file: %llu read errors, tris %u (static %u)\n", static_cast<unsigned long long>(rm->StreamingStats().diskReadErrors),
+        missingStats.VisibleTriangles(), refStats.VisibleTriangles());
+    CHECK(rm->StreamingStats().diskReadErrors > 0u);
+    CHECK(missingStats.VisibleTriangles() > first.VisibleTriangles());   // the other assets still refined
+    CHECK(missingStats.VisibleInstances() == refStats.VisibleInstances());
+    CheckNoDebugMessages(*rm, debugMissing);
+}
+
+TEST_CASE("Stage2e: alpha-blend FX submeshes are filtered while alpha-tested foliage stays", "[stage2e][fx]")
+{
+    // Two-submesh asset: duplicate a tower and mark the second half's material as pure alpha-blend.
+    SnanAsset a = GetCachedProceduralAsset(ProceduralShape::Tower, 7u);
+    REQUIRE(!a.submeshes.empty());
+    SnanAsset fx = a;
+    const std::size_t groups0 = a.groups.size(), clusters0 = a.clusters.size();
+    // Asset with an extra FX material on a copied submesh range.
+    SnanAsset combo = a;
+    const auto gBase = static_cast<std::uint32_t>(combo.groups.size());
+    const auto cBase = static_cast<std::uint32_t>(combo.clusters.size());
+    const auto bBase = static_cast<std::uint32_t>(combo.bvhNodes.size());
+    const auto vBase = static_cast<std::uint32_t>(combo.vertices.size());
+    const auto tBase = static_cast<std::uint32_t>(combo.packedTriangles.size());
+    const auto fxMat = static_cast<std::uint32_t>(combo.materials.size());
+    SnanMaterialRecord blend = combo.materials.empty() ? SnanMaterialRecord{} : combo.materials[0];
+    blend.flags = kMaterialFlagAlphaBlend;
+    combo.materials.push_back(blend);
+    combo.vertices.insert(combo.vertices.end(), fx.vertices.begin(), fx.vertices.end());
+    combo.packedTriangles.insert(combo.packedTriangles.end(), fx.packedTriangles.begin(), fx.packedTriangles.end());
+    for (SnanGpuGroup g : fx.groups) {
+        g.clusterOffset += cBase;
+        combo.groups.push_back(g);
+    }
+    for (SnanGpuCluster c : fx.clusters) {
+        c.vertexOffset += vBase;
+        c.triangleOffset += tBase;
+        c.parentGroup += gBase;
+        if (c.refinedGroup >= 0) {
+            c.refinedGroup += static_cast<std::int32_t>(gBase);
+        }
+        c.packedMeta = PackClusterMeta(static_cast<std::uint16_t>(fxMat), UnpackClusterLodLevel(c.packedMeta), UnpackClusterFlags(c.packedMeta));
+        combo.clusters.push_back(c);
+    }
+    for (SnanGpuBvhNode n : fx.bvhNodes) {
+        if (n.groupIndex >= 0) {
+            n.groupIndex += static_cast<std::int32_t>(gBase);
+        } else {
+            n.childOffset += bBase;
+        }
+        combo.bvhNodes.push_back(n);
+    }
+    for (SnanSubmeshRecord sm : fx.submeshes) {
+        sm.materialIndex = fxMat;
+        sm.groupOffset += gBase;
+        sm.clusterOffset += cBase;
+        sm.bvhNodeOffset += bBase;
+        combo.submeshes.push_back(sm);
+    }
+    REQUIRE(ValidateSnanAsset(combo).ok);
+
+    SnanAsset filtered = combo;
+    bool fully = false;
+    CHECK(FilterAlphaBlendFxSubmeshes(filtered, &fully) == fx.submeshes.size());
+    CHECK_FALSE(fully);
+    CHECK(filtered.groups.size() == groups0);
+    CHECK(filtered.clusters.size() == clusters0);
+    CHECK(ValidateSnanAsset(filtered).ok);
+
+    // Alpha-tested + alpha-blended (foliage) is NOT FX.
+    SnanAsset foliage = combo;
+    foliage.materials[fxMat].flags = kMaterialFlagAlphaBlend | kMaterialFlagAlphaTest;
+    CHECK(FilterAlphaBlendFxSubmeshes(foliage, &fully) == 0u);
+    CHECK(foliage.clusters.size() == combo.clusters.size());
+
+    // Everything FX -> fully filtered.
+    SnanAsset allFx = fx;
+    for (auto& m : allFx.materials) {
+        m.flags = kMaterialFlagAlphaBlend;
+    }
+    CHECK(FilterAlphaBlendFxSubmeshes(allFx, &fully) == allFx.submeshes.size());
+    CHECK(fully);
+
+    // The disk reader applies the same filter.
+    TempDir dir("snan_fx_filter_test");
+    std::string err;
+    REQUIRE(SaveSnanFile(dir.path / "combo.snan", combo, &err));
+    SnanAsset partial;
+    SnanDiskSource src;
+    SnanPartialLoadStats stats;
+    REQUIRE(LoadSnanMetadataAndRoots(dir.path / "combo.snan", 0u, true, partial, src, &stats, &err));
+    CHECK(stats.fxSubmeshesFiltered == fx.submeshes.size());
+    CHECK(partial.clusters.size() == clusters0);
+}
+
+TEST_CASE("Stage2e: GPU distant grass culls active cells and max distance, alpha-tests and composites with one indirect draw",
+    "[stage2e][gpu][grass]")
+{
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
+    UINT flags = D3D11_CREATE_DEVICE_DEBUG;
+    const HRESULT hr = CreateStandaloneDevice(flags, dev.GetAddressOf(), ctx.GetAddressOf());
+    REQUIRE(hr != DXGI_ERROR_NOT_FOUND);
+    if (FAILED(hr)) {
+        SKIP("No hardware D3D11 adapter available");
+    }
+    const bool debugLayer = flags != 0;
+
+    constexpr UINT W = 641, H = 361;
+    SimTarget color = MakeColorTarget(dev.Get(), W, H, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    SimTarget normal = MakeColorTarget(dev.Get(), W, H, DXGI_FORMAT_R10G10B10A2_UNORM);
+    SimTarget motion = MakeColorTarget(dev.Get(), W, H, DXGI_FORMAT_R16G16_FLOAT);
+    SimTarget depth = MakeDepthTarget(dev.Get(), W, H);
+
+    D3D11NaniteRenderer r;
+    RendererConfig cfg;
+    cfg.width = W;
+    cfg.grassChunkCapacity = 1024;
+    cfg.height = H;
+    cfg.visibleTriangleCapacity = 1u << 20;
+    std::string err;
+    REQUIRE(r.InitializeExternal(dev.Get(), ctx.Get(), cfg, StandaloneShaders(SNAN_SHADER_DIR), &err));
+
+    // Pair an opaque primary slice with a cut-out in the first overflow slot.
+    constexpr std::uint32_t cutoutSlice = snan::pipeline::kAtlasBankSize;
+    snan::pipeline::SnanTextureAtlas atlas;
+    atlas.sliceSize = 4;
+    atlas.kind = snan::pipeline::AtlasKind::Diffuse;
+    atlas.paths.resize(cutoutSlice + 1u);
+    atlas.paths[1] = "textures\\landscape\\grass\\opaque.dds";
+    atlas.paths[cutoutSlice] = "textures\\landscape\\grass\\cutout.dds";
+    const std::size_t sliceTexels = 16u + 4u + 1u;
+    atlas.pixels.assign(sliceTexels * 4u * atlas.paths.size(), 255u);
+    for (const auto slice : { 1u, cutoutSlice }) {
+        for (std::size_t t = 0; t < sliceTexels; ++t) {
+            std::uint8_t* px = atlas.pixels.data() + (slice * sliceTexels + t) * 4u;
+            px[0] = 20;
+            px[1] = 200;
+            px[2] = 30;
+            if (slice == cutoutSlice) {
+                // mip 0 (4x4): rows 0-1 transparent; mip 1 (2x2): row 0 transparent; mip 2: opaque.
+                const bool transparent = (t < 16u && t / 4u < 2u) || (t >= 16u && t < 20u && (t - 16u) / 2u < 1u);
+                px[3] = transparent ? 0u : 255u;
+            }
+        }
+    }
+    const auto views = atlas.UploadToD3D11TextureArrays(dev.Get());
+    r.SetDiffuseAtlas(views[0].Get(), views[1].Get());
+
+    // One grass card: a 200 x 300 vertical quad in the YZ plane (faces +X at yaw 0), UV v = 0 at the top.
+    auto makeGrass = [&](const char* diffuse) {
+        SgrsGrassCache g;
+        SgrsMeshRecord m;
+        m.nifPath = "meshes\\landscape\\grass\\testcard.nif";
+        m.diffusePath = diffuse;
+        m.alphaThreshold = 0.5f;
+        m.vertexOffset = 0;
+        m.vertexCount = 4;
+        m.indexOffset = 0;
+        m.indexCount = 6;
+        m.boundingRadius = std::hypot(100.0f, 300.0f);
+        g.meshes.push_back(m);
+        const float quad[4][5] = { { 0, -100, 0, 0, 1 }, { 0, 100, 0, 1, 1 }, { 0, 100, 300, 1, 0 }, { 0, -100, 300, 0, 0 } };
+        for (const auto& q : quad) {
+            SgrsGrassVertex v{};
+            v.pos[0] = q[0];
+            v.pos[1] = q[1];
+            v.pos[2] = q[2];
+            v.uvHalf = snan::PackHalf2(q[3], q[4]);
+            g.vertices.push_back(v);
+        }
+        g.indices = { 0, 1, 2, 0, 2, 3 };
+        auto addCell = [&](std::int32_t cx, std::int32_t cy, float x, std::uint32_t count) {
+            SgrsCellRecord c;
+            c.cellX = cx;
+            c.cellY = cy;
+            c.instanceOffset = static_cast<std::uint32_t>(g.instances.size());
+            c.instanceCount = count;
+            for (std::uint32_t i = 0; i < count; ++i) {
+                SgrsGrassInstance inst{};
+                inst.pos[0] = x;
+                inst.pos[1] = 1100.0f + 1800.0f * static_cast<float>(i) / static_cast<float>(std::max(count - 1u, 1u));
+                inst.pos[2] = 0.0f;
+                inst.packed = PackGrassInstanceMeta(0, 0.0f, 1.0f, 1.0f);
+                g.instances.push_back(inst);
+            }
+            g.cells.push_back(c);
+        };
+        addCell(0, 0, 1500.0f, 10);    // inside a loaded (active) Skyrim cell -> never drawn by us
+        addCell(1, 0, 5500.0f, 12);    // distant, in view -> drawn
+        addCell(2, 0, 11800.0f, 5);    // in the sliding window but beyond GrassMaxDistance (12000) -> culled
+        addCell(8, 0, 34000.0f, 5);    // far outside the window -> never uploaded
+        return g;
+    };
+
+    const XMFLOAT3 eye{ -500.0f, 2000.0f, 150.0f };
+    const float aspect = static_cast<float>(W) / H;
+    const XMMATRIX proj = XMMatrixPerspectiveFovRH(1.0471976f, aspect, 15.0f, 353840.0f);
+    const XMMATRIX view = XMMatrixLookToRH(XMVectorZero(), XMVector3Normalize(XMVectorSet(1.0f, 0.0f, -0.01f, 0.0f)), XMVectorSet(0.0f, 0.0f, 1.0f, 0.0f));
+    ExternalRenderParams p;
+    p.viewProj = Store(view * proj);
+    p.viewProjUnjittered = p.viewProj;
+    p.prevViewProj = p.viewProj;
+    p.prevViewProjUnjittered = p.viewProj;
+    p.view = Store(view);
+    p.cameraWorldPos = eye;
+    p.posAdjust = eye;
+    p.prevPosAdjust = eye;
+    p.projY = XMVectorGetY(proj.r[1]);
+    p.zNear = 15.0f;
+    p.zFar = 1000000.0f;
+    p.mainRTV = color.rtv.Get();
+    p.normalRTV = normal.rtv.Get();
+    p.motionRTV = motion.rtv.Get();
+    p.skyrimDSV = depth.dsv.Get();
+    p.viewport = { 0.0f, 0.0f, static_cast<float>(W), static_cast<float>(H), 0.0f, 1.0f };
+    p.rtWidth = W;
+    p.rtHeight = H;
+    p.sunDir = { 0.2f, 0.1f, 0.95f };
+    p.sunColor = { 1.0f, 1.0f, 1.0f };
+    p.skyAmbient = { 0.4f, 0.4f, 0.4f };
+    p.groundAmbient = { 0.2f, 0.2f, 0.2f };
+    p.errorThresholdPx = 1.0f;
+    std::vector<std::uint32_t> activeMask(kCellMaskWords, 0xFFFFFFFFu);
+    const std::uint32_t activeCell = CellGridIndex(0, 0);
+    activeMask[activeCell / 32u] &= ~(1u << (activeCell % 32u));
+    const std::vector<std::uint32_t> allVisible(kCellMaskWords, 0xFFFFFFFFu);
+
+    const float sky[4] = { 0.1f, 0.2f, 0.9f, 1.0f };
+    struct GrassRun
+    {
+        GrassFrameStats stats;
+        std::size_t green = 0, greenDepthOk = 0, otherChanged = 0;
+        std::uint32_t draws = 0;
+    };
+    auto render = [&](const std::vector<std::uint32_t>& mask, ID3D11Texture2D* seed = nullptr) {
+        ctx->ClearRenderTargetView(color.rtv.Get(), sky);
+        const float zero[4] = {};
+        ctx->ClearRenderTargetView(normal.rtv.Get(), zero);
+        ctx->ClearRenderTargetView(motion.rtv.Get(), zero);
+        ctx->ClearDepthStencilView(depth.dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
+        if (seed) ctx->CopyResource(depth.tex.Get(), seed);
+        ctx->ClearState();
+        ExternalRenderParams pp = p;
+        pp.cellVisibleBitmask = mask;
+        REQUIRE(r.RenderIntoExternalTargets(pp));
+        GrassRun run;
+        run.stats = r.ReadbackGrassStats();
+        run.draws = r.IndirectDrawCallsLastFrame();
+        const auto colorPx = ReadTexels32(dev.Get(), ctx.Get(), color.tex.Get());
+        const auto depthPx = ReadTexels32(dev.Get(), ctx.Get(), depth.tex.Get());
+        for (std::size_t i = 0; i < static_cast<std::size_t>(W) * H; ++i) {
+            const float cr = HalfAt(colorPx, i, 0), cg = HalfAt(colorPx, i, 1), cb = HalfAt(colorPx, i, 2);
+            const bool isSky = std::abs(cr - sky[0]) < 1e-3f && std::abs(cg - sky[1]) < 1e-3f && std::abs(cb - sky[2]) < 1e-3f;
+            if (isSky) {
+                continue;
+            }
+            if (cg > 0.05f && cg > cr * 2.0f && cg > cb * 2.0f) {
+                ++run.green;
+                const float d = static_cast<float>(depthPx[i] & 0x00FFFFFFu) / 16777215.0f;
+                run.greenDepthOk += (d > 0.0f && d < 1.0f) ? 1u : 0u;
+            } else {
+                ++run.otherChanged;
+            }
+        }
+        return run;
+    };
+
+    // Opaque cards.
+    {
+        SgrsGrassCache grass = makeGrass("landscape\\grass\\opaque.dds");
+        const std::vector<std::uint32_t> slices = ResolveGrassDiffuseSlices(grass, atlas);
+        REQUIRE(slices.size() == 1u);
+        CHECK(slices[0] == 1u);
+        REQUIRE(r.UploadGrassCache(std::move(grass), slices, &err));
+    }
+    r.SetDistantGrass(true, 12000.0f);
+    // Feed exactly the neutral winner that normally qualifies for RGB
+    // repair. Only the deferred path should keep the game's grading here.
+    auto checkGrassFog = [&] {
+        const auto saved = p;
+        auto post = MakeDepthTarget(dev.Get(), W, H);
+        auto copyZ = MakeDepthTarget(dev.Get(), W, H);
+        auto copyColor = MakeColorTarget(dev.Get(), W, H, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        p.mainCopyDSV = copyZ.dsv.Get();
+        p.mainCopyRTV = copyColor.rtv.Get();
+        p.repairWaterHorizon = true;
+        p.skyrimDepthSRV = depth.srv.Get();
+        p.postZCopyDSV = post.dsv.Get();
+        SimImagePass image(dev.Get(), W, H);
+        const float tint[] = {0.5f, 0.375f, 0.625f, 0.25f};
+        for (int mode : {0, 1, 2, 3}) {
+            const bool deferred = mode != 0;
+            p.blendNearFog = mode == 3;
+            ctx->ClearDepthStencilView(post.dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.f, 0);
+            ctx->ClearDepthStencilView(copyZ.dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.f, 0);
+            ctx->ClearRenderTargetView(copyColor.rtv.Get(), sky);
+            const auto grass = render(activeMask);
+            REQUIRE(grass.greenDepthOk > 0);
+            ctx->ClearState();
+            const auto pristine = ReadTexels32(dev.Get(), ctx.Get(), color.tex.Get());
+            const auto before = ReadTexels32(dev.Get(), ctx.Get(), depth.tex.Get());
+            // Grass winners have a negative ownership tag. Both snapshots
+            // still receive standard positive depth and opaque color.
+            CHECK(ReadTexels32(dev.Get(), ctx.Get(), copyZ.tex.Get()) == before);
+            CHECK(ReadTexels32(dev.Get(), ctx.Get(), post.tex.Get()) == before);
+            CHECK(ReadTexels32(dev.Get(), ctx.Get(), copyColor.tex.Get()) == pristine);
+            image.Prepare(ctx.Get(), pristine);
+            if (p.blendNearFog) {
+                image.fog.constants.sunViewAmount = {0, 0, 1, 1};
+                const float surface[]{.5f, .5f, 0.f, 0.f};
+                ctx->ClearRenderTargetView(image.inputs[2].rtv.Get(), surface);
+            }
+            REQUIRE(r.CaptureBeforeFog(color.rtv.Get(), mode >= 2 ? color.srv.Get() : nullptr));
+            CHECK(r.HasFogMask() == (mode >= 2));
+            ctx->ClearRenderTargetView(color.rtv.Get(), tint);
+            REQUIRE(r.RepairWaterHorizon(color.rtv.Get(), depth.dsv.Get(), p.viewport, post.srv.Get(),
+                                         deferred ? &image.fog : nullptr));
+            const auto after = ReadTexels32(dev.Get(), ctx.Get(), depth.tex.Get());
+            const auto final = ReadTexels32(dev.Get(), ctx.Get(), color.tex.Get());
+            CHECK(std::equal(before.begin(), before.end(), after.begin(), after.end()));
+            std::size_t errors = 0;
+            for (std::size_t i = 0; i < before.size(); ++i) {
+                const bool hit = (before[i] & 0xffffffu) != 0xffffffu;
+                if (hit)
+                    errors += HalfAt(pristine, i, 3) != 1.f;
+                for (int c = 0; c < 4; ++c) {
+                    const float expected = !deferred && hit && c < 3 ? HalfAt(pristine, i, c) : tint[c];
+                    errors += HalfAt(final, i, c) != expected;
+                }
+            }
+            CHECK(errors == 0u);
+        }
+        p = saved;
+    };
+    checkGrassFog();
+    const GrassRun opaque = render(activeMask);
+    const auto& info = r.GrassInfo();
+    std::printf("[grass] window %u cells / %u instances; tested %u, active-cell culled %u, distance culled %u, frustum %u, Hi-Z %u, visible %u, "
+                "chunks %u, draws %u; green px %zu (depth ok %zu), other %zu\n",
+        info.windowCells, info.windowInstances, opaque.stats.Tested(), opaque.stats.ActiveCellCulled(), opaque.stats.DistanceCulled(),
+        opaque.stats.FrustumCulled(), opaque.stats.HiZCulled(), opaque.stats.Visible(), opaque.stats.Chunks(), opaque.draws, opaque.green,
+        opaque.greenDepthOk, opaque.otherChanged);
+    REQUIRE(opaque.stats.valid);
+    CHECK(info.windowCells == 3u);                    // cell (8, 0) is out of reach throughout the camera cell
+    CHECK(info.windowInstances == 27u);
+    CHECK(opaque.stats.Tested() == 27u);
+    CHECK(opaque.stats.ActiveCellCulled() == 10u);    // 100% of the loaded-cell grass excluded
+    CHECK(opaque.stats.DistanceCulled() == 5u);       // 100% of the grass beyond GrassMaxDistance culled
+    CHECK(opaque.stats.Visible() == 12u);
+    CHECK(opaque.stats.Chunks() == 12u);
+    CHECK(opaque.stats.Overflow() == 0u);
+    CHECK(opaque.draws == 1u);
+    CHECK(opaque.green > 300u);
+    CHECK(opaque.greenDepthOk == opaque.green);       // Skyrim depth written through the Reverse-Z composite
+
+    // Same grass with the active cell released: its (closer, larger) cards appear too.
+    const GrassRun released = render(allVisible);
+    CHECK(released.stats.ActiveCellCulled() == 0u);
+    CHECK(released.stats.Visible() == 22u);
+    CHECK(released.green > opaque.green);
+
+    // Pull objects into a loaded cell without admitting its grass. Change the
+    // grass mask alone, then verify both ways back to the shared t7 binding.
+    {
+        p.grassCellVisibleBitmask = activeMask;
+        const auto split = render(allVisible);
+        CHECK(r.IsCellVisible(activeCell));
+        CHECK(split.stats.ActiveCellCulled() == 10u);
+        CHECK(split.stats.Visible() == 12u);
+        CHECK(split.green == opaque.green);
+        auto bothLoaded = activeMask;
+        const auto next = CellGridIndex(1, 0);
+        bothLoaded[next / 32u] &= ~(1u << (next % 32u));
+        r.SetDistantGrass(true, 12000.f, 3500.f);
+        p.grassCellVisibleBitmask = bothLoaded;
+        const auto hidden = render(allVisible);
+        CHECK(hidden.stats.ActiveCellCulled() == 22u);
+        CHECK(hidden.green == 0);
+        CHECK(r.IsCellVisible(next));
+        r.SetDistantGrass(true, 12000.f);
+        p.grassCellVisibleBitmask = allVisible;
+        CHECK(render(activeMask).green == released.green);
+        CHECK_FALSE(r.IsCellVisible(activeCell));
+        p.grassCellVisibleBitmask = activeMask;
+        CHECK(render(activeMask).green == opaque.green);
+        p.grassCellVisibleBitmask = {};
+        CHECK(render(allVisible).green == released.green);
+        // The plants of a cell the game takes over go one by one, and only those.
+        std::vector<GrassLeaving> leaving{{activeCell, 1.f}};
+        p.grassLeaving = leaving;
+        CHECK(render(allVisible).green == released.green);
+        auto last = released.stats.Visible();
+        for (const float keep : {.75f, .5f, .25f, 0.f}) {
+            leaving[0].keep = keep;
+            const auto some = render(allVisible);
+            CHECK(some.stats.Visible() + some.stats.ActiveCellCulled() == 22u);
+            CHECK(some.stats.Visible() <= last);
+            if (keep == .5f) CHECK((some.stats.Visible() > 12u && some.stats.Visible() < 22u));
+            last = some.stats.Visible();
+        }
+        CHECK(last == 12u);
+        p.grassLeaving = {};
+    }
+
+    // Depth and fog must use real world distance on both sides of the
+    // transition. At 2k the green source cards are clear, at 6k fully red.
+    {
+        const auto saved = p;
+        p.fogNear = 3000.f;
+        p.fogFar = 5000.f;
+        p.fogNearColor = p.fogFarColor = {1.f, 0.f, 0.f};
+        p.fogPower = p.fogClamp = 1.f;
+        const auto fogged = render(activeMask);
+        CHECK(fogged.green == 0);
+        CHECK(fogged.otherChanged == opaque.green);
+        auto nearMask = allVisible;
+        const auto next = CellGridIndex(1, 0);
+        nearMask[next / 32u] &= ~(1u << (next % 32u));
+        const auto clear = render(nearMask);
+        CHECK(clear.green > 0);
+        CHECK(clear.otherChanged == 0);
+        p = saved;
+    }
+
+    // Two loaded cells, one beyond the calibrated reach of native grass.
+    // The nearer ten roots remain excluded. The far twelve must give
+    // exactly the coverage of the original outside-grid render.
+    {
+        auto expanded = activeMask;
+        const auto next = CellGridIndex(1, 0);
+        expanded[next / 32u] &= ~(1u << (next % 32u));
+        const auto updates = info.windowUpdates;
+        const auto strict = render(expanded);
+        REQUIRE(strict.stats.ActiveCellCulled() == 22);
+        REQUIRE(strict.green == 0);
+        r.SetDistantGrass(true, 12000.f, 3500.f);
+        const auto filled = render(expanded);
+        CHECK(filled.stats.ActiveCellCulled() == 10);
+        CHECK(filled.stats.Visible() == 12);
+        CHECK(filled.green == opaque.green);
+        CHECK(filled.greenDepthOk == filled.green);
+        CHECK(filled.stats.Overflow() == 0);
+        CHECK(render(activeMask).green == opaque.green);
+        for (float limit : {0.f, 1.f, -200.f, 12000.f, std::numeric_limits<float>::infinity()}) {
+            r.SetDistantGrass(true, 12000.f, limit);
+            CHECK(render(expanded).stats.ActiveCellCulled() == 22);
+        }
+        r.SetDistantGrass(true, 12000.f);
+        CHECK(info.windowUpdates == updates);
+    }
+
+    // Reuse the physical slots across camera-cell changes, including a sparse
+    // range of retained slots, eviction, and a teleport past the whole cache.
+    {
+        auto moveTo = [&](float x) {
+            p.cameraWorldPos.x = p.posAdjust.x = p.prevPosAdjust.x = x;
+            r.InvalidateHiZHistory();
+            return render(activeMask);
+        };
+        const auto initialUpdates = info.windowUpdates;
+        CHECK(moveTo(500.0f).stats.Tested() == 27u);
+        CHECK(info.windowUpdates == initialUpdates + 1u);
+        CHECK(info.windowUploadCalls == 0u);
+        CHECK(info.windowMB == 0.0);
+        CHECK(info.windowDescriptorBytes > 0u);
+        CHECK(moveTo(19000.0f).stats.Tested() == 17u);
+        CHECK(info.windowUploadCalls == 0u);
+        const auto newCell = moveTo(23000.0f);
+        CHECK(newCell.stats.Tested() == 10u);
+        CHECK(newCell.stats.Visible() == 5u);
+        CHECK(newCell.green > 0u);
+        CHECK(info.windowUploadCalls == 1u);
+        CHECK(info.windowMB == 64.0 * sizeof(SgrsGrassInstance) / 1048576.0);
+        const auto back = moveTo(eye.x);
+        CHECK(back.green == opaque.green);
+        CHECK(back.stats.ActiveCellCulled() == 10u);
+        CHECK(info.windowMB == 128.0 * sizeof(SgrsGrassInstance) / 1048576.0);
+        CHECK(moveTo(95000.0f).green == 0u);
+        CHECK(info.windowInstances == 0u);
+        CHECK(info.windowDescriptorBytes == 0u);
+        CHECK(moveTo(eye.x).green == opaque.green);
+        CHECK(info.windowMB == 192.0 * sizeof(SgrsGrassInstance) / 1048576.0);
+    }
+
+    // Alpha-tested cut-out texture: the transparent upper half of every card is discarded.
+    {
+        SgrsGrassCache grass = makeGrass("textures\\landscape\\grass\\cutout.dds");
+        const std::vector<std::uint32_t> slices = ResolveGrassDiffuseSlices(grass, atlas);
+        CHECK(slices[0] == cutoutSlice);
+        REQUIRE(r.UploadGrassCache(std::move(grass), slices, &err));
+    }
+    const GrassRun cutout = render(activeMask);
+    const double ratio = opaque.green ? static_cast<double>(cutout.green) / static_cast<double>(opaque.green) : 0.0;
+    std::printf("[grass] alpha-test cut-out: %zu green px vs %zu opaque (%.2f)\n", cutout.green, opaque.green, ratio);
+    CHECK(cutout.stats.Visible() == 12u);
+    CHECK(ratio > 0.3);
+    CHECK(ratio < 0.7);
+
+    // Some caches contain roots well outside the nominal cell. Keep the
+    // runtime owner even though the upload window follows placement bounds.
+    {
+        auto grass = makeGrass("landscape\\grass\\opaque.dds");
+        grass.cells[1].cellX = 30;
+        const std::vector<std::uint32_t> slices{ 1u };
+        REQUIRE(r.UploadGrassCache(std::move(grass), slices, &err));
+        CHECK(render(activeMask).green == opaque.green);
+        auto mask = activeMask;
+        const auto owner = CellGridIndex(30, 0);
+        mask[owner >> 5] &= ~(1u << (owner & 31u));
+        CHECK(render(mask).green == 0);
+    }
+
+    // Production skips the per-root diagnostic counters. Check the cell
+    // sphere, detached owners, native handoff and the zero-code fallback
+    // against the original per-root coverage, including depth.
+    {
+        const auto saved = p;
+        const std::vector<std::uint32_t> referenceSlices{1u};
+        REQUIRE(r.UploadGrassCache(makeGrass("landscape\\grass\\opaque.dds"), referenceSlices, &err));
+        const auto canonical = render(activeMask);
+        REQUIRE(canonical.green == opaque.green);
+        const auto expected = ReadTexels32(dev.Get(), ctx.Get(), depth.tex.Get());
+        D3D11NaniteRenderer production;
+        auto live = cfg;
+        live.collectGrassStats = false;
+        live.candidateCapacity = 64; // Less than one 256-lane tile of scratch for ordered cards.
+        REQUIRE(production.InitializeExternal(dev.Get(), ctx.Get(), live, StandaloneShaders(SNAN_SHADER_DIR), &err));
+        production.SetDiffuseAtlas(views[0].Get(), views[1].Get());
+        for (int owner : {1, -5, 30, 190}) {
+            auto grass = makeGrass("landscape\\grass\\opaque.dds");
+            grass.cells[1].cellX = owner;
+            // The nominally nearby owner at -5 is behind the camera.
+            const std::vector<std::uint32_t> slices{1u};
+            REQUIRE(production.UploadGrassCache(std::move(grass), slices, &err));
+            production.SetDistantGrass(true, 12000.f);
+            auto run = [&](const std::vector<UINT>& mask) {
+                auto frame = saved;
+                frame.cellVisibleBitmask = mask;
+                ctx->ClearDepthStencilView(depth.dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.f, 0);
+                REQUIRE(production.RenderIntoExternalTargets(frame));
+                ctx->ClearState();
+                return ReadTexels32(dev.Get(), ctx.Get(), depth.tex.Get());
+            };
+            const auto visible = run(activeMask);
+            CHECK(std::equal(visible.begin(), visible.end(), expected.begin(), expected.end()));
+            const auto bit = CellGridIndex(owner, 0);
+            if (bit == kInvalidCell) continue;
+            auto loaded = activeMask;
+            loaded[bit >> 5] &= ~(1u << (bit & 31u));
+            const auto hidden = run(loaded);
+            CHECK(std::all_of(hidden.begin(), hidden.end(), [](auto d) { return d == 0x00ffffffu; }));
+            production.SetDistantGrass(true, 12000.f, 3500.f);
+            const auto filled = run(loaded);
+            CHECK(std::equal(filled.begin(), filled.end(), expected.begin(), expected.end()));
+        }
+        snan::pipeline::GrassLod fallbackLod;
+        fallbackLod.entries.push_back({ 0, 1, 151, 150, 150 });
+        fallbackLod.rgba.resize(snan::pipeline::GrassLod::sliceBytes);
+        REQUIRE(production.UploadGrassCache(makeGrass("landscape\\grass\\opaque.dds"), referenceSlices, &err, &fallbackLod));
+        production.SetDistantGrass(true, 12000.f);
+        auto frame = saved;
+        frame.cellVisibleBitmask = activeMask;
+        ctx->ClearDepthStencilView(depth.dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.f, 0);
+        REQUIRE(production.RenderIntoExternalTargets(frame));
+        CHECK(production.GrassInfo().cardOrder == GrassCardOrder::Append);
+        CHECK(production.IndirectDrawCallsLastFrame() == 2);
+        const auto transparent = ReadTexels32(dev.Get(), ctx.Get(), depth.tex.Get());
+        CHECK(std::all_of(transparent.begin(), transparent.end(), [](auto d) { return d == 0x00ffffffu; }));
+        ctx->ClearState();
+        if (debugLayer) CHECK(production.DrainDebugMessages().empty());
+        production.Shutdown();
+    }
+
+    // Two material variants with one topology share a draw. Include an unreferenced gap and a second
+    // topology beyond the first CSGrassArgs workgroup. Every card must cover exactly the original pixels.
+    {
+        auto grass = makeGrass("landscape\\grass\\opaque.dds");
+        const auto base = grass.meshes[0];
+        grass.meshes.push_back(base);
+        for (unsigned j = 1; j <= 66; ++j) {
+            auto variant = base;
+            variant.indexOffset = static_cast<std::uint32_t>(grass.indices.size());
+            grass.indices.insert(grass.indices.end(), j * 3u, 0u);
+            grass.indices.insert(grass.indices.end(), { 0, 1, 2, 0, 2, 3 });
+            variant.indexCount = j * 3u + 6u;
+            grass.meshes.push_back(variant);
+        }
+        for (std::size_t i = 0; i < grass.instances.size(); ++i) {
+            grass.instances[i].packed |= (i % 3 == 0 ? 67u : static_cast<std::uint32_t>(i % 2u));
+        }
+        const std::vector<std::uint32_t> slices(grass.meshes.size(), 1u);
+        REQUIRE(r.UploadGrassCache(std::move(grass), slices, &err));
+        const auto indexed = render(activeMask);
+        CHECK(indexed.stats.Visible() == opaque.stats.Visible());
+        CHECK(indexed.green == opaque.green);
+        CHECK(indexed.greenDepthOk == opaque.greenDepthOk);
+        CHECK(indexed.draws == 3u); // two triangle lists, and the thinned draw of the longer one
+        // The coarse hull of a flat card is that card. Its plants fill the shared range from the other end.
+        r.SetGrassThinning(1e6f);
+        const auto thinned = render(activeMask);
+        CHECK(thinned.stats.Visible() == opaque.stats.Visible());
+        CHECK(thinned.green == opaque.green);
+        CHECK(thinned.greenDepthOk == opaque.greenDepthOk);
+        r.SetGrassThinning(0.0f);
+        CHECK(render(activeMask).green == opaque.green);
+        const auto again = render(allVisible);
+        CHECK(again.green == released.green);
+        CHECK(again.stats.Visible() == released.stats.Visible());
+    }
+
+    // A transparent SLOD makes the far representation distinguishable from the
+    // opaque source. The loaded cell is never drawn, even when both draws exist.
+    for (const auto layers : { 4u, 2u }) {
+        snan::pipeline::GrassLod lod;
+        lod.layerCount = layers;
+        lod.entries.push_back({ 0, 1, 151, 150, 150 });
+        lod.rgba.resize(snan::pipeline::GrassLod::sliceBytes);
+        if (layers == 2) {
+            // Make both unused slots opaque. A wrong slot, draw count or azimuth
+            // wrap must be visible against the otherwise transparent proxy.
+            std::size_t pixel = 0;
+            for (UINT w = 256; w >= 32; w >>= 1) {
+                for (UINT y = 0; y < w; ++y) {
+                    for (UINT x = 0; x < w; ++x, pixel += 4) {
+                        const UINT slot = x / (w / 8u) % 4u;
+                        if (slot == 0u || slot == 3u) {
+                            lod.rgba[pixel + 1] = 200;
+                            lod.rgba[pixel + 3] = 255;
+                        }
+                    }
+                }
+            }
+        }
+        const std::vector<std::uint32_t> slices{ 1 };
+        auto grass = makeGrass("landscape\\grass\\opaque.dds");
+        REQUIRE(r.UploadGrassCache(grass, slices, &err, &lod));
+        REQUIRE(r.GrassInfo().lodMeshes == 1);
+        const auto proxy = render(activeMask);
+        CHECK(proxy.draws == 2);
+        CHECK(r.GrassInfo().cardOrder == GrassCardOrder::Ordered);
+        CHECK(proxy.stats.Visible() == opaque.stats.Visible());
+        CHECK(proxy.green == 0);
+        CHECK(render(allVisible).green > 0);
+        auto oblique = [&] {
+            // Keep this camera in the fully distant band while interpolating
+            // between azimuths at both a horizontal and a vertical angle.
+            const auto saved = p;
+            const auto tilted = XMMatrixLookToRH(XMVectorZero(), XMVectorSet(6000.f, 2050.f, -1400.f, 0.f),
+                                                 XMVectorSet(0.f, 0.f, 1.f, 0.f));
+            p.view = Store(tilted);
+            p.viewProj = p.viewProjUnjittered = p.prevViewProj = p.prevViewProjUnjittered = Store(tilted * proj);
+            p.cameraWorldPos = p.posAdjust = p.prevPosAdjust = XMFLOAT3{ -500.f, -50.f, 1550.f };
+            auto pixels = render(activeMask);
+            p = saved;
+            return pixels;
+        };
+        const auto emptyTilted = oblique();
+        CHECK(emptyTilted.stats.Visible() == 12u);
+        CHECK(emptyTilted.green == 0u);
+        // A live INI reload reuses this window and the original SGRS allocations.
+        r.SetGrassLod(false);
+        const auto reverted = render(activeMask);
+        CHECK(reverted.draws == 1);
+        CHECK(r.GrassInfo().cardOrder == GrassCardOrder::Off);
+        CHECK(reverted.green == opaque.green);
+        CHECK(reverted.greenDepthOk == opaque.greenDepthOk);
+        r.SetGrassLod(true);
+        CHECK(render(activeMask).green == 0);
+
+        for (std::size_t i = 0; i < lod.rgba.size(); i += 4) {
+            lod.rgba[i + 1] = 200;
+            lod.rgba[i + 3] = 255;
+        }
+        REQUIRE(r.UploadGrassCache(grass, slices, &err, &lod));
+        const auto solid = render(activeMask);
+        CHECK(solid.green > 0);
+        CHECK(solid.greenDepthOk == solid.green);
+        CHECK(!solid.stats.Overflow());
+        checkGrassFog();
+        const auto solidTilted = oblique();
+        CHECK(solidTilted.green > 0u);
+        CHECK(solidTilted.greenDepthOk == solidTilted.green);
+
+        // Some NGIO cells place different plants at exactly the same root.
+        // Their distant cards can tie in depth. The earliest surviving
+        // placement must win independently of the GPU workgroup schedule.
+        {
+            auto tied = grass;
+            auto pair = lod;
+            tied.meshes.push_back(grass.meshes.front());
+            pair.entries.push_back({ 1, 1, 151, 150, 150 });
+            const auto stride = pair.rgba.size();
+            pair.rgba.resize(2 * stride);
+            for (std::size_t i = stride; i < pair.rgba.size(); i += 4) {
+                pair.rgba[i] = 200;
+                pair.rgba[i + 3] = 255;
+            }
+            const auto root = grass.instances[12];
+            tied.cells = { grass.cells[1] };
+            tied.cells[0].instanceOffset = 0;
+            tied.cells[0].instanceCount = 512;
+            const std::vector<std::uint32_t> pairSlices{ 1, 1 };
+            std::vector<UINT> refDepth;
+            for (const auto first : { 0u, 31u, 32u, 63u, 64u, 255u, 256u, 511u }) {
+                CAPTURE(first, layers);
+                tied.instances.assign(512, root);
+                for (UINT i = 0; i < first; ++i) tied.instances[i].pos[0] = 14000.f;
+                for (UINT i = first + 1; i < tied.instances.size(); ++i) tied.instances[i].packed |= 1u;
+                REQUIRE(r.UploadGrassCache(tied, pairSlices, &err, &pair));
+                REQUIRE(r.GrassInfo().lodMeshes == 2);
+                for (int repeat = 0; repeat < 3; ++repeat) {
+                    const auto out = render(activeMask);
+                    REQUIRE(out.stats.Visible() == 512 - first);
+                    REQUIRE(out.green > 0);
+                    CHECK(out.otherChanged == 0);
+                    CHECK(out.draws == 2);
+                    const auto z = ReadTexels32(dev.Get(), ctx.Get(), depth.tex.Get());
+                    if (refDepth.empty()) refDepth = z;
+                    CHECK(bool(refDepth == z));
+                }
+            }
+        }
+
+        // One malformed slice invalidates the companion without losing native grass.
+        lod.entries[0].diffuse = 2;
+        REQUIRE(r.UploadGrassCache(grass, slices, &err, &lod));
+        REQUIRE(r.GrassInfo().lodMeshes == 0);
+        CHECK(render(activeMask).green == opaque.green);
+
+        // The visible list starts too small for both representations and grows to hold them.
+        lod.entries[0].diffuse = 1;
+        std::fill(lod.rgba.begin(), lod.rgba.end(), 0);
+        auto tuft = grass.instances[10];
+        auto cell = grass.cells[1];
+        cell.instanceOffset = 0;
+        cell.instanceCount = 600;
+        grass.cells.assign(1, cell);
+        grass.instances.assign(600, tuft);
+        REQUIRE(r.UploadGrassCache(std::move(grass), slices, &err, &lod));
+        REQUIRE(r.GrassInfo().lodMeshes == 1);
+        const auto grown = render(activeMask);
+        CHECK(grown.stats.Visible() == 600u);
+        CHECK(grown.draws == 2);
+        CHECK(!grown.stats.Overflow());
+        CHECK(grown.green == 0); // every plant took its card, which is transparent here
+    }
+
+    // Rotate an off-center card into a single uncovered pixel in the trailing odd column.
+    // A missing yaw, a wrong high-byte mesh ID or a dropped Hi-Z edge must not hide it.
+    {
+        auto grass = makeGrass("landscape\\grass\\opaque.dds");
+        grass.cells.resize(1);
+        grass.cells[0].instanceCount = 1;
+        grass.instances.resize(1);
+        for (auto& v : grass.vertices) v.pos[0] += 400.0f;
+        grass.meshes[0].boundingRadius = 550.0f;
+        const auto card = grass.meshes[0];
+        grass.meshes.resize(202, card);
+        std::vector<std::uint32_t> slices(202, 0u);
+        slices.back() = 1u;
+
+        const float z = XMVectorGetZ(XMVector3TransformCoord(XMVectorSet(6000, 0, 0, 1), view * proj));
+        const auto point = XMVector3Unproject(XMVectorSet(W - 0.5f, H * 0.5f, z, 1), 0, 0, W, H, 0, 1, proj, view, XMMatrixIdentity());
+        auto& tuft = grass.instances[0];
+        tuft.packed = PackGrassInstanceMeta(201, 4.712389f, 1.0f, 1.0f);
+        const float angle = float((tuft.packed >> 8) & 255) * (6.28318530718f / 255.0f);
+        const float offset = 400.0f * (0.25f + float((tuft.packed >> 16) & 255) * (2.0f / 255.0f));
+        tuft.pos[0] = eye.x + XMVectorGetX(point) - offset * std::cos(angle);
+        tuft.pos[1] = eye.y + XMVectorGetY(point) - offset * std::sin(angle);
+        tuft.pos[2] = eye.z + XMVectorGetZ(point) - 50.0f;
+        REQUIRE(r.UploadGrassCache(std::move(grass), slices, &err));
+
+        p.skyrimDepthSRV = depth.srv.Get();
+        p.sceneDepthHiZ = true;
+        std::vector<UINT> pixels(W * H, 0x00800000u);
+        auto seeded = [&]() {
+            D3D11_TEXTURE2D_DESC desc{};
+            depth.tex->GetDesc(&desc);
+            const D3D11_SUBRESOURCE_DATA init{ pixels.data(), W * 4u, 0 };
+            ComPtr<ID3D11Texture2D> seed;
+            REQUIRE(SUCCEEDED(dev->CreateTexture2D(&desc, &init, &seed)));
+            return render(allVisible, seed.Get());
+        };
+        const auto hidden = seeded();
+        CHECK(hidden.stats.HiZCulled() == 1u);
+        CHECK(hidden.green == 0u);
+        pixels[(H / 2) * W + W - 1] = 0x00FFFFFFu;
+        p.enableHiZ = false;
+        const auto reference = seeded();
+        REQUIRE(reference.green == 1u);
+        p.enableHiZ = true;
+        const auto visible = seeded();
+        CHECK(visible.stats.Visible() == 1u);
+        CHECK(visible.green == reference.green);
+        CHECK(visible.greenDepthOk == 1u);
+    }
+
+    // Disabled grass draws nothing and issues no draw.
+    r.SetDistantGrass(false, 12000.0f);
+    const GrassRun off = render(activeMask);
+    CHECK(off.green == 0u);
+    CHECK(off.draws == 0u);
+    CHECK_FALSE(off.stats.valid);
+
+    // Even with stale grass counters from a public frame, a private prewarm should only
+    // gather the new window. The next public draw must consume that same window.
+    {
+        r.ClearScene();
+        const Scene hero = BuildSingleHeroFlyInScene();
+        r.AddAsset(hero.assets[0]);
+        r.AddInstance(0, hero.instances[0].world, activeCell);
+        REQUIRE(r.CommitScene(&err));
+        r.SetDiffuseAtlas(views[0].Get(), views[1].Get());
+        const std::vector<std::uint32_t> slices{1};
+        REQUIRE(r.UploadGrassCache(makeGrass("landscape\\grass\\opaque.dds"), slices, &err));
+        r.SetDistantGrass(true, 12000.f);
+        p.sceneDepthHiZ = false;
+        p.skyrimDepthSRV = nullptr;
+        REQUIRE(render(activeMask).stats.valid);
+        REQUIRE(r.ReadbackLastFrameStats().valid);
+        const auto updates = r.GrassInfo().windowUpdates;
+        r.SetDistantGrass(true, 13000.f);
+        auto frame = p;
+        frame.cellVisibleBitmask = activeMask;
+        REQUIRE(r.PrewarmExternalView(frame));
+        REQUIRE(r.ReadbackLastFrameStats().valid);
+        CHECK(r.GrassInfo().windowUpdates == updates + 1);
+        CHECK(r.GrassInfo().windowInstances > 0);
+        CHECK_FALSE(r.ReadbackGrassStats().valid);
+        CHECK(r.GrassInfo().cardOrder == GrassCardOrder::Off);
+        r.ResetPrewarm();
+        const auto first = render(activeMask);
+        REQUIRE(first.stats.valid);
+        CHECK(first.stats.Visible() > 0);
+        CHECK(r.GrassInfo().windowUpdates == updates + 1);
+    }
+
+    if (debugLayer) {
+        const auto msgs = r.DrainDebugMessages();
+        for (std::size_t i = 0; i < msgs.size() && i < 10; ++i) {
+            std::printf("  D3D11: %s\n", msgs[i].c_str());
+        }
+        CHECK(msgs.empty());
+    }
+    r.Shutdown();
+    ctx->ClearState();
+}
+
+TEST_CASE("ReloadShaders atomically recompiles and rolls back on compile error", "[stage1][gpu][shader-reload]")
+{
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
+    UINT flags = D3D11_CREATE_DEVICE_DEBUG;
+    if (FAILED(CreateStandaloneDevice(flags, &dev, &ctx))) SKIP("No D3D11 adapter");
+
+    namespace fs = std::filesystem;
+    const fs::path srcDir = StandaloneShaders(SNAN_SHADER_DIR);
+    const fs::path tempDir = fs::temp_directory_path() /
+        ("snan_shader_reload_" + std::to_string(GetCurrentProcessId()) + "_" +
+         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() {
+            std::error_code ec;
+            fs::remove_all(dir, ec);
+        }
+    } cleanup{tempDir};
+
+    std::error_code ec;
+    fs::create_directories(tempDir, ec);
+    REQUIRE_FALSE(ec);
+    for (const auto& entry : fs::directory_iterator(srcDir, ec)) {
+        REQUIRE_FALSE(ec);
+        if (entry.is_regular_file()) {
+            fs::copy_file(entry.path(), tempDir / entry.path().filename(), fs::copy_options::overwrite_existing, ec);
+            REQUIRE_FALSE(ec);
+        }
+    }
+
+    constexpr UINT w = 256, h = 160;
+    auto color = MakeColorTarget(dev.Get(), w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    auto depth = MakeDepthTarget(dev.Get(), w, h);
+    D3D11NaniteRenderer renderer;
+    RendererConfig cfg;
+    cfg.width = w;
+    cfg.height = h;
+    std::string err;
+    REQUIRE(renderer.InitializeExternal(dev.Get(), ctx.Get(), cfg, tempDir, &err));
+
+    const Scene scene = BuildSingleHeroFlyInScene();
+    REQUIRE(UploadScene(renderer, scene, &err));
+
+    ExternalRenderParams p;
+    p.rtWidth = w;
+    p.rtHeight = h;
+    p.viewport = {0, 0, float(w), float(h), 0, 1};
+    const Camera cam = CameraFromScene(scene);
+    const auto eye = XMLoadFloat3(&cam.position);
+    const auto fwd = XMVector3Normalize(XMLoadFloat3(&cam.forward));
+    const auto view = XMMatrixLookToRH(eye, fwd, XMVectorSet(0, 0, 1, 0));
+    const auto proj = XMMatrixPerspectiveFovRH(XMConvertToRadians(60.f), float(w) / float(h), p.zNear, cam.zFar);
+    p.view = Store(view);
+    p.projY = 1.f / std::tan(XMConvertToRadians(30.f));
+    p.cameraWorldPos = p.posAdjust = p.prevPosAdjust = cam.position;
+    p.viewProj = p.viewProjUnjittered = p.prevViewProj = p.prevViewProjUnjittered = Store(view * proj);
+    p.mainRTV = color.rtv.Get();
+    p.skyrimDSV = depth.dsv.Get();
+    p.skyrimDepthSRV = depth.srv.Get();
+    p.enableHiZ = false;
+    p.sunDir = {.5f, .5f, .7071f};
+    p.sunColor = {1.f, 1.f, 1.f};
+    p.skyAmbient = {.2f, .2f, .25f};
+    p.groundAmbient = {.1f, .1f, .1f};
+
+    auto draw = [&] {
+        const float clear[4]{};
+        ctx->ClearRenderTargetView(color.rtv.Get(), clear);
+        ctx->ClearDepthStencilView(depth.dsv.Get(), D3D11_CLEAR_DEPTH, 1.f, 0);
+        REQUIRE(renderer.RenderIntoExternalTargets(p));
+        const auto stats = renderer.ReadbackLastFrameStats();
+        REQUIRE(stats.valid);
+        REQUIRE(stats.VisibleTriangles() > 0u);
+        return ReadTexels32(dev.Get(), ctx.Get(), color.tex.Get());
+    };
+
+    const auto baseline = draw();
+    REQUIRE(renderer.ReloadShaders(&err));
+    const auto afterValidReload = draw();
+    CHECK(ImageMismatch(afterValidReload, baseline, 0) == 0.0);
+
+    // Edit NaniteDraw.hlsl selectively and verify live shader output visibly changes.
+    {
+        std::string code;
+        {
+            std::ifstream in(tempDir / "NaniteDraw.hlsl", std::ios::binary);
+            code.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        }
+        const std::string needle = "o.color = float4(color, 1.0f);";
+        const auto pos = code.find(needle);
+        REQUIRE(pos != std::string::npos);
+        code.replace(pos, needle.size(), "o.color = float4(0.0f, 1.0f, 0.0f, 1.0f);");
+        std::ofstream out(tempDir / "NaniteDraw.hlsl", std::ios::binary | std::ios::trunc);
+        out << code;
+    }
+    err.clear();
+    REQUIRE(renderer.ReloadShaders(&err));
+    const auto afterEditReload = draw();
+    CHECK(ImageMismatch(afterEditReload, baseline, 0) > 0.001);
+
+    // Corrupt NaniteDraw.hlsl and verify ReloadShaders fails cleanly without breaking subsequent draws.
+    {
+        std::ofstream bad(tempDir / "NaniteDraw.hlsl", std::ios::binary | std::ios::trunc);
+        bad << "THIS IS INTENTIONAL SYNTAX ERROR FOR RELOAD TEST;\n";
+    }
+    err.clear();
+    CHECK_FALSE(renderer.ReloadShaders(&err));
+    CHECK_FALSE(err.empty());
+    const auto afterFailedReload = draw();
+    CHECK(ImageMismatch(afterFailedReload, afterEditReload, 0) == 0.0);
+
+    // Restore valid NaniteDraw.hlsl and verify ReloadShaders recovers exact baseline output.
+    fs::copy_file(srcDir / "NaniteDraw.hlsl", tempDir / "NaniteDraw.hlsl", fs::copy_options::overwrite_existing, ec);
+    REQUIRE_FALSE(ec);
+    err.clear();
+    REQUIRE(renderer.ReloadShaders(&err));
+    const auto afterRecovery = draw();
+    CHECK(ImageMismatch(afterRecovery, baseline, 0) == 0.0);
+
+    if (flags) CHECK(renderer.DrainDebugMessages().empty());
+    renderer.Shutdown();
+    ctx->ClearState();
+}
+
+TEST_CASE("Stage1: opaque external-glow windows emit warm radiance at night and stay unchanged by day", "[stage1][gpu]")
+{
+    auto r = MakeRenderer(192, 128);
+    Scene plain = BuildSingleHeroFlyInScene();
+    REQUIRE_FALSE(plain.assets.empty());
+    REQUIRE_FALSE(plain.assets[0].materials.empty());
+    // Darken base albedo so night window emission stands out clearly without clipping.
+    plain.assets[0].materials[0].baseColor[0] = 0.25f;
+    plain.assets[0].materials[0].baseColor[1] = 0.25f;
+    plain.assets[0].materials[0].baseColor[2] = 0.25f;
+
+    Scene glowing = plain;
+    glowing.assets[0].materials[0].flags |= kMaterialFlagExternalGlow;
+    glowing.assets[0].materials[0].emissiveMultiple = 2.0f;
+
+    const Camera cam = CameraFromScene(plain);
+    RenderSettings daySettings;
+    daySettings.enableHiZ = false;
+    daySettings.windowGlowColor = { 0.0f, 0.0f, 0.0f };
+    RenderSettings nightSettings = daySettings;
+    nightSettings.windowGlowColor = { 0.42f, 0.235f, 0.076f };
+
+    auto renderImage = [&](const Scene& sc, const RenderSettings& s) {
+        std::string err;
+        REQUIRE(UploadScene(*r, sc, &err));
+        const auto stats = RenderAndRead(*r, cam, s, 1);
+        REQUIRE(stats.valid);
+        REQUIRE(stats.VisibleTriangles() > 0u);
+        std::vector<std::uint32_t> rgba;
+        REQUIRE(r->ReadbackColorRgba8(rgba));
+        return rgba;
+    };
+
+    const auto plainDay = renderImage(plain, daySettings);
+    const auto plainNight = renderImage(plain, nightSettings);
+    const auto glowDay = renderImage(glowing, daySettings);
+    const auto glowNight = renderImage(glowing, nightSettings);
+
+    CHECK(ImageMismatch(glowDay, plainDay, 0) == 0.0);
+    CHECK(ImageMismatch(plainNight, plainDay, 0) == 0.0);
+    CHECK(ImageMismatch(glowNight, glowDay, 5) > 0.01);
+
+    // Count pixels that became noticeably warmer/brighter (R gain > G gain > B gain).
+    std::size_t warmLitPixels = 0;
+    for (std::size_t i = 0; i < glowNight.size(); ++i) {
+        const int r0 = static_cast<int>(glowDay[i] & 0xFFu);
+        const int g0 = static_cast<int>((glowDay[i] >> 8) & 0xFFu);
+        const int b0 = static_cast<int>((glowDay[i] >> 16) & 0xFFu);
+        const int r1 = static_cast<int>(glowNight[i] & 0xFFu);
+        const int g1 = static_cast<int>((glowNight[i] >> 8) & 0xFFu);
+        const int b1 = static_cast<int>((glowNight[i] >> 16) & 0xFFu);
+        const int dr = r1 - r0, dg = g1 - g0, db = b1 - b0;
+        if (dr > 30 && dr > dg && dg > db) {
+            ++warmLitPixels;
+        }
+    }
+    CHECK(warmLitPixels > 200u);
+
+    // Bind a real 2-slice GlowAtlas where slice 1 is solid black (simulating wooden gable trim
+    // inside WRWoodLattice01_g.dds) and verify zero night emission leaks onto unlit pixels.
+    D3D11_TEXTURE2D_DESC gd{};
+    gd.Width = gd.Height = 4;
+    gd.MipLevels = 1;
+    gd.ArraySize = 2;
+    gd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    gd.SampleDesc.Count = 1;
+    gd.Usage = D3D11_USAGE_IMMUTABLE;
+    gd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    const std::array<std::uint32_t, 16> blackPixels{};
+    const D3D11_SUBRESOURCE_DATA init[2] = {
+        { blackPixels.data(), 16u, 64u },
+        { blackPixels.data(), 16u, 64u }
+    };
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> blackTex;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> blackSrv;
+    REQUIRE(SUCCEEDED(r->Device()->CreateTexture2D(&gd, init, &blackTex)));
+    D3D11_SHADER_RESOURCE_VIEW_DESC srvd{};
+    srvd.Format = gd.Format;
+    srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+    srvd.Texture2DArray.MipLevels = 1;
+    srvd.Texture2DArray.ArraySize = 2;
+    REQUIRE(SUCCEEDED(r->Device()->CreateShaderResourceView(blackTex.Get(), &srvd, &blackSrv)));
+
+    r->SetGlowAtlas(blackSrv.Get());
+    glowing.assetGlowSlices = { { 1u } };
+    const auto maskedBlackNight = renderImage(glowing, nightSettings);
+    CHECK(ImageMismatch(maskedBlackNight, glowDay, 0) == 0.0);
+    r->SetGlowAtlas(nullptr);
+}
+
+TEST_CASE("Stage1: coplanar alpha-tested decals render over opaque geometry in Reverse-Z", "[stage1][gpu]")
+{
+    auto r = MakeRenderer(192, 128);
+    // Build a 2-submesh scene with an opaque grey quad and an exact coplanar green alpha-tested decal quad.
+    auto makeQuad = [&](float rCol, float gCol, float bCol, std::uint32_t matFlags) {
+        SnanAsset a;
+        SnanMaterialRecord m;
+        m.flags = matFlags;
+        m.alphaThreshold = 0.5f;
+        m.baseColor[0] = rCol;
+        m.baseColor[1] = gCol;
+        m.baseColor[2] = bCol;
+        m.baseColor[3] = 1.0f;
+        a.materials.push_back(m);
+
+        const float coords[4][3] = {
+            { -100.f, 0.f, -100.f },
+            {  100.f, 0.f, -100.f },
+            {  100.f, 0.f,  100.f },
+            { -100.f, 0.f,  100.f }
+        };
+        for (int i = 0; i < 4; ++i) {
+            SnanGpuVertex v{};
+            v.pos[0] = coords[i][0];
+            v.pos[1] = coords[i][1];
+            v.pos[2] = coords[i][2];
+            v.octNormal = EncodeOctahedralSnorm16(0.f, -1.f, 0.f);
+            v.octTangent = EncodeOctahedralSnorm16(1.f, 0.f, 0.f);
+            v.colorRgba8 = 0xFFFFFFFFu;
+            a.vertices.push_back(v);
+        }
+        a.packedTriangles = { 0u | (1u << 8) | (2u << 16), 0u | (2u << 8) | (3u << 16) };
+
+        SnanGpuGroup g{};
+        g.center[0] = g.center[1] = g.center[2] = 0.f;
+        g.radius = 150.f;
+        g.error = FLT_MAX;
+        g.clusterOffset = 0u;
+        g.clusterCount = 1u;
+        g.depth = 0u;
+        a.groups.push_back(g);
+
+        SnanGpuCluster c{};
+        c.center[0] = c.center[1] = c.center[2] = 0.f;
+        c.radius = 150.f;
+        c.aabbMin[0] = -100.f; c.aabbMin[1] = -1.f; c.aabbMin[2] = -100.f;
+        c.aabbMax[0] =  100.f; c.aabbMax[1] =  1.f; c.aabbMax[2] =  100.f;
+        c.refinedGroup = -1;
+        c.parentGroup = 0u;
+        c.packedCounts = PackClusterCounts(4u, 2u);
+        c.packedMeta = PackClusterMeta(0u, 0u,
+            (matFlags & kMaterialFlagDoubleSided) ? kClusterFlagDoubleSided : kClusterFlagNone);
+        c.packedCone = 0x7F000000u; // int8 cutoff=127 disables backface cone culling
+        a.clusters.push_back(c);
+
+        SnanSubmeshRecord sub{};
+        sub.materialIndex = 0u;
+        sub.groupOffset = 0u; sub.groupCount = 1u;
+        sub.clusterOffset = 0u; sub.clusterCount = 1u;
+        sub.levelCount = 1u;
+        sub.aabbMin[0] = -100.f; sub.aabbMin[1] = -1.f; sub.aabbMin[2] = -100.f;
+        sub.aabbMax[0] =  100.f; sub.aabbMax[1] =  1.f; sub.aabbMax[2] =  100.f;
+        a.submeshes.push_back(sub);
+        a.aabbMin[0] = -100.f; a.aabbMin[1] = -1.f; a.aabbMin[2] = -100.f;
+        a.aabbMax[0] =  100.f; a.aabbMax[1] =  1.f; a.aabbMax[2] =  100.f;
+        a.boundingSphere[3] = 150.f;
+        return a;
+    };
+
+    Scene sc;
+    sc.assets.push_back(makeQuad(0.55f, 0.55f, 0.55f, kMaterialFlagDoubleSided));
+    sc.assets.push_back(makeQuad(0.10f, 0.85f, 0.10f, kMaterialFlagDoubleSided | kMaterialFlagAlphaTest));
+    for (std::uint32_t i = 0; i < 2; ++i) {
+        SceneInstance inst{};
+        inst.assetIndex = i;
+        XMStoreFloat4x4(&inst.world, XMMatrixIdentity());
+        sc.instances.push_back(inst);
+    }
+
+    std::string err;
+    REQUIRE(UploadScene(*r, sc, &err));
+    const Camera cam = MakeCamera({ 0.f, -350.f, 0.f }, { 0.f, 1.f, 0.f });
+    RenderSettings s;
+    s.reverseZ = true;
+    s.enableHiZ = false;
+    s.enableBackfaceCone = false;
+    const auto stats = RenderAndRead(*r, cam, s, 1);
+    REQUIRE(stats.valid);
+    REQUIRE(stats.VisibleTriangles() == 4u);
+
+    std::vector<std::uint32_t> rgba;
+    REQUIRE(r->ReadbackColorRgba8(rgba));
+    std::size_t greenDecalPixels = 0;
+    for (std::uint32_t px : rgba) {
+        const int rv = static_cast<int>(px & 0xFFu);
+        const int gv = static_cast<int>((px >> 8) & 0xFFu);
+        const int bv = static_cast<int>((px >> 16) & 0xFFu);
+        if (gv > rv + 40 && gv > bv + 40) {
+            ++greenDecalPixels;
+        }
+    }
+    CHECK(greenDecalPixels > 1000u);
+}
+
+TEST_CASE("Stage1: per-instance XEMI emittance palette drives distinct hold glow colors while slot 0 stays dark", "[stage1][gpu]")
+{
+    auto r = MakeRenderer(240, 120);
+    auto makeGlowQuad = [&]() {
+        SnanAsset a;
+        SnanMaterialRecord m;
+        m.flags = kMaterialFlagDoubleSided | kMaterialFlagExternalGlow;
+        m.emissiveMultiple = 1.0f;
+        m.baseColor[0] = 0.18f;
+        m.baseColor[1] = 0.18f;
+        m.baseColor[2] = 0.18f;
+        m.baseColor[3] = 1.0f;
+        a.materials.push_back(m);
+
+        const float coords[4][3] = {
+            { -60.f, 0.f, -60.f },
+            {  60.f, 0.f, -60.f },
+            {  60.f, 0.f,  60.f },
+            { -60.f, 0.f,  60.f }
+        };
+        for (int i = 0; i < 4; ++i) {
+            SnanGpuVertex v{};
+            v.pos[0] = coords[i][0];
+            v.pos[1] = coords[i][1];
+            v.pos[2] = coords[i][2];
+            v.octNormal = EncodeOctahedralSnorm16(0.f, -1.f, 0.f);
+            v.octTangent = EncodeOctahedralSnorm16(1.f, 0.f, 0.f);
+            v.colorRgba8 = 0xFFFFFFFFu;
+            a.vertices.push_back(v);
+        }
+        a.packedTriangles = { 0u | (1u << 8) | (2u << 16), 0u | (2u << 8) | (3u << 16) };
+
+        SnanGpuGroup g{};
+        g.radius = 100.f;
+        g.error = FLT_MAX;
+        g.clusterCount = 1u;
+        a.groups.push_back(g);
+
+        SnanGpuCluster c{};
+        c.radius = 100.f;
+        c.aabbMin[0] = -60.f; c.aabbMin[1] = -1.f; c.aabbMin[2] = -60.f;
+        c.aabbMax[0] =  60.f; c.aabbMax[1] =  1.f; c.aabbMax[2] =  60.f;
+        c.refinedGroup = -1;
+        c.packedCounts = PackClusterCounts(4u, 2u);
+        c.packedMeta = PackClusterMeta(0u, 0u, kClusterFlagDoubleSided);
+        c.packedCone = 0x7F000000u;
+        a.clusters.push_back(c);
+
+        SnanSubmeshRecord sub{};
+        sub.groupCount = 1u;
+        sub.clusterCount = 1u;
+        sub.levelCount = 1u;
+        sub.aabbMin[0] = -60.f; sub.aabbMin[1] = -1.f; sub.aabbMin[2] = -60.f;
+        sub.aabbMax[0] =  60.f; sub.aabbMax[1] =  1.f; sub.aabbMax[2] =  60.f;
+        a.submeshes.push_back(sub);
+        a.aabbMin[0] = -60.f; a.aabbMin[1] = -1.f; a.aabbMin[2] = -60.f;
+        a.aabbMax[0] =  60.f; a.aabbMax[1] =  1.f; a.aabbMax[2] =  60.f;
+        a.boundingSphere[3] = 100.f;
+        return a;
+    };
+
+    Scene sc;
+    sc.assets.push_back(makeGlowQuad());
+    const float xs[3] = { -160.f, 0.f, 160.f };
+    for (std::uint32_t i = 0; i < 3; ++i) {
+        SceneInstance inst{};
+        inst.assetIndex = 0u;
+        inst.emittanceIndex = static_cast<std::uint8_t>(i); // 0=none, 1=Whiterun gold, 2=Winterhold cyan
+        XMStoreFloat4x4(&inst.world, XMMatrixTranslation(xs[i], 0.f, 0.f));
+        sc.instances.push_back(inst);
+    }
+
+    std::string err;
+    REQUIRE(UploadScene(*r, sc, &err));
+    const Camera cam = MakeCamera({ 0.f, -420.f, 0.f }, { 0.f, 1.f, 0.f });
+
+    RenderSettings baseSettings;
+    baseSettings.enableHiZ = false;
+    baseSettings.enableBackfaceCone = false;
+    baseSettings.windowGlowColor = { 0.f, 0.f, 0.f };
+
+    auto sampleRegionAvg = [](const std::vector<std::uint32_t>& img, int x0, int x1) {
+        double rSum = 0.0, gSum = 0.0, bSum = 0.0;
+        int n = 0;
+        for (int y = 45; y < 75; ++y) {
+            for (int x = x0; x < x1; ++x) {
+                const std::uint32_t px = img[static_cast<std::size_t>(y) * 240u + static_cast<std::size_t>(x)];
+                rSum += static_cast<double>(px & 0xFFu);
+                gSum += static_cast<double>((px >> 8) & 0xFFu);
+                bSum += static_cast<double>((px >> 16) & 0xFFu);
+                ++n;
+            }
+        }
+        return std::array<double, 3>{ rSum / n, gSum / n, bSum / n };
+    };
+
+    const auto stats0 = RenderAndRead(*r, cam, baseSettings, 1);
+    REQUIRE(stats0.valid);
+    REQUIRE(stats0.VisibleTriangles() == 6u);
+    std::vector<std::uint32_t> unlitImg;
+    REQUIRE(r->ReadbackColorRgba8(unlitImg));
+    const auto leftUnlit   = sampleRegionAvg(unlitImg, 70, 90);
+    const auto centerUnlit = sampleRegionAvg(unlitImg, 110, 130);
+    const auto rightUnlit  = sampleRegionAvg(unlitImg, 150, 170);
+
+    std::array<XMFLOAT4, 256> palette{};
+    palette[0] = { 0.f, 0.f, 0.f, 0.f };       // Unlinked XEMI stays dark
+    palette[1] = { 0.35f, 0.14f, 0.02f, 0.f }; // Whiterun warm gold (unsaturated so R > G > B cleanly)
+    palette[2] = { 0.02f, 0.16f, 0.35f, 0.f }; // Winterhold arcane cyan
+
+    RenderSettings paletteSettings = baseSettings;
+    paletteSettings.emittancePalette = &palette;
+    const auto stats1 = RenderAndRead(*r, cam, paletteSettings, 1);
+    REQUIRE(stats1.valid);
+    std::vector<std::uint32_t> xemiImg;
+    REQUIRE(r->ReadbackColorRgba8(xemiImg));
+
+    const auto leftXemi   = sampleRegionAvg(xemiImg, 70, 90);
+    const auto centerXemi = sampleRegionAvg(xemiImg, 110, 130);
+    const auto rightXemi  = sampleRegionAvg(xemiImg, 150, 170);
+
+    // Left quad (emittanceIndex = 0) stays completely unlit.
+    CHECK(std::abs(leftXemi[0] - leftUnlit[0]) < 1.0);
+    CHECK(std::abs(leftXemi[1] - leftUnlit[1]) < 1.0);
+    CHECK(std::abs(leftXemi[2] - leftUnlit[2]) < 1.0);
+
+    // Center quad (Whiterun warm gold): strong warm gain (dR > dG > dB).
+    const double cDr = centerXemi[0] - centerUnlit[0];
+    const double cDg = centerXemi[1] - centerUnlit[1];
+    const double cDb = centerXemi[2] - centerUnlit[2];
+    CHECK(cDr > 40.0);
+    CHECK(cDr > cDg + 15.0);
+    CHECK(cDg > cDb + 15.0);
+
+    // Right quad (Winterhold cyan): strong cool gain (dB > dG > dR).
+    const double rDr = rightXemi[0] - rightUnlit[0];
+    const double rDg = rightXemi[1] - rightUnlit[1];
+    const double rDb = rightXemi[2] - rightUnlit[2];
+    CHECK(rDb > 40.0);
+    CHECK(rDg > 25.0);
+    CHECK(rDb > rDr + 20.0);
+    CHECK(rDg > rDr + 10.0);
+
+    // Legacy fallback: null emittancePalette routes windowGlowColor into slot 0.
+    RenderSettings legacySettings = baseSettings;
+    legacySettings.windowGlowColor = { 0.35f, 0.14f, 0.02f };
+    const auto stats2 = RenderAndRead(*r, cam, legacySettings, 1);
+    REQUIRE(stats2.valid);
+    std::vector<std::uint32_t> legacyImg;
+    REQUIRE(r->ReadbackColorRgba8(legacyImg));
+    const auto leftLegacy = sampleRegionAvg(legacyImg, 70, 90);
+    CHECK(leftLegacy[0] - leftUnlit[0] > 35.0);
+}
+
+TEST_CASE("Stage1: rigid cyclic spin animation rotates geometry cleanly across 360 degrees with backface cone culling", "[stage1][gpu]")
+{
+    auto r = MakeRenderer(192, 192);
+    // Build a single arm quad extending along +X from pivot (0, 0, 0): x in [20, 140], z in [-20, 20].
+    SnanAsset arm;
+    SnanMaterialRecord m;
+    m.flags = kMaterialFlagDoubleSided;
+    m.baseColor[0] = 0.90f;
+    m.baseColor[1] = 0.20f;
+    m.baseColor[2] = 0.20f;
+    m.baseColor[3] = 1.0f;
+    arm.materials.push_back(m);
+
+    const float coords[4][3] = {
+        {  20.f, 0.f, -20.f },
+        { 140.f, 0.f, -20.f },
+        { 140.f, 0.f,  20.f },
+        {  20.f, 0.f,  20.f }
+    };
+    for (int i = 0; i < 4; ++i) {
+        SnanGpuVertex v{};
+        v.pos[0] = coords[i][0];
+        v.pos[1] = coords[i][1];
+        v.pos[2] = coords[i][2];
+        v.octNormal = EncodeOctahedralSnorm16(0.f, -1.f, 0.f);
+        v.octTangent = EncodeOctahedralSnorm16(1.f, 0.f, 0.f);
+        v.colorRgba8 = 0xFFFFFFFFu;
+        arm.vertices.push_back(v);
+    }
+    arm.packedTriangles = { 0u | (1u << 8) | (2u << 16), 0u | (2u << 8) | (3u << 16) };
+
+    SnanGpuGroup g{};
+    g.center[0] = 80.f; g.center[1] = 0.f; g.center[2] = 0.f;
+    g.radius = 70.f;
+    g.error = FLT_MAX;
+    g.clusterCount = 1u;
+    arm.groups.push_back(g);
+
+    SnanGpuCluster c{};
+    c.center[0] = 80.f; c.center[1] = 0.f; c.center[2] = 0.f;
+    c.radius = 70.f;
+    c.aabbMin[0] =  20.f; c.aabbMin[1] = -1.f; c.aabbMin[2] = -20.f;
+    c.aabbMax[0] = 140.f; c.aabbMax[1] =  1.f; c.aabbMax[2] =  20.f;
+    c.refinedGroup = -1;
+    c.packedCounts = PackClusterCounts(4u, 2u);
+    c.packedMeta = PackClusterMeta(0u, 0u, kClusterFlagDoubleSided);
+    c.packedCone = 0x7F000000u;
+    arm.clusters.push_back(c);
+
+    SnanSubmeshRecord sub{};
+    sub.groupCount = 1u;
+    sub.clusterCount = 1u;
+    sub.levelCount = 1u;
+    std::memcpy(sub.aabbMin, c.aabbMin, sizeof(c.aabbMin));
+    std::memcpy(sub.aabbMax, c.aabbMax, sizeof(c.aabbMax));
+    arm.submeshes.push_back(sub);
+    std::memcpy(arm.aabbMin, c.aabbMin, sizeof(c.aabbMin));
+    std::memcpy(arm.aabbMax, c.aabbMax, sizeof(c.aabbMax));
+    arm.boundingSphere[0] = 80.f;
+    arm.boundingSphere[3] = 70.f;
+
+    Scene sc;
+    sc.assets.push_back(std::move(arm));
+    SceneInstance inst{};
+    inst.assetIndex = 0u;
+    XMStoreFloat4x4(&inst.world, XMMatrixIdentity());
+    // Spin around +Y at -pi/2 rad/s (4 s/rev): t=0 -> +X (right), t=1 -> +Z (top), t=2 -> -X (left), t=4 -> +X.
+    inst.spin = {{0.f, 0.f, 0.f}, {0.f, 1.f, 0.f}, -1.57079632679f, 0.f};
+    sc.instances.push_back(inst);
+
+    std::string err;
+    REQUIRE(UploadScene(*r, sc, &err));
+    REQUIRE(r->AnimatedInstanceCount() == 1u);
+    const Camera cam = MakeCamera({ 0.f, -380.f, 0.f }, { 0.f, 1.f, 0.f });
+
+    auto renderAt = [&](float tSec) {
+        RenderSettings s;
+        s.enableHiZ = false;
+        s.enableBackfaceCone = true;
+        s.animationTimeSeconds = tSec;
+        const auto st = RenderAndRead(*r, cam, s, 1);
+        REQUIRE(st.valid);
+        REQUIRE(st.VisibleTriangles() == 2u);
+        std::vector<std::uint32_t> rgba;
+        REQUIRE(r->ReadbackColorRgba8(rgba));
+        return rgba;
+    };
+
+    auto countRed = [](const std::vector<std::uint32_t>& img, int x0, int x1, int y0, int y1) {
+        std::size_t hits = 0;
+        for (int y = y0; y < y1; ++y) {
+            for (int x = x0; x < x1; ++x) {
+                const std::uint32_t px = img[static_cast<std::size_t>(y) * 192u + static_cast<std::size_t>(x)];
+                const int rv = static_cast<int>(px & 0xFFu);
+                const int gv = static_cast<int>((px >> 8) & 0xFFu);
+                const int bv = static_cast<int>((px >> 16) & 0xFFu);
+                if (rv > gv + 40 && rv > bv + 40) ++hits;
+            }
+        }
+        return hits;
+    };
+
+    const auto img0 = renderAt(0.0f); // +X (right half, middle Y)
+    const auto img1 = renderAt(1.0f); // +Z (top half, middle X)
+    const auto img2 = renderAt(2.0f); // -X (left half, middle Y)
+    const auto img4 = renderAt(4.0f); // Full 360 deg return
+
+    CHECK(countRed(img0, 110, 175, 80, 112) > 400u);
+    CHECK(countRed(img0,  16,  82, 80, 112) == 0u);
+
+    CHECK(countRed(img1,  80, 112, 16,  82) > 400u);
+    CHECK(countRed(img1, 110, 175, 80, 112) == 0u);
+
+    CHECK(countRed(img2,  16,  82, 80, 112) > 400u);
+    CHECK(countRed(img2, 110, 175, 80, 112) == 0u);
+
+    CHECK(ImageMismatch(img4, img0, 1) == 0.0);
+}
+
+TEST_CASE("Stage1: SetHiddenFormIds hides split LargeRef instances without disturbing cell or condition masks (including after AdoptUpload)", "[stage1][gpu][object-handoff]")
+{
+    auto r = MakeRenderer(192, 128);
+    SnanAsset quad;
+    SnanMaterialRecord m;
+    m.flags = kMaterialFlagDoubleSided;
+    m.baseColor[0] = 0.20f;
+    m.baseColor[1] = 0.85f;
+    m.baseColor[2] = 0.25f;
+    m.baseColor[3] = 1.0f;
+    quad.materials.push_back(m);
+
+    const float coords[4][3] = {
+        { -28.f, 0.f, -28.f },
+        {  28.f, 0.f, -28.f },
+        {  28.f, 0.f,  28.f },
+        { -28.f, 0.f,  28.f }
+    };
+    for (int i = 0; i < 4; ++i) {
+        SnanGpuVertex v{};
+        v.pos[0] = coords[i][0];
+        v.pos[1] = coords[i][1];
+        v.pos[2] = coords[i][2];
+        v.octNormal = EncodeOctahedralSnorm16(0.f, -1.f, 0.f);
+        v.octTangent = EncodeOctahedralSnorm16(1.f, 0.f, 0.f);
+        v.colorRgba8 = 0xFFFFFFFFu;
+        quad.vertices.push_back(v);
+    }
+    quad.packedTriangles = { 0u | (1u << 8) | (2u << 16), 0u | (2u << 8) | (3u << 16) };
+    SnanGpuGroup g{};
+    g.radius = 45.f;
+    g.error = FLT_MAX;
+    g.clusterCount = 1u;
+    quad.groups.push_back(g);
+    SnanGpuCluster c{};
+    c.radius = 45.f;
+    c.aabbMin[0] = -28.f; c.aabbMin[1] = -1.f; c.aabbMin[2] = -28.f;
+    c.aabbMax[0] =  28.f; c.aabbMax[1] =  1.f; c.aabbMax[2] =  28.f;
+    c.refinedGroup = -1;
+    c.packedCounts = PackClusterCounts(4u, 2u);
+    c.packedMeta = PackClusterMeta(0u, 0u, kClusterFlagDoubleSided);
+    c.packedCone = 0x7F000000u;
+    quad.clusters.push_back(c);
+    SnanSubmeshRecord sub{};
+    sub.groupCount = 1u;
+    sub.clusterCount = 1u;
+    sub.levelCount = 1u;
+    std::memcpy(sub.aabbMin, c.aabbMin, sizeof(c.aabbMin));
+    std::memcpy(sub.aabbMax, c.aabbMax, sizeof(c.aabbMax));
+    quad.submeshes.push_back(sub);
+    std::memcpy(quad.aabbMin, c.aabbMin, sizeof(c.aabbMin));
+    std::memcpy(quad.aabbMax, c.aabbMax, sizeof(c.aabbMax));
+    quad.boundingSphere[3] = 45.f;
+
+    auto uploadInto = [&](D3D11NaniteRenderer& target) {
+        target.ClearScene();
+        const std::uint32_t assetIdx = target.AddAsset(quad);
+        const std::uint32_t cell = CellGridIndex(8, -2);
+        XMFLOAT4X4 w0{}, w1{}, w2{};
+        XMStoreFloat4x4(&w0, XMMatrixTranslation(-110.f, 0.f, 0.f));
+        XMStoreFloat4x4(&w1, XMMatrixTranslation( -35.f, 0.f, 0.f));
+        XMStoreFloat4x4(&w2, XMMatrixTranslation( +95.f, 0.f, 0.f));
+        // Two split instances share formId 0x000C8E6B (IsFullLOD flag 0x10000).
+        target.AddInstance(assetIdx, w0, cell, {}, 0u, false, false, {}, 0u, {}, 0x000C8E6Bu, 0x10000u, 8, -2);
+        target.AddInstance(assetIdx, w1, cell, {}, 0u, false, false, {}, 0u, {}, 0x000C8E6Bu, 0x10000u, 8, -2);
+        // Control instance on the right with condition bit 1 (unhidden by formId).
+        target.AddInstance(assetIdx, w2, cell, {}, 1u, false, false, {}, 0u, {}, 0x00011111u, 0u, 8, -2);
+        const std::array<std::uint32_t, 1> initCond{ 0xFFFFFFFFu };
+        std::string err;
+        REQUIRE(target.CommitScene(&err, initCond));
+    };
+
+    // Exercise AdoptUpload when driver supports concurrent creates; otherwise upload directly.
+    if (auto staged = r->NewUploadTarget()) {
+        uploadInto(*staged);
+        REQUIRE(r->AdoptUpload(*staged));
+    } else {
+        uploadInto(*r);
+    }
+
+    const auto cands = r->PersistentRefCandidates();
+    REQUIRE(cands.size() == 1u);
+    CHECK(cands[0].formId == 0x000C8E6Bu);
+    const auto ordinary = r->ObjectPlacements(CellGridIndex(8, -2));
+    REQUIRE(ordinary.size() == 1);
+    CHECK(ordinary.front().form == 0x00011111u);
+    CHECK(ordinary.front().instance == 2u);
+    CHECK(r->ObjectPlacements(kInvalidCell).empty());
+    // The photo pass must find committed pieces in the switched cell before
+    // it suppresses native shapes, including after a background upload.
+    const auto photoCell = CellGridIndex(8, -2);
+    CHECK(r->PhotoCoverage(0x000C8E6Bu, photoCell) == PlacementCoverage::Eligible);
+    CHECK(r->PhotoCoverage(0x000C8E6Bu, CellGridIndex(8, -1)) == PlacementCoverage::Unavailable);
+    CHECK(r->PhotoCoverage(0x000C8E6Bu, kInvalidCell) == PlacementCoverage::Unavailable);
+    CHECK(r->PhotoCoverage(0x000C8E6Cu, photoCell) == PlacementCoverage::Missing);
+    CHECK(r->PhotoCoverage(0x00011111u, photoCell) == PlacementCoverage::Eligible);
+    CHECK(cands[0].cellX == 8);
+    CHECK(cands[0].cellY == -2);
+    CHECK(cands[0].isFullLod == 1u);
+
+    const Camera cam = MakeCamera({ 0.f, -380.f, 0.f }, { 0.f, 1.f, 0.f });
+    RenderSettings s;
+    s.enableHiZ = false;
+    s.enableBackfaceCone = false;
+
+    auto countGreen = [](const std::vector<std::uint32_t>& img, int x0, int x1) {
+        std::size_t hits = 0;
+        for (int y = 20; y < 108; ++y) {
+            for (int x = x0; x < x1; ++x) {
+                const std::uint32_t px = img[static_cast<std::size_t>(y) * 192u + static_cast<std::size_t>(x)];
+                const int rv = static_cast<int>(px & 0xFFu);
+                const int gv = static_cast<int>((px >> 8) & 0xFFu);
+                const int bv = static_cast<int>((px >> 16) & 0xFFu);
+                if (gv > rv + 35 && gv > bv + 35) ++hits;
+            }
+        }
+        return hits;
+    };
+
+    // 1. Baseline: all 3 instances visible.
+    const auto st0 = RenderAndRead(*r, cam, s, 1);
+    REQUIRE(st0.valid);
+    CHECK(st0.VisibleInstances() == 3u);
+    CHECK(r->HiddenInstanceCount() == 0u);
+    std::vector<std::uint32_t> img0;
+    REQUIRE(r->ReadbackColorRgba8(img0));
+    CHECK(countGreen(img0, 10, 95) > 200u);
+    CHECK(countGreen(img0, 105, 185) > 100u);
+
+    // 2. Hide formId 0x000C8E6B -> both left instances disappear; right instance & condition mask intact.
+    const std::array<std::uint32_t, 1> hideWindmill{ 0x000C8E6Bu };
+    r->SetHiddenFormIds(hideWindmill);
+    CHECK(r->HiddenInstanceCount() == 2u);
+    CHECK(r->PhotoCoverage(0x000C8E6Bu, photoCell) == PlacementCoverage::Eligible);
+    REQUIRE(r->ConditionVisibilityMask().size() == 1u);
+    CHECK(r->ConditionVisibilityMask()[0] == 0xFFFFFFFFu);
+
+    const auto st1 = RenderAndRead(*r, cam, s, 1);
+    REQUIRE(st1.valid);
+    CHECK(st1.VisibleInstances() == 1u);
+    CHECK(st1.CellCulledInstances() == 2u);
+    std::vector<std::uint32_t> img1;
+    REQUIRE(r->ReadbackColorRgba8(img1));
+    CHECK(countGreen(img1, 10, 95) == 0u);
+    CHECK(countGreen(img1, 105, 185) > 100u);
+
+    // 3. Condition bit 1 still works independently while hidden instances are active.
+    const std::array<std::uint32_t, 1> condOff{ 0u };
+    REQUIRE(r->SetConditionVisibilityMask(condOff));
+    CHECK(r->PhotoCoverage(0x00011111u, photoCell) == PlacementCoverage::Unavailable);
+    const auto st2 = RenderAndRead(*r, cam, s, 1);
+    REQUIRE(st2.valid);
+    CHECK(st2.VisibleInstances() == 0u);
+    const std::array<std::uint32_t, 1> condOn{ 0xFFFFFFFFu };
+    REQUIRE(r->SetConditionVisibilityMask(condOn));
+    CHECK(r->PhotoCoverage(0x00011111u, photoCell) == PlacementCoverage::Eligible);
+
+    // 4. Clearing hidden formIds restores both split instances seamlessly.
+    r->SetHiddenFormIds({});
+    CHECK(r->HiddenInstanceCount() == 0u);
+    const auto st3 = RenderAndRead(*r, cam, s, 1);
+    REQUIRE(st3.valid);
+    CHECK(st3.VisibleInstances() == 3u);
+    std::vector<std::uint32_t> img3;
+    REQUIRE(r->ReadbackColorRgba8(img3));
+    CHECK(ImageMismatch(img3, img0, 1) == 0.0);
+    r->ClearScene();
+    CHECK(r->PhotoCoverage(0x000C8E6Bu, photoCell) == PlacementCoverage::Missing);
+}
+
+TEST_CASE("Stage1: Own-emissive opaque coals and distant FX overlay render, UV-scroll, depth-occlude, and cull cleanly", "[stage1][gpu][fx]")
+{
+    auto r = MakeRenderer(192, 128);
+
+    auto makeQuadAsset = [](float halfW, float halfH, float rCol, float gCol, float bCol,
+                            std::uint32_t matFlags, float emissiveMultiple, std::uint32_t vtxColor) {
+        SnanAsset quad;
+        SnanMaterialRecord m{};
+        m.flags = matFlags;
+        m.baseColor[0] = rCol;
+        m.baseColor[1] = gCol;
+        m.baseColor[2] = bCol;
+        m.baseColor[3] = 1.0f;
+        m.emissiveMultiple = emissiveMultiple;
+        quad.materials.push_back(m);
+
+        const float coords[4][3] = {
+            { -halfW, 0.f, -halfH },
+            {  halfW, 0.f, -halfH },
+            {  halfW, 0.f,  halfH },
+            { -halfW, 0.f,  halfH }
+        };
+        for (int i = 0; i < 4; ++i) {
+            SnanGpuVertex v{};
+            v.pos[0] = coords[i][0];
+            v.pos[1] = coords[i][1];
+            v.pos[2] = coords[i][2];
+            v.octNormal = EncodeOctahedralSnorm16(0.f, -1.f, 0.f);
+            v.octTangent = EncodeOctahedralSnorm16(1.f, 0.f, 0.f);
+            v.colorRgba8 = vtxColor;
+            quad.vertices.push_back(v);
+        }
+        quad.packedTriangles = { 0u | (1u << 8) | (2u << 16), 0u | (2u << 8) | (3u << 16) };
+        const float rad = std::hypot(halfW, halfH);
+        SnanGpuGroup g{};
+        g.radius = rad;
+        g.error = FLT_MAX;
+        g.clusterCount = 1u;
+        quad.groups.push_back(g);
+        SnanGpuCluster c{};
+        c.radius = rad;
+        c.aabbMin[0] = -halfW; c.aabbMin[1] = -1.f; c.aabbMin[2] = -halfH;
+        c.aabbMax[0] =  halfW; c.aabbMax[1] =  1.f; c.aabbMax[2] =  halfH;
+        c.refinedGroup = -1;
+        c.packedCounts = PackClusterCounts(4u, 2u);
+        c.packedMeta = PackClusterMeta(0u, 0u, kClusterFlagDoubleSided);
+        c.packedCone = 0x7F000000u;
+        quad.clusters.push_back(c);
+        SnanSubmeshRecord sub{};
+        sub.groupCount = 1u;
+        sub.clusterCount = 1u;
+        sub.levelCount = 1u;
+        std::memcpy(sub.aabbMin, c.aabbMin, sizeof(c.aabbMin));
+        std::memcpy(sub.aabbMax, c.aabbMax, sizeof(c.aabbMax));
+        quad.submeshes.push_back(sub);
+        std::memcpy(quad.aabbMin, c.aabbMin, sizeof(c.aabbMin));
+        std::memcpy(quad.aabbMax, c.aabbMax, sizeof(c.aabbMax));
+        quad.boundingSphere[3] = rad;
+        return quad;
+    };
+
+    auto makeTranslation = [](float x, float y, float z) {
+        XMFLOAT4X4 xf{};
+        XMStoreFloat4x4(&xf, XMMatrixTranslation(x, y, z));
+        return xf;
+    };
+
+    // 1. Piece 1: Opaque self-emissive material (kMaterialFlagOwnEmit) glows bright orange even with black vertex albedo.
+    SnanAsset coalBox = makeQuadAsset(42.f, 42.f, 1.0f, 0.25f, 0.0f, kMaterialFlagOwnEmit, 0.85f, 0xFF000000u);
+    SnanAsset darkBox = makeQuadAsset(42.f, 42.f, 0.05f, 0.05f, 0.05f, 0u, 0.0f, 0xFF000000u);
+
+    r->ClearScene();
+    const auto coalAsset = r->AddAsset(coalBox);
+    const auto darkAsset = r->AddAsset(darkBox);
+    r->AddInstance(coalAsset, makeTranslation(-100.f, 0.f, 0.f));
+    r->AddInstance(darkAsset, makeTranslation( 100.f, 0.f, 0.f));
+    std::string err;
+    REQUIRE(r->CommitScene(&err));
+
+    Camera cam = MakeCamera({ 0.f, -380.f, 0.f }, { 0.f, 1.f, 0.f });
+    RenderSettings s;
+    s.enableHiZ = false;
+    s.enableBackfaceCone = false;
+
+    REQUIRE(RenderAndRead(*r, cam, s, 1).valid);
+    std::vector<std::uint32_t> imgOwn;
+    REQUIRE(r->ReadbackColorRgba8(imgOwn));
+    auto countOrange = [](const std::vector<std::uint32_t>& img, int x0, int x1) {
+        std::size_t hits = 0;
+        for (int y = 16; y < 112; ++y) {
+            for (int x = x0; x < x1; ++x) {
+                const std::uint32_t px = img[static_cast<std::size_t>(y) * 192u + static_cast<std::size_t>(x)];
+                const int rv = static_cast<int>(px & 0xFFu);
+                const int gv = static_cast<int>((px >> 8) & 0xFFu);
+                const int bv = static_cast<int>((px >> 16) & 0xFFu);
+                if (rv > 120 && rv > gv + 30 && gv > bv + 15) ++hits;
+            }
+        }
+        return hits;
+    };
+    auto countBrightCyan = [](const std::vector<std::uint32_t>& img, int x0, int x1) {
+        std::size_t hits = 0;
+        for (int y = 16; y < 112; ++y) {
+            for (int x = x0; x < x1; ++x) {
+                const std::uint32_t px = img[static_cast<std::size_t>(y) * 192u + static_cast<std::size_t>(x)];
+                const int rv = static_cast<int>(px & 0xFFu);
+                const int gv = static_cast<int>((px >> 8) & 0xFFu);
+                const int bv = static_cast<int>((px >> 16) & 0xFFu);
+                if (bv > 110 && gv > 100 && rv + gv + bv > 280) ++hits;
+            }
+        }
+        return hits;
+    };
+    // Left coal box glows warm orange even with black vertex color; right unlit box has zero orange.
+    CHECK(countOrange(imgOwn, 10, 92) > 150u);
+    CHECK(countOrange(imgOwn, 100, 182) == 0u);
+
+    // 2. Piece 2: Distant FX overlay (alpha-blended UV-scrolling waterfall + additive fire).
+    snan::world::FxCatalog fx;
+    fx.loadOrderHash = 42u;
+    fx.worldspaceFormId = 0x3Cu;
+    fx.textureSize = 4u;
+    // Slice 1: horizontal stripe texture (top half bright cyan-white, bottom half transparent) for UV-scroll proof.
+    snan::world::FxTextureSlice wfTex;
+    wfTex.path = "textures\\effects\\nwf_falls.dds";
+    wfTex.rgba.resize(4u * 4u * 4u, 0u);
+    for (int y = 0; y < 2; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            const size_t off = (static_cast<size_t>(y) * 4u + static_cast<size_t>(x)) * 4u;
+            wfTex.rgba[off + 0] = 190u;
+            wfTex.rgba[off + 1] = 240u;
+            wfTex.rgba[off + 2] = 255u;
+            wfTex.rgba[off + 3] = 230u;
+        }
+    }
+    fx.textures.push_back(std::move(wfTex));
+    // Slice 2: solid bright orange-red fire texture.
+    snan::world::FxTextureSlice fireTex;
+    fireTex.path = "textures\\embershd\\mx_fireatlas02.dds";
+    fireTex.rgba.resize(4u * 4u * 4u, 0u);
+    for (size_t i = 0; i < 16u; ++i) {
+        fireTex.rgba[i * 4 + 0] = 255u;
+        fireTex.rgba[i * 4 + 1] = 75u;
+        fireTex.rgba[i * 4 + 2] = 10u;
+        fireTex.rgba[i * 4 + 3] = 245u;
+    }
+    fx.textures.push_back(std::move(fireTex));
+
+    snan::world::FxMaterial wfMat;
+    wfMat.flags = snan::world::kFxFlagDoubleSided | snan::world::kFxFlagLit;
+    wfMat.sourceSlice = 1u;
+    wfMat.uvScroll[1] = -1.0f;
+    fx.materials.push_back(wfMat);
+
+    snan::world::FxMaterial fireMat;
+    // A single-sided cylindrical card catches a reflected billboard basis.
+    fireMat.flags = snan::world::kFxFlagAdditive | snan::world::kFxFlagBillboardZ;
+    fireMat.sourceSlice = 2u;
+    fireMat.baseColorScale = 0.90f;
+    fx.materials.push_back(fireMat);
+
+    // Simple vertical quad in XZ plane facing -Y.
+    auto addQuad = [&](std::uint32_t matIdx, float halfW, float halfH) {
+        const std::uint32_t vOff = static_cast<std::uint32_t>(fx.vertices.size());
+        const std::uint32_t iOff = static_cast<std::uint32_t>(fx.indices.size());
+        fx.vertices.push_back({{-halfW, 0.f, -halfH}, {0.f, -1.f, 0.f}, {0.f, 0.f}, 0xFFFFFFFFu});
+        fx.vertices.push_back({{ halfW, 0.f, -halfH}, {0.f, -1.f, 0.f}, {1.f, 0.f}, 0xFFFFFFFFu});
+        fx.vertices.push_back({{ halfW, 0.f,  halfH}, {0.f, -1.f, 0.f}, {1.f, 1.f}, 0xFFFFFFFFu});
+        fx.vertices.push_back({{-halfW, 0.f,  halfH}, {0.f, -1.f, 0.f}, {0.f, 1.f}, 0xFFFFFFFFu});
+        fx.indices.insert(fx.indices.end(), {0u, 1u, 2u, 0u, 2u, 3u});
+        fx.submeshes.push_back({matIdx, vOff, 4u, iOff, 6u, {0, 0, 0}, {-halfW, -1.f, -halfH}, {halfW, 1.f, halfH}});
+        fx.assets.push_back({matIdx, static_cast<std::uint32_t>(matIdx == 0 ? snan::world::DistantFxKind::Waterfall : snan::world::DistantFxKind::Fire),
+                             static_cast<std::uint32_t>(fx.submeshes.size() - 1u), 1u, {0, 0, 0}, std::hypot(halfW, halfH)});
+    };
+    addQuad(0u, 45.f, 55.f);
+    addQuad(1u, 35.f, 45.f);
+
+    // Waterfall on the left (cell 2, 3), fire on the right (formId 0xBEEF, cell 4, 5).
+    fx.instances.push_back({0xCAFEu, 0u, {-90.f, 0.f, 0.f}, {0, 0, 0}, 1.f, 2, 3, 0u, 0u});
+    fx.instances.push_back({0xBEEFu, 1u, { 90.f, 0.f, 0.f}, {0, 0, 0}, 1.f, 4, 5, 0u, 0u});
+
+    // Large dark opaque backdrop behind both FX quads (y = +120) so background pixels are strictly dark,
+    // making both cyan waterfall and additive orange fire unambiguous against black.
+    r->ClearScene();
+    const auto backdropAsset = r->AddAsset(makeQuadAsset(600.f, 400.f, 0.01f, 0.01f, 0.01f, 0u, 0.0f, 0xFF000000u));
+    r->AddInstance(backdropAsset, makeTranslation(0.f, 120.f, 0.f), kInvalidCell);
+    r->AddInstance(backdropAsset, makeTranslation(0.f, -2000.f, 0.f), CellGridIndex(4, 5));
+    REQUIRE(r->CommitScene(&err));
+    REQUIRE(r->UploadFxCatalog(&fx, nullptr, &err));
+    CHECK(r->FxInstanceCount() == 2u);
+
+    s.animationTimeSeconds = 0.0f;
+    REQUIRE(RenderAndRead(*r, cam, s, 1).valid);
+    CHECK(r->FxDrawnInstancesLastFrame() == 2u);
+    std::vector<std::uint32_t> imgFx0;
+    REQUIRE(r->ReadbackColorRgba8(imgFx0));
+    CHECK(countBrightCyan(imgFx0, 10, 92) > 80u);  // lit waterfall visible on left
+    CHECK(countOrange(imgFx0, 100, 182) > 80u);    // additive fire visible on right
+
+    s.enableDistantFx = false;
+    REQUIRE(RenderAndRead(*r, cam, s, 1).valid);
+    CHECK(r->FxDrawnInstancesLastFrame() == 0u);
+    CHECK(r->FxInstanceCount() == 2u);
+    std::vector<std::uint32_t> imgNoFx;
+    REQUIRE(r->ReadbackColorRgba8(imgNoFx));
+    CHECK(countBrightCyan(imgNoFx, 10, 92) == 0u);
+    CHECK(countOrange(imgNoFx, 100, 182) == 0u);
+    s.enableDistantFx = true;
+
+    // Advance animationTimeSeconds by 0.5s -> waterfall stripes scroll vertically!
+    s.animationTimeSeconds = 0.5f;
+    REQUIRE(RenderAndRead(*r, cam, s, 1).valid);
+    std::vector<std::uint32_t> imgFxScroll;
+    REQUIRE(r->ReadbackColorRgba8(imgFxScroll));
+    CHECK(ImageMismatch(imgFx0, imgFxScroll, 8) > 0.01);
+
+    // Live-3D hidden formId hides the fire while waterfall stays visible.
+    const std::array<std::uint32_t, 1> hideFire{ 0xBEEFu };
+    r->SetHiddenFormIds(hideFire);
+    REQUIRE(RenderAndRead(*r, cam, s, 1).valid);
+    CHECK(r->FxDrawnInstancesLastFrame() == 1u);
+    std::vector<std::uint32_t> imgNoFire;
+    REQUIRE(r->ReadbackColorRgba8(imgNoFire));
+    CHECK(countOrange(imgNoFire, 100, 182) == 0u);
+    CHECK(countBrightCyan(imgNoFire, 10, 92) > 80u);
+
+    // ActiveCellMask hides the waterfall when cell (2, 3) enters the active grid.
+    r->SetCellVisible(CellGridIndex(2, 3), false);
+    REQUIRE(RenderAndRead(*r, cam, s, 1).valid);
+    CHECK(r->FxDrawnInstancesLastFrame() == 0u);
+    std::vector<std::uint32_t> imgHiddenAll;
+    REQUIRE(r->ReadbackColorRgba8(imgHiddenAll));
+    CHECK(countBrightCyan(imgHiddenAll, 10, 92) == 0u);
+    CHECK(countOrange(imgHiddenAll, 100, 182) == 0u);
+
+    // Restore both and verify depth occlusion: place large opaque black wall in front of fire (y = -80).
+    r->SetHiddenFormIds({});
+    r->SetCellVisible(CellGridIndex(2, 3), true);
+    r->ClearScene();
+    const auto back2 = r->AddAsset(makeQuadAsset(600.f, 400.f, 0.01f, 0.01f, 0.01f, 0u, 0.0f, 0xFF000000u));
+    const auto occAsset = r->AddAsset(makeQuadAsset(65.f, 65.f, 0.02f, 0.02f, 0.02f, 0u, 0.0f, 0xFF000000u));
+    r->AddInstance(back2, makeTranslation(0.f, 120.f, 0.f), kInvalidCell);
+    r->AddInstance(occAsset, makeTranslation(90.f, -80.f, 0.f), kInvalidCell);
+    REQUIRE(r->CommitScene(&err));
+    REQUIRE(RenderAndRead(*r, cam, s, 1).valid);
+    std::vector<std::uint32_t> imgOccluded;
+    REQUIRE(r->ReadbackColorRgba8(imgOccluded));
+    CHECK(countBrightCyan(imgOccluded, 10, 92) > 80u); // Waterfall still visible!
+    CHECK(countOrange(imgOccluded, 100, 182) == 0u);   // Fire behind opaque wall is depth-occluded!
+
+    // Center the fire at 89% of its 110,000-unit range (the midpoint of
+    // smoothstep). Use the same card at the same distance with a longer
+    // range as control, so fog and the background cancel out.
+    r->ClearScene();
+    const auto wall = r->AddAsset(makeQuadAsset(200000.f, 150000.f, 0.f, 0.f, 0.f, 0u, 0.f, 0xFF000000u));
+    r->AddInstance(wall, makeTranslation(0.f, 20000.f, 0.f), kInvalidCell);
+    REQUIRE(r->CommitScene(&err));
+    fx.instances.erase(fx.instances.begin());
+    fx.instances.front().pos[0] = 0.f;
+    fx.instances.front().scale = 128.f;
+    const auto farCam = MakeCamera({0.f, -97900.f, 0.f}, {0.f, 1.f, 0.f});
+    auto readRed = [&]() {
+        REQUIRE(RenderAndRead(*r, farCam, s, 1).valid);
+        std::vector<std::uint32_t> image;
+        REQUIRE(r->ReadbackColorRgba8(image));
+        return int(image[64 * 192 + 96] & 255u);
+    };
+    r->ClearFxCatalog();
+    const int background = readRed();
+    REQUIRE(r->UploadFxCatalog(&fx, nullptr, &err));
+    const int half = readRed() - background;
+    fx.assets[1].kind = static_cast<std::uint32_t>(snan::world::DistantFxKind::Rapids);
+    REQUIRE(r->UploadFxCatalog(&fx, nullptr, &err));
+    const int full = readRed() - background;
+    REQUIRE(full > 60);
+    CHECK(std::abs(2 * half - full) <= 4);
+}
+
+TEST_CASE("Dense FX skip only instances hidden in both depth targets", "[stage1][gpu][fx][external]")
+{
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
+    UINT flags = D3D11_CREATE_DEVICE_DEBUG;
+    if (FAILED(CreateStandaloneDevice(flags, &dev, &ctx))) SKIP("No D3D11 adapter");
+    RendererConfig cfg;
+    cfg.width = 512;
+    cfg.height = 256;
+    cfg.chunkCapacity = cfg.survivorCapacity = cfg.candidateCapacity = cfg.visibleTriangleCapacity = 256;
+    D3D11NaniteRenderer r;
+    std::string err;
+    REQUIRE(r.InitializeExternal(dev.Get(), ctx.Get(), cfg, StandaloneShaders(SNAN_SHADER_DIR), &err));
+    auto color = MakeColorTarget(dev.Get(), cfg.width, cfg.height, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    auto copy = MakeColorTarget(dev.Get(), cfg.width, cfg.height, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    snan::world::FxCatalog fx;
+    fx.textureSize = 1;
+    fx.materials.emplace_back().flags = snan::world::kFxFlagDoubleSided;
+    for (const auto [x,z] : {std::pair{-200.f,-200.f}, {200.f,-200.f}, {200.f,200.f}, {-200.f,200.f}})
+        fx.vertices.push_back({{x,0,z}, {0,-1,0}});
+    fx.indices = {0,1,2,0,2,3};
+    fx.indices.resize(512 * 3, 0); // one dense batch, with a single non-degenerate quad
+    fx.submeshes.push_back({0,0,4,0,512 * 3});
+    fx.assets.push_back({0,1,0,1,{0,0,0},300.f});
+    // Two survivors among three 32-bit mask words, at opposite sides of the viewport.
+    for (UINT i = 0; i < 70; ++i)
+        fx.instances.push_back({i + 1,0,{i == 32 ? -3000.f : 3000.f, i == 32 || i == 69 ? 10000.f : 30000.f,0},
+                                {0,0,0},1.f,2,3,0,0});
+    REQUIRE(r.UploadFxCatalog(&fx, nullptr, &err));
+    ExternalRenderParams p;
+    p.rtWidth = cfg.width;
+    p.rtHeight = cfg.height;
+    p.viewport = {0,0,400,200,0,1}; // dynamic resolution inside a larger allocation
+    p.mainRTV = color.rtv.Get();
+    p.mainCopyRTV = copy.rtv.Get();
+    p.enableHiZ = false;
+    p.zFar = 100000.f;
+    const auto view = XMMatrixLookToRH(XMVectorZero(), XMVectorSet(0,1,0,0), XMVectorSet(0,0,1,0));
+    p.view = Store(view);
+    for (bool reversed : {false,true}) {
+        CAPTURE(reversed);
+        auto depth = MakeDepthTarget(dev.Get(), cfg.width, cfg.height, reversed);
+        auto other = MakeDepthTarget(dev.Get(), cfg.width, cfg.height, reversed);
+        p.skyrimDSV = depth.dsv.Get();
+        p.mainCopyDSV = other.dsv.Get();
+        auto proj = XMMatrixPerspectiveFovRH(1.f, 2.f, reversed ? p.zFar : p.zNear, reversed ? p.zNear : p.zFar);
+        p.projY = XMVectorGetY(proj.r[1]);
+        p.viewProj = p.prevViewProj = p.viewProjUnjittered = p.prevViewProjUnjittered = Store(view * proj);
+        REQUIRE(p.ReversedSceneDepth() == reversed);
+        const float wall = reversed ? 1.f : 0.f;
+        const float middle = reversed ? .0007f : .9993f;
+        auto run = [&](float mainZ, float copyZ, bool cull) {
+            const float black[4]{};
+            ctx->ClearRenderTargetView(color.rtv.Get(), black);
+            ctx->ClearRenderTargetView(copy.rtv.Get(), black);
+            ctx->ClearDepthStencilView(depth.dsv.Get(), D3D11_CLEAR_DEPTH, mainZ, 0);
+            ctx->ClearDepthStencilView(other.dsv.Get(), D3D11_CLEAR_DEPTH, copyZ, 0);
+            p.skyrimDepthSRV = cull ? depth.srv.Get() : nullptr;
+            ComPtr<ID3D11Query> query;
+            const D3D11_QUERY_DESC desc{D3D11_QUERY_PIPELINE_STATISTICS, 0};
+            REQUIRE(SUCCEEDED(dev->CreateQuery(&desc, &query)));
+            ctx->Begin(query.Get());
+            REQUIRE(r.RenderIntoExternalTargets(p));
+            ctx->End(query.Get());
+            auto pixels = std::pair{ReadTexels32(dev.Get(), ctx.Get(), color.tex.Get()),
+                                    ReadTexels32(dev.Get(), ctx.Get(), copy.tex.Get())};
+            D3D11_QUERY_DATA_PIPELINE_STATISTICS stats{};
+            const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            HRESULT hr;
+            while ((hr = ctx->GetData(query.Get(), &stats, sizeof(stats), 0)) == S_FALSE &&
+                   std::chrono::steady_clock::now() < limit)
+                std::this_thread::yield();
+            REQUIRE(hr == S_OK);
+            return std::pair{stats.IAPrimitives, std::move(pixels)};
+        };
+        const auto hidden = run(wall, wall, true);
+        for (bool copyOnly : {false,true}) {
+            const float a = copyOnly ? wall : middle, b = copyOnly ? middle : wall;
+            const auto direct = run(a,b,false);
+            const auto compact = run(a,b,true);
+            REQUIRE(direct.first == hidden.first + 2 * 70 * 512);
+            CHECK(compact.first == hidden.first + 2 * 2 * 512);
+            CHECK((direct.second == compact.second));
+            CHECK((compact.second.first != compact.second.second));
+        }
+    }
+    CHECK(r.DrainDebugMessages().empty());
+}
+
+TEST_CASE("Native materials retain normal alpha before atlas repacking", "[stage1][cpu][native-materials]")
+{
+    pipeline::SnanTextureAtlas atlas;
+    atlas.kind = pipeline::AtlasKind::Normal;
+    atlas.format = pipeline::AtlasFormat::BC3;
+    atlas.sliceSize = 4;
+    atlas.paths = {"", "textures\\test_n.dds"};
+    atlas.pixels.assign(2 * 3 * 16, 255);
+    auto* alpha = atlas.pixels.data() + atlas.pixels.size() - 16;
+    alpha[0] = 190;
+    alpha[1] = 50;
+    alpha[2] = 0xfau; // selector 2 in the 8-value ramp
+    CHECK(std::abs(NormalMaskMean(atlas, 1) - 170.f / 255.f) < 1.e-6f);
+    std::swap(alpha[0], alpha[1]);
+    CHECK(std::abs(NormalMaskMean(atlas, 1) - 78.f / 255.f) < 1.e-6f);
+    alpha[2] = 6;
+    CHECK(NormalMaskMean(atlas, 1) == 0.f);
+    alpha[2] = 7;
+    CHECK(NormalMaskMean(atlas, 1) == 1.f);
+    CHECK(NormalMaskMean(atlas, 0) == 0.f);
+    CHECK(NormalMaskMean(atlas, 2) == 0.f);
+    atlas.pixels.pop_back();
+    CHECK(NormalMaskMean(atlas, 1) == 0.f);
+    CHECK(PackSurfaceHighlight(1.f, 32.f, .25f) == PackHalf2(.25f, 32.f));
+    CHECK(PackSurfaceHighlight(0.f, 32.f, 1.f) == 0u);
+    CHECK(PackSurfaceHighlight(4.f, 32.f, 0.f) == 0u);
+    CHECK(PackSurfaceHighlight(1.f, std::numeric_limits<float>::quiet_NaN(), 1.f) == 0u);
+    CHECK(PackSurfaceHighlight(100.f, 512.f, 1.f) == PackHalf2(4.f, 128.f));
+}
+
+TEST_CASE("Surface lighting validates spatial bins and copies just the BC3 alpha mip tail",
+          "[stage1][cpu][static-lights][surface-masks]")
+{
+    std::array<world::StaticLight, 1> sources{{{1,2,{-8,1,0},128,{255,1,2,255},1}}};
+    LightGrid grid(sources);
+    for (int x : {255, 256}) for (int y : {255, 256}) {
+        const auto header = grid.words[y*512+x];
+        REQUIRE(header >> 24 == 1);
+        const auto start = grid.words.at(header & 0xffffffu);
+        CHECK(std::bit_cast<float>(grid.words.at(start)) == -8.f);
+        CHECK(grid.words.at(start+4) == 0x0201ffu);
+    }
+    CHECK(grid.words[257*512+256] == 0u);
+    sources[0].radius = std::numeric_limits<float>::infinity();
+    CHECK_THROWS(LightGrid{sources});
+    pipeline::SnanTextureAtlas a;
+    a.kind = pipeline::AtlasKind::Normal;
+    a.format = pipeline::AtlasFormat::BC3;
+    a.sliceSize = 128;
+    a.paths = {"", "x"};
+    constexpr unsigned blocks = 256+64+16+4+1+1+1;
+    a.pixels.resize((1024+blocks)*16*2);
+    for (unsigned j=0;j<2;++j) {
+        auto* data = a.pixels.data()+((1024+blocks)*j+1024)*16;
+        for (unsigned i=0;i<blocks;++i) std::fill_n(data+16*i,8,std::uint8_t(j+1));
+    }
+    const SurfaceMasks masks(a);
+    CHECK(masks.levels == 7);
+    REQUIRE(masks.pixels.size() == blocks*8*2);
+    CHECK(std::count(masks.pixels.begin(), masks.pixels.end(),1) == blocks*8);
+    CHECK(std::count(masks.pixels.begin(), masks.pixels.end(),2) == blocks*8);
+    a.pixels.pop_back();
+    CHECK_THROWS(SurfaceMasks{a});
+}
+
+TEST_CASE("Native detail fades authored highlights and grazing leaf filtering in camera space",
+          "[stage1][gpu][native-materials][external]")
+{
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
+    UINT flags = D3D11_CREATE_DEVICE_DEBUG;
+    if (FAILED(CreateStandaloneDevice(flags, &dev, &ctx))) SKIP("No D3D11 adapter");
+    constexpr UINT w = 256, h = 128;
+    auto color = MakeColorTarget(dev.Get(), w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    auto depth = MakeDepthTarget(dev.Get(), w, h);
+    D3D11NaniteRenderer renderer;
+    RendererConfig cfg;
+    cfg.width = w;
+    cfg.height = h;
+    std::string err;
+    REQUIRE(renderer.InitializeExternal(dev.Get(), ctx.Get(), cfg, StandaloneShaders(SNAN_SHADER_DIR), &err));
+
+    pipeline::SnanTextureAtlas normals;
+    normals.kind = pipeline::AtlasKind::Normal;
+    normals.sliceSize = 1;
+    normals.paths = {"", "textures\\dark_n.dds", "textures\\mid_n.dds", "textures\\bright_n.dds", "textures\\leaf_n.dds"};
+    for (auto mask : {255, 0, 128, 255})
+        normals.pixels.insert(normals.pixels.end(), {128, 128, 255, static_cast<std::uint8_t>(mask)});
+    normals.pixels.insert(normals.pixels.end(), {240, 128, 188, 255});
+    pipeline::SnanTextureAtlas leaves;
+    leaves.sliceSize = 8;
+    leaves.paths = {"", "textures\\leaf.dds"};
+    // Only mip zero reflects blue. Keep red and green equal so the twig and
+    // needle lighting heuristics do not change the interpolated ambient term.
+    constexpr UINT texels = 64 + 16 + 4 + 1;
+    leaves.pixels.assign(2 * texels * 4, 255);
+    for (UINT i = texels + 64; i < 2 * texels; ++i) leaves.pixels[i * 4 + 2] = 0;
+
+    // Four opaque surfaces (black, mid, white mask, and specular disabled),
+    // an elongated TREE card, an identical STAT and a face-on TREE card.
+    Scene scene;
+    for (unsigned i = 0; i < 7; ++i) {
+        auto& asset = scene.assets.emplace_back();
+        auto& mat = asset.materials.emplace_back();
+        if (i < 4) {
+            mat.normalPath = normals.paths[std::min(i + 1, 3u)];
+            mat.specularStrength = i == 3 ? 0.f : 1.f;
+            mat.baseColor[0] = .15f;
+        } else {
+            mat.flags = kMaterialFlagAlphaTest | kMaterialFlagDoubleSided | kMaterialFlagFoliage;
+            mat.normalPath = normals.paths.back();
+        }
+        scene.assetDiffuseSlices.push_back({i < 4 ? 0u : 1u});
+        auto& group = asset.groups.emplace_back();
+        group.clusterCount = 1;
+        group.error = 1.e20f;
+        auto& c = asset.clusters.emplace_back();
+        c.radius = group.radius = 150.f;
+        c.refinedGroup = -1;
+        c.packedCone = 0x7f000000u;
+        c.packedCounts = PackClusterCounts(4, 2);
+        c.packedMeta = PackClusterMeta(0, 0, i < 4 ? 0 :
+            kClusterFlagAlphaTest | kClusterFlagDoubleSided | kClusterFlagFoliage);
+        c.aabbMin[0] = c.aabbMin[2] = -96.f;
+        c.aabbMax[0] = c.aabbMax[2] = 96.f;
+        c.aabbMin[1] = -1.f;
+        c.aabbMax[1] = 1.f;
+        for (const auto corner : {XMFLOAT2{-96,-96}, XMFLOAT2{96,-96}, XMFLOAT2{96,96}, XMFLOAT2{-96,96}}) {
+            auto& v = asset.vertices.emplace_back();
+            v.pos[0] = corner.x;
+            v.pos[2] = corner.y;
+            v.colorRgba8 = 0xffffffffu;
+            v.octNormal = EncodeOctahedralSnorm16(0.f, -1.f, 0.f);
+            v.octTangent = EncodeOctahedralSnorm16(1.f, 0.f, 0.f);
+            v.uvHalf = PackHalf2(corner.x / 16.f, corner.y / (i == 6 ? 16.f : 256.f));
+        }
+        asset.packedTriangles = {0x020100u, 0x030200u};
+        auto& instance = scene.instances.emplace_back();
+        instance.world = MakeInstanceTransform((float(i) - 3.f) * 256.f, 0, 0, 0, 1);
+        instance.assetIndex = i;
+        instance.treePlacement = i == 4 || i == 6;
+    }
+    ResolveNormalAtlas(scene, normals);
+    REQUIRE(scene.normalMaterials == 7u);
+    REQUIRE(UploadScene(renderer, scene, &err));
+    const auto nViews = normals.UploadToD3D11TextureArrays(dev.Get());
+    const auto lViews = leaves.UploadToD3D11TextureArrays(dev.Get());
+    renderer.SetNormalAtlas(nViews[0].Get());
+    renderer.SetDiffuseAtlas(lViews[0].Get());
+    renderer.SetMaterialDetail(true, false);
+    ExternalRenderParams p;
+    p.rtWidth = w;
+    p.rtHeight = h;
+    p.viewport = {0, 0, float(w), float(h), 0, 1};
+    p.mainRTV = color.rtv.Get();
+    p.skyrimDSV = depth.dsv.Get();
+    p.skyrimDepthSRV = depth.srv.Get();
+    p.enableHiZ = false;
+    p.sunDir = {0, -1, 0};
+    p.sunColor = {1, 0, 0};
+    p.skyAmbient = p.groundAmbient = {0, 0, 1};
+    const auto view = XMMatrixLookToRH(XMVectorZero(), XMVectorSet(0, 1, 0, 0), XMVectorSet(0, 0, 1, 0));
+    p.view = Store(view);
+    const auto sample = [&](float d, bool enabled, bool direct = false) {
+        p.nativeDetail = enabled;
+        p.projY = d / 512.f; // same eight world units per pixel at every distance
+        const auto proj = XMMatrixPerspectiveFovRH(2.f * std::atan(1.f / p.projY), 2.f, p.zNear, 353840.f);
+        p.cameraWorldPos = p.posAdjust = p.prevPosAdjust = {0, -d, 0};
+        p.viewProj = p.viewProjUnjittered = p.prevViewProj = p.prevViewProjUnjittered = Store(view * proj);
+        const float black[4]{};
+        ctx->ClearRenderTargetView(color.rtv.Get(), black);
+        ctx->ClearDepthStencilView(depth.dsv.Get(), D3D11_CLEAR_DEPTH, 1.f, 0);
+        REQUIRE(renderer.RenderIntoExternalTargets(p));
+        const auto pixels = ReadTexels32(dev.Get(), ctx.Get(), color.tex.Get());
+        std::array<float, 7> result{};
+        for (UINT i = 0; i < result.size(); ++i)
+            result[i] = HalfAt(pixels, 64 * w + (i + 1) * 32, i < 4 || direct ? 0 : 2);
+        return result;
+    };
+    const auto base = sample(12288.f, false);
+    const auto detailed = sample(12288.f, true);
+    const auto mid = sample(19968.f, true);
+    const auto distant = sample(24576.f, true);
+    const auto distantBase = sample(24576.f, false);
+    const auto restored = sample(12288.f, false);
+    REQUIRE(base[0] > .14f);
+    CHECK(detailed[0] == base[0]);
+    CHECK(detailed[3] == base[3]);
+    CHECK(std::abs((detailed[1] - base[1]) - .02f) < .004f);
+    CHECK(std::abs((detailed[2] - base[2]) - .04f) < .004f);
+    CHECK(std::abs((mid[2] - base[2]) - .02f) < .004f);
+    CHECK(detailed[4] > base[4] + .1f);
+    CHECK(detailed[5] == base[5]);
+    CHECK(detailed[6] == base[6]);
+    CHECK(std::abs(mid[4] - (detailed[4] + base[4]) * .5f) < .04f);
+    CHECK(distant == distantBase);
+    CHECK(base == restored);
+
+    // Use a second set of masks with the opposite pattern from the mean
+    // stored on the material. Verify the shaders actually sample the BC4 array.
+    pipeline::SnanTextureAtlas bc;
+    bc.kind = pipeline::AtlasKind::Normal;
+    bc.format = pipeline::AtlasFormat::BC3;
+    bc.sliceSize = 4;
+    bc.paths = normals.paths;
+    constexpr unsigned maskBytes = 3 * 16; // 4x4, 2x2, 1x1
+    bc.pixels.resize(bc.paths.size() * maskBytes);
+    for (unsigned offset = 0; offset < maskBytes; offset += 16)
+        bc.pixels[maskBytes + offset] = 255;
+    const auto maskViews = SurfaceMasks(bc).Upload(dev.Get());
+    // Light across y=0 from the neighbouring bin, a back-facing lamp, and
+    // one too far away to affect the surface. No shadow or geometry changes.
+    const std::array<world::StaticLight,3> sources{{
+        {1,10,{-768,-100,0},180,{255,0,0,255},1},
+        {2,10,{-512,100,0},180,{255,0,0,255},1},
+        {3,10,{-256,-200,0},100,{255,0,0,255},1}}};
+    const auto lamps = LightGrid(sources).Upload(dev.Get());
+    const auto referenceDepth = ReadTexels32(dev.Get(), ctx.Get(), depth.tex.Get());
+    renderer.SetSurfaceLighting(lamps.Get(), maskViews[0].Get(), nullptr);
+    p.surfaceMasks = true;
+    const auto spatial = sample(12288.f, true);
+    CHECK(renderer.SurfaceMasksActive());
+    CHECK(std::abs(spatial[0] - base[0] - .04f) < .004f);
+    CHECK(spatial[1] == base[1]);
+    CHECK(spatial[2] == base[2]);
+    CHECK(spatial[3] == base[3]);
+    p.surfaceMasks = false;
+    p.staticLights = true;
+    const auto nearby = sample(12288.f, true);
+    CHECK(renderer.StaticLightsActive());
+    CHECK(nearby[0] > detailed[0] + .04f);
+    CHECK(nearby[1] == detailed[1]);
+    CHECK(nearby[2] == detailed[2]);
+    CHECK(ReadTexels32(dev.Get(), ctx.Get(), depth.tex.Get()) == referenceDepth);
+    CHECK(sample(24576.f, true) == distant);
+    renderer.SetSurfaceLighting(nullptr, nullptr, nullptr);
+    CHECK(sample(12288.f, true) == detailed);
+    CHECK_FALSE(renderer.StaticLightsActive());
+    p.staticLights = false;
+    for (const auto& message : renderer.DrainDebugMessages()) FAIL_CHECK(message);
+
+    // The normal map tilts the leaf away from the red light. It is shared
+    // with an ordinary STAT, which must not inherit either leaf treatment.
+    const auto flat = sample(12288.f, false, true);
+    const auto tilted = sample(12288.f, true, true);
+    const auto partial = sample(19968.f, true, true);
+    for (unsigned i : {4u, 6u}) {
+        CHECK(tilted[i] + .08f < flat[i]);
+        CHECK(partial[i] > tilted[i]);
+        CHECK(partial[i] < flat[i]);
+    }
+    CHECK(tilted[5] == flat[5]);
+    CHECK(sample(24576.f, true, true) == sample(24576.f, false, true));
+    renderer.SetMaterialDetail(false, false);
+    const auto noMap = sample(12288.f, true, true);
+    CHECK(noMap[4] == flat[4]);
+    CHECK(noMap[6] == flat[6]);
+}
+
+TEST_CASE("Native detail selects one DAG level by camera distance at a fixed projected error",
+          "[stage1][gpu][near-ring][external]")
+{
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
+    UINT flags = D3D11_CREATE_DEVICE_DEBUG;
+    if (FAILED(CreateStandaloneDevice(flags, &dev, &ctx))) SKIP("No D3D11 adapter");
+    constexpr UINT size = 128;
+    auto color = MakeColorTarget(dev.Get(), size, size, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    auto depth = MakeDepthTarget(dev.Get(), size, size);
+    D3D11NaniteRenderer renderer;
+    RendererConfig cfg;
+    cfg.width = cfg.height = size;
+    std::string err;
+    REQUIRE(renderer.InitializeExternal(dev.Get(), ctx.Get(), cfg, StandaloneShaders(SNAN_SHADER_DIR), &err));
+    Scene scene;
+    auto& asset = scene.assets.emplace_back();
+    asset.materials.emplace_back().flags = kMaterialFlagDoubleSided;
+    AddRefinementQuad(asset, 0, 0, 96, 150, -1, 12);
+    AddRefinementQuad(asset, 0, 0, 32, 150, 0, 1.e20f);
+    // A nonzero pivot catches a ring computed from the world origin.
+    scene.instances.push_back(PlaceInstance(0, -49152, 65536, 0, 0, 1));
+    REQUIRE(UploadScene(renderer, scene, &err));
+    ExternalRenderParams p;
+    p.rtWidth = p.rtHeight = size;
+    p.viewport = {0, 0, float(size), float(size), 0, 1};
+    p.mainRTV = color.rtv.Get();
+    p.skyrimDSV = depth.dsv.Get();
+    p.skyrimDepthSRV = depth.srv.Get();
+    p.enableHiZ = p.enableBackfaceCone = false;
+    const auto view = XMMatrixLookToRH(XMVectorZero(), XMVectorSet(0, 1, 0, 0), XMVectorSet(0, 0, 1, 0));
+    p.view = Store(view);
+    auto fine = [&](float distance, bool active, float threshold = 2.f) {
+        CAPTURE(distance, active, threshold);
+        p.nativeDetail = active;
+        p.errorThresholdPx = threshold;
+        // Hold the two candidate footprints constant at 24 and 8 pixels.
+        p.projY = distance / 512.f;
+        p.cameraWorldPos = p.posAdjust = p.prevPosAdjust = {-49152, 65536 - distance, 0};
+        const auto proj = XMMatrixPerspectiveFovRH(2.f * std::atan(1.f / p.projY), 1.f, p.zNear, 353840.f);
+        p.viewProj = p.viewProjUnjittered = p.prevViewProj = p.prevViewProjUnjittered = Store(view * proj);
+        ctx->ClearDepthStencilView(depth.dsv.Get(), D3D11_CLEAR_DEPTH, 1.f, 0);
+        REQUIRE(renderer.RenderIntoExternalTargets(p));
+        CHECK(renderer.ReadbackLastFrameStats().VisibleTriangles() == 2u);
+        auto pixels = ReadTexels32(dev.Get(), ctx.Get(), depth.tex.Get());
+        CHECK((pixels[64 * size + 64] & 0xffffffu) < 0xffffffu);
+        return (pixels[64 * size + 72] & 0xffffffu) < 0xffffffu;
+    };
+    CHECK_FALSE(fine(12288, false));
+    CHECK(fine(12288, true));
+    CHECK(fine(18432, true));
+    CHECK_FALSE(fine(21504, true));
+    CHECK_FALSE(fine(24576, true));
+    CHECK(fine(24576, true, .75f)); // Never coarsen a stricter user target.
+    p.wideDetail = true;
+    CHECK(fine(32768, false));
+    CHECK(fine(45056, true));
+    CHECK(fine(46080, false));
+    CHECK_FALSE(fine(50176, true));
+    CHECK_FALSE(fine(51200, false));
+    CHECK(fine(57344, false, .75f));
+    p.wideDetail = false;
+    CHECK_FALSE(fine(12288, false));
+}
+
+#include "ShadowOverlapTests.inl"
+#include "CompactWorkTests.inl"
+#include "ReverseSceneDepthTests.inl"
+
+TEST_CASE("Compile the installed Community Shaders resolve", "[.][community-lighting]")
+{
+    // Optional integration check. Point at a read-only installed Shaders directory.
+    wchar_t host[32768]{};
+    const auto n = GetEnvironmentVariableW(L"SNAN_TEST_HOST_SHADERS", host, 32768);
+    REQUIRE((n > 0 && n < 32768));
+    auto renderer = MakeRenderer(64, 64);
+    std::string error;
+    const auto plugin = std::filesystem::path(PROJECT_ROOT) / "src/viewer";
+    const bool loaded = renderer->LoadNativeLighting(plugin, host, &error);
+    INFO(error);
+    REQUIRE(loaded);
+    CHECK(renderer->NativeLightingLoaded());
+    CHECK_FALSE(renderer->LoadNativeLighting(plugin, plugin / "missing", &error));
+    CHECK_FALSE(renderer->NativeLightingLoaded());
+}

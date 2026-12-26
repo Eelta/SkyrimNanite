@@ -1,0 +1,430 @@
+#include "Config.h"
+#include "EnbExterior.h"
+#include <SimpleIni.h>
+#include <algorithm>
+#include <bit>
+#include <cctype>
+#include <charconv>
+#include <cmath>
+#include <limits>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace snan::skse {
+std::uint64_t Config::BenchmarkPreset() const noexcept {
+    // Explicit, versioned field order. Avoid hashing padding or string pointers.
+    const std::uint32_t words[]{
+        1u, suppressVanillaObjectLOD, suppressVanillaTreeLOD, suppressObjectLODViaDrawFilter,
+        preserveTerrainLOD, trackEnableParents, preserveNativeDepthTies,
+        std::bit_cast<std::uint32_t>(errorThresholdPx), std::bit_cast<std::uint32_t>(distantRenderScale),
+        enableHiZ, sceneDepthHiZ, repairWaterHorizon, matchImageFog, enableReverseZ, enableWaterReflections,
+        debugMode, forceVanillaLODSuppression, geometryPoolMB, streamBudgetMBPerFrame, diskBackedStreaming,
+        enableDistantGrass, enableGrassLod, enbLighting, terrainShadows, enableDistantNormals, opaqueDetail,
+        enableDirectionalSnow, std::bit_cast<std::uint32_t>(grassMaxDistance), std::bit_cast<std::uint32_t>(nativeGrassLimit),
+        enableShadowCascadeBatching, enablePointSpotShadowBatching, shadowBatchIncludeTrees, shadowBatchIncludeAlphaTest,
+        syncMainCopies, static_cast<std::uint32_t>(ribbonProbe), captureFrame, captureSceneColor,
+        static_cast<std::uint32_t>(captureImageStages), enableDistantFx
+    };
+    std::uint64_t hash = 14695981039346656037ull;
+    for (auto word : words)
+        for (unsigned i = 0; i < 4; ++i)
+            hash = (hash ^ ((word >> (8 * i)) & 255u)) * 1099511628211ull;
+    // Include the upload policy so timing pairs cannot silently mix load paths.
+    hash = (hash ^ std::uint64_t(backgroundUpload)) * 1099511628211ull;
+    if (prewarmBeforeSuppression) hash = (hash ^ 1u) * 1099511628211ull;
+    // Preserve the RC2 preset id for unchanged configurations.
+    const unsigned nearFeatures = unsigned(nativeDetail) | (unsigned(landSurface) << 1) |
+        (unsigned(distantSunShadows) << 2) | (unsigned(smoothCellHandoff) << 3) |
+        (unsigned(wideDetail) << 4) | (unsigned(predictiveStreaming) << 5) | (unsigned(objectHandoff) << 6) |
+        (unsigned(shadowOverlap) << 7) | (unsigned(staticLights) << 8) | (unsigned(surfaceMasks) << 9) |
+        (unsigned(compactWorkBuffers) << 10) | (unsigned(walkTrace) << 11) |
+        (unsigned(doubleTriangleCapacity) << 12) | (unsigned(nativeLighting) << 13) |
+        (unsigned(enbShading) << 14) | (unsigned(reuseDistantGrass) << 15) |
+        (unsigned(groundShadows) << 16);
+    if (nearFeatures) hash = (hash ^ (0x4E440000u | nearFeatures)) * 1099511628211ull;
+    if (grassFullDistance != 0.f) hash = (hash ^ std::bit_cast<std::uint32_t>(grassFullDistance)) * 1099511628211ull;
+    // Legacy presets have full projected snow and no canopy fade.
+    if (directionalSnowStrength != 1.f || treeCanopyFadeDistance != 0.f) {
+        hash = (hash ^ std::bit_cast<std::uint32_t>(directionalSnowStrength)) * 1099511628211ull;
+        hash = (hash ^ std::bit_cast<std::uint32_t>(treeCanopyFadeDistance)) * 1099511628211ull;
+    }
+    if (halfTextures != HalfTextures::SmallCards) hash = (hash ^ (0x48540000u | std::uint32_t(halfTextures))) * 1099511628211ull;
+    return hash;
+}
+
+std::optional<ExteriorPreset> ExteriorPreset::Load(const std::filesystem::path& file) {
+    CSimpleIniA ini;
+    if (ini.LoadFile(file.c_str()) < 0 || !ini.GetBoolValue("GLOBAL", "UseEffect", false))
+        return {};
+    const bool globalEnv = ini.GetBoolValue("ENVIRONMENT", "IgnoreWeatherSystem", false);
+    const bool multiWeather = ini.GetBoolValue("WEATHER", "EnableMultipleWeathers", false);
+    if (!globalEnv && !multiWeather)
+        return {};
+
+    ExteriorPreset::Shading shading;
+    shading.shadows = ini.GetBoolValue("EFFECT", "EnableDetailedShadow", false) ||
+                      ini.GetBoolValue("EFFECT", "EnableDistantShadow", false);
+    if (ini.GetBoolValue("EFFECT", "EnableAmbientOcclusion", false)) {
+        const double amount = ini.GetDoubleValue("SSAO_SSIL", "AOAmount", 1.0) * ini.GetDoubleValue("SSAO_SSIL", "AOIntensity", 1.0);
+        shading.occlusion = std::isfinite(amount) ? static_cast<float>(std::clamp(amount, 0.0, 2.0)) : 0.f;
+    }
+    if (ini.GetBoolValue("EFFECT", "EnableSkylighting", false)) {
+        const double least = ini.GetDoubleValue("SKYLIGHTING", "AmbientMinLevelDay", 1.0);
+        shading.skyCover = std::isfinite(least) ? static_cast<float>(std::clamp(1.0 - least, 0.0, 0.8)) : 0.f;
+    }
+
+    constexpr const char* suffixes[]{"Dawn", "Sunrise", "Day", "Sunset", "Dusk", "Night"};
+    const bool directColor = !ini.GetBoolValue("ENVIRONMENT", "DirectLightingColorFilterHDRWeighting", true);
+    const bool imageFog = !ini.GetBoolValue("ENVIRONMENT", "FogColorFilterHDRWeighting", true) &&
+                          ini.GetBoolValue("EFFECT", "EnableImageBasedLighting", false) &&
+                          ini.GetBoolValue("EFFECT", "EnableSkylighting", false);
+    const bool globalWin = ini.GetBoolValue("WINDOWLIGHT", "IgnoreWeatherSystem", false);
+
+    // Require exactly three finite, normalized comma-separated color components.
+    const auto rgb = [](const char* text, std::array<float, 3>& out) {
+        if (!text) return false;
+        std::string_view s{text};
+        auto trim = [&] { while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1); };
+        for (std::size_t j = 0; j < out.size(); ++j) {
+            trim();
+            const auto result = std::from_chars(s.data(), s.data() + s.size(), out[j]);
+            if (result.ec != std::errc{} || !(out[j] >= 0.f && out[j] <= 1.f)) return false;
+            s.remove_prefix(static_cast<std::size_t>(result.ptr - s.data()));
+            trim();
+            if (j + 1 < out.size()) {
+                if (s.empty() || s.front() != ',') return false;
+                s.remove_prefix(1);
+            }
+        }
+        return s.empty();
+    };
+
+    const auto readFloat = [](const CSimpleIniA& src, const CSimpleIniA& fallback, const char* section, const char* key) {
+        if (const char* v = src.GetValue(section, key))
+            return static_cast<float>(src.GetDoubleValue(section, key, -1));
+        return static_cast<float>(fallback.GetDoubleValue(section, key, -1));
+    };
+    const auto readStr = [](const CSimpleIniA& src, const CSimpleIniA& fallback, const char* section, const char* key) {
+        if (const char* v = src.GetValue(section, key))
+            return v;
+        return fallback.GetValue(section, key);
+    };
+
+    const auto parseSlots = [&](const CSimpleIniA& envIni, const CSimpleIniA& winIni,
+                                bool readWinLight, std::array<ExteriorLighting, 6>& out) -> bool {
+        out = {};
+        for (std::size_t i = 0; i < out.size(); ++i) {
+            const auto readEnv = [&](std::string key) {
+                key += suffixes[i];
+                return readFloat(envIni, ini, "ENVIRONMENT", key.c_str());
+            };
+            out[i] = {readEnv("AmbientLightingIntensity"), readEnv("DirectLightingIntensity"),
+                      readEnv("FogColorMultiplier"), readEnv("FogCurveMultiplier")};
+            auto& light = out[i];
+            if (!light.Valid()) return false;
+            const auto directFilter = std::string("DirectLightingColorFilter") + suffixes[i];
+            if (directColor && readEnv("DirectLightingColorFilterAmount") == 0.f &&
+                rgb(readStr(envIni, ini, "ENVIRONMENT", directFilter.c_str()), light.directFilter)) {
+                const auto curve = readEnv("DirectLightingCurve");
+                const auto desaturate = readEnv("DirectLightingDesaturation");
+                if (curve >= .05f && curve <= 4.f && desaturate >= 0.f && desaturate <= 1.f) {
+                    // Nonlinear slots keep scalar lighting. Blend to that neutral result
+                    // continuously through the transition to avoid a change at the boundary.
+                    light.desaturation = curve == 1.f ? desaturate : 0.f;
+                    if (curve != 1.f) light.directFilter = {1.f, 1.f, 1.f};
+                }
+            }
+            const auto filter = std::string("FogColorFilter") + suffixes[i];
+            if (imageFog && rgb(readStr(envIni, ini, "ENVIRONMENT", filter.c_str()), light.filter)) {
+                light.fogAmount = readEnv("FogAmountMultiplier");
+                light.colorCurve = readEnv("FogColorCurve");
+                light.filterAmount = readEnv("FogColorFilterAmount");
+            }
+        }
+        if (readWinLight) {
+            std::array<float, 6> win{};
+            bool winValid = true;
+            for (std::size_t i = 0; i < out.size(); ++i) {
+                const auto key = std::string("Intensity") + suffixes[i];
+                win[i] = readFloat(winIni, ini, "WINDOWLIGHT", key.c_str());
+                if (!(win[i] >= 0.f && win[i] <= 16.f))
+                    winValid = false;
+            }
+            if (winValid)
+                for (std::size_t i = 0; i < out.size(); ++i)
+                    out[i].windowLightIntensity = win[i];
+        }
+        return true;
+    };
+
+    ExteriorPreset preset{};
+    preset.shading = shading;
+    if (!parseSlots(ini, ini, globalWin, preset.slots))
+        return {};
+    if (globalEnv)
+        return preset;
+
+    // Per-weather mode: load enbseries/_weatherlist.ini and its referenced weather presets.
+    const auto enbDir = file.parent_path() / L"enbseries";
+    CSimpleIniA weatherList;
+    if (weatherList.LoadFile((enbDir / L"_weatherlist.ini").c_str()) < 0)
+        return {};
+
+    auto trimView = [](std::string_view s) {
+        while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n'))
+            s.remove_prefix(1);
+        while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n'))
+            s.remove_suffix(1);
+        return s;
+    };
+    auto isWeatherSection = [](const char* name) {
+        if (!name) return false;
+        std::string_view s{name};
+        constexpr std::string_view prefix = "weather";
+        if (s.size() < prefix.size()) return false;
+        for (std::size_t i = 0; i < prefix.size(); ++i)
+            if (std::tolower(static_cast<unsigned char>(s[i])) != prefix[i]) return false;
+        return true;
+    };
+
+    CSimpleIniA::TNamesDepend sections;
+    weatherList.GetAllSections(sections);
+    std::unordered_map<std::string, std::size_t> fileCache;
+    for (const auto& sec : sections) {
+        if (!isWeatherSection(sec.pItem)) continue;
+        const auto relRaw = trimView(weatherList.GetValue(sec.pItem, "FileName", ""));
+        const auto idsRaw = trimView(weatherList.GetValue(sec.pItem, "WeatherIDs", ""));
+        if (relRaw.empty() || idsRaw.empty()) continue;
+
+        std::vector<std::uint32_t> ids;
+        std::string_view rem = idsRaw;
+        while (!rem.empty()) {
+            const auto comma = rem.find(',');
+            auto tok = trimView(comma == std::string_view::npos ? rem : rem.substr(0, comma));
+            rem = comma == std::string_view::npos ? std::string_view{} : rem.substr(comma + 1);
+            if (tok.size() >= 2 && tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X'))
+                tok.remove_prefix(2);
+            if (tok.empty()) continue;
+            std::uint32_t id = 0;
+            const auto res = std::from_chars(tok.data(), tok.data() + tok.size(), id, 16);
+            if (res.ec == std::errc{} && res.ptr == tok.data() + tok.size() && id != 0)
+                ids.push_back(id);
+        }
+        if (ids.empty()) continue;
+
+        std::string key{relRaw};
+        std::replace(key.begin(), key.end(), '\\', '/');
+        for (char& ch : key) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+
+        std::size_t slotIdx = 0;
+        if (const auto it = fileCache.find(key); it != fileCache.end()) {
+            slotIdx = it->second;
+        } else {
+            const auto wPath = (enbDir / std::filesystem::path(relRaw)).lexically_normal();
+            CSimpleIniA wIni;
+            if (wIni.LoadFile(wPath.c_str()) < 0)
+                continue;
+            std::array<ExteriorLighting, 6> wSlots{};
+            if (!parseSlots(wIni, globalWin ? ini : wIni, true, wSlots))
+                continue;
+            slotIdx = preset.weatherSlots.size();
+            preset.weatherSlots.push_back(wSlots);
+            fileCache.emplace(std::move(key), slotIdx);
+        }
+        for (const auto id : ids)
+            preset.weatherIndex.try_emplace(id, slotIdx);
+    }
+
+    if (preset.weatherIndex.empty())
+        return {};
+    return preset;
+}
+
+std::optional<Hotkey> Hotkey::Parse(std::string_view text) {
+    Hotkey h;
+    while (!text.empty()) {
+        const auto plus = text.find('+');
+        std::string part;
+        for (const unsigned char c : text.substr(0, plus))
+            if (!std::isspace(c)) part += static_cast<char>(std::tolower(c));
+        text.remove_prefix(plus == text.npos ? text.size() : plus + 1);
+        int n = 0;
+        if (part == "ctrl") h.ctrl = true;
+        else if (part == "shift") h.shift = true;
+        else if (part == "alt") h.alt = true;
+        else if (h.key) return {};
+        else if (part.size() == 1 && std::isalnum(static_cast<unsigned char>(part[0])))
+            h.key = std::toupper(static_cast<unsigned char>(part[0]));
+        else if (part.size() > 1 && part[0] == 'f' &&
+                 std::from_chars(part.data() + 1, part.data() + part.size(), n).ptr == part.data() + part.size() && n >= 1 && n <= 24)
+            h.key = 0x6F + n; // VK_F1 is 0x70
+        else if (part == "home") h.key = 0x24;
+        else if (part == "end") h.key = 0x23;
+        else if (part == "insert") h.key = 0x2D;
+        else if (part == "none") return Hotkey{};
+        else return {};
+    }
+    if (!h.key) return {};
+    return h;
+}
+std::string Hotkey::Text() const {
+    if (!key) return "none";
+    std::string s;
+    if (ctrl) s += "Ctrl+";
+    if (shift) s += "Shift+";
+    if (alt) s += "Alt+";
+    if (key >= 0x70 && key <= 0x87) return s + "F" + std::to_string(key - 0x6F);
+    if (key == 0x24) return s + "Home";
+    if (key == 0x23) return s + "End";
+    if (key == 0x2D) return s + "Insert";
+    return s + static_cast<char>(key);
+}
+
+std::optional<Config> Config::Load(const std::filesystem::path& file, const std::filesystem::path& own,
+                                   const Environment& environment) {
+    CSimpleIniA ini;
+    if (ini.LoadFile(file.c_str()) < 0)
+        return {};
+    if (!own.empty()) (void)ini.LoadFile(own.c_str()); // Later values replace earlier ones.
+    constexpr auto section = "SkyrimNanite";
+    const auto on = [](bool yes) { return yes ? "true" : "false"; };
+    // The settings of the profiles that were compared with the game at close range.
+    const std::pair<const char*, const char*> automatic[]{
+        {"DoubleTriangleCapacity", "true"}, {"SceneDepthHiZ", "true"}, {"TerrainShadows", "true"},
+        {"PreserveNativeDepthTies", "true"}, {"MatchImageFog", "true"}, {"OpaqueDetail", "2"},
+        {"GrassMaxDistance", "47000"}, {"EnableGrassLOD", on(environment.balanced)},
+        {"GrassFullDistance", environment.balanced ? "0" : "20000"},
+        {"NativeLighting", on(environment.communityShaders && !environment.enb)},
+        {"ENBLighting", on(environment.enb)}, {"ENBShading", on(environment.enb)}, {"GroundShadows", on(environment.enb)},
+    };
+    for (const auto& [key, value] : automatic) {
+        std::string_view written = ini.GetValue(section, key, "");
+        std::string text;
+        for (const unsigned char ch : written.substr(0, written.find_first_of(" \t;"))) text += static_cast<char>(std::tolower(ch));
+        if (text == "auto") ini.SetValue(section, key, value);
+    }
+    Config c;
+    if (const auto key = Hotkey::Parse(ini.GetValue(section, "MenuKey", ""))) c.menuKey = *key;
+    if (const auto key = Hotkey::Parse(ini.GetValue(section, "ToggleKey", ""))) c.toggleKey = *key;
+    c.evenGroundNoise = ini.GetBoolValue(section, "EvenGroundNoise", c.evenGroundNoise);
+    c.enabled = ini.GetBoolValue(section, "Enabled", c.enabled);
+    c.suppressVanillaObjectLOD = ini.GetBoolValue(section, "SuppressVanillaObjectLOD", c.suppressVanillaObjectLOD);
+    c.suppressVanillaTreeLOD = ini.GetBoolValue(section, "SuppressVanillaTreeLOD", c.suppressVanillaTreeLOD);
+    c.guardNullObjectLodBlocks = ini.GetBoolValue(section, "GuardNullObjectLodBlocks", c.guardNullObjectLodBlocks);
+    c.suppressObjectLODViaDrawFilter =
+        ini.GetBoolValue(section, "SuppressObjectLODViaDrawFilter", c.suppressObjectLODViaDrawFilter);
+    c.preserveTerrainLOD = ini.GetBoolValue(section, "PreserveTerrainLOD", c.preserveTerrainLOD);
+    c.trackEnableParents = ini.GetBoolValue(section, "TrackEnableParents", c.trackEnableParents);
+    c.preserveNativeDepthTies = ini.GetBoolValue(section, "PreserveNativeDepthTies", c.preserveNativeDepthTies);
+    c.enableHiZ = ini.GetBoolValue(section, "EnableHiZ", c.enableHiZ);
+    c.sceneDepthHiZ = ini.GetBoolValue(section, "SceneDepthHiZ", c.sceneDepthHiZ);
+    c.repairWaterHorizon = ini.GetBoolValue(section, "RepairWaterHorizon", c.repairWaterHorizon);
+    c.matchImageFog = ini.GetBoolValue(section, "MatchImageFog", c.matchImageFog);
+    c.enableReverseZ = ini.GetBoolValue(section, "EnableReverseZ", c.enableReverseZ);
+    c.enableWaterReflections = ini.GetBoolValue(section, "EnableWaterReflections", c.enableWaterReflections);
+    c.hotkeysRequireCtrlShift = ini.GetBoolValue(section, "HotkeysRequireCtrlShift", c.hotkeysRequireCtrlShift);
+    c.freezeHandoffOnLoad = ini.GetBoolValue(section, "FreezeHandoffOnLoad", c.freezeHandoffOnLoad);
+    c.forceVanillaLODSuppression =
+        ini.GetBoolValue(section, "ForceVanillaLODSuppression", c.forceVanillaLODSuppression);
+    c.prewarmBeforeSuppression =
+        ini.GetBoolValue(section, "PrewarmBeforeSuppression", c.prewarmBeforeSuppression);
+    const auto threshold = ini.GetDoubleValue(section, "ErrorThresholdPx", c.errorThresholdPx);
+    if (threshold >= std::numeric_limits<float>::min() && threshold <= std::numeric_limits<float>::max())
+        c.errorThresholdPx = static_cast<float>(threshold);
+    const auto scale = ini.GetDoubleValue(section, "DistantRenderScale", c.distantRenderScale);
+    if (scale >= 0.5 && scale <= 1.0)
+        c.distantRenderScale = static_cast<float>(scale);
+    const auto run = ini.GetLongValue(section, "BenchmarkRun", 0);
+    c.benchmarkReferenceOnly = ini.GetBoolValue(section, "BenchmarkReferenceOnly", false);
+    const auto traversal = ini.GetLongValue(section, "TraversalRun", 0);
+    if (traversal > 0 && run <= 0) c.traversalRun = static_cast<std::uint32_t>(traversal);
+    const auto capture = ini.GetLongValue(section, "CaptureFrame", 0);
+    c.captureSceneColor = ini.GetBoolValue(section, "CaptureSceneColor", c.captureSceneColor);
+    const auto trace = ini.GetLongValue(section, "CaptureImageStages", 0);
+    if (trace == 1 || trace == 2)
+        c.captureImageStages = static_cast<ImageTraceMode>(trace);
+    if (capture > 0)
+        c.captureFrame = static_cast<std::uint32_t>(capture);
+    if (run > 0)
+        c.benchmarkRun = static_cast<std::uint32_t>(run);
+    const auto poolMB = ini.GetLongValue(section, "GeometryPoolMB", static_cast<long>(c.geometryPoolMB));
+    if (poolMB >= 0 && poolMB <= 16384)
+        c.geometryPoolMB = static_cast<std::uint32_t>(poolMB);
+    const auto streamMB = ini.GetLongValue(section, "StreamBudgetMBPerFrame", static_cast<long>(c.streamBudgetMBPerFrame));
+    if (streamMB >= 1 && streamMB <= 1024)
+        c.streamBudgetMBPerFrame = static_cast<std::uint32_t>(streamMB);
+    c.diskBackedStreaming = ini.GetBoolValue(section, "DiskBackedStreaming", c.diskBackedStreaming);
+    c.backgroundUpload = ini.GetBoolValue(section, "BackgroundUpload", c.backgroundUpload);
+    c.enableDistantNormals = ini.GetBoolValue(section, "EnableDistantNormals", c.enableDistantNormals);
+    c.enableDistantFx = ini.GetBoolValue(section, "EnableDistantFX", c.enableDistantFx);
+    const auto detail = ini.GetLongValue(section, "OpaqueDetail", 0);
+    if (detail >= 0 && detail <= 2)
+        c.opaqueDetail = static_cast<std::uint32_t>(detail);
+    const auto half = ini.GetLongValue(section, "HalfSizeTextures", 0);
+    if (half >= 0 && half <= 2)
+        c.halfTextures = static_cast<Config::HalfTextures>(half);
+    c.enableDirectionalSnow = ini.GetBoolValue(section, "EnableDirectionalSnow", c.enableDirectionalSnow);
+    const auto snowStrength = ini.GetDoubleValue(section, "DirectionalSnowStrength", c.directionalSnowStrength);
+    if (snowStrength >= 0.0 && snowStrength <= 1.0)
+        c.directionalSnowStrength = static_cast<float>(snowStrength);
+    const auto fadeDistance = ini.GetDoubleValue(section, "TreeCanopyFadeDistance", c.treeCanopyFadeDistance);
+    if (fadeDistance >= 1.0 && fadeDistance <= 200000.0)
+        c.treeCanopyFadeDistance = static_cast<float>(fadeDistance);
+    c.enableDistantGrass = ini.GetBoolValue(section, "EnableDistantGrass", c.enableDistantGrass);
+    c.enableGrassLod = ini.GetBoolValue(section, "EnableGrassLOD", c.enableGrassLod);
+    c.enbLighting = ini.GetBoolValue(section, "ENBLighting", c.enbLighting);
+    c.enbShading = ini.GetBoolValue(section, "ENBShading", c.enbShading);
+    c.nativeDetail = ini.GetBoolValue(section, "NativeDetail", c.nativeDetail);
+    c.wideDetail = ini.GetBoolValue(section, "WideDetail", c.wideDetail);
+    c.predictiveStreaming = ini.GetBoolValue(section, "PredictiveStreaming", c.predictiveStreaming);
+    c.landSurface = ini.GetBoolValue(section, "LandSurface", c.landSurface);
+    c.distantSunShadows = ini.GetBoolValue(section, "DistantSunShadows", c.distantSunShadows);
+    c.groundShadows = ini.GetBoolValue(section, "GroundShadows", c.groundShadows);
+    c.smoothCellHandoff = ini.GetBoolValue(section, "SmoothCellHandoff", c.smoothCellHandoff);
+    c.nativeLighting = ini.GetBoolValue(section, "NativeLighting", c.nativeLighting);
+    c.shadowOverlap = ini.GetBoolValue(section, "ShadowOverlap", c.shadowOverlap);
+    c.staticLights = ini.GetBoolValue(section, "StaticLights", c.staticLights);
+    c.surfaceMasks = ini.GetBoolValue(section, "SurfaceMasks", c.surfaceMasks);
+    c.doubleTriangleCapacity = ini.GetBoolValue(section, "DoubleTriangleCapacity", c.doubleTriangleCapacity);
+    c.compactWorkBuffers = c.doubleTriangleCapacity || ini.GetBoolValue(section, "CompactWorkBuffers", c.compactWorkBuffers);
+    c.walkTrace = ini.GetBoolValue(section, "WalkTrace", c.walkTrace);
+    c.objectHandoff = ini.GetBoolValue(section, "ObjectHandoff", c.objectHandoff);
+    c.seasons = ini.GetBoolValue(section, "Seasons", c.seasons);
+    c.terrainShadows = ini.GetBoolValue(section, "TerrainShadows", c.terrainShadows);
+    c.reuseDistantGrass = ini.GetBoolValue(section, "ReuseDistantGrass", c.reuseDistantGrass);
+    c.enableShadowCascadeBatching =
+        ini.GetBoolValue(section, "EnableShadowCascadeBatching", c.enableShadowCascadeBatching);
+    c.enablePointSpotShadowBatching =
+        ini.GetBoolValue(section, "EnablePointSpotShadowBatching", c.enablePointSpotShadowBatching);
+    c.shadowBatchIncludeTrees = ini.GetBoolValue(section, "ShadowBatchIncludeTrees", c.shadowBatchIncludeTrees);
+    c.shadowBatchIncludeAlphaTest =
+        ini.GetBoolValue(section, "ShadowBatchIncludeAlphaTest", c.shadowBatchIncludeAlphaTest);
+    c.syncMainCopies = ini.GetBoolValue(section, "SyncMainCopies", c.syncMainCopies);
+    const auto probe = ini.GetLongValue(section, "RibbonProbe", 0);
+    if (probe > 0 && probe <= static_cast<long>(RibbonProbe::HideNamed)) {
+        c.ribbonProbe = static_cast<RibbonProbe>(probe);
+        if (c.ribbonProbe == RibbonProbe::HideNamed) {
+            c.ribbonProbeGeometry = ini.GetValue(section, "RibbonProbeGeometry", "");
+            if (c.ribbonProbeGeometry.empty())
+                c.ribbonProbe = RibbonProbe::Off;
+        }
+    }
+    const auto grassDistance = ini.GetDoubleValue(section, "GrassMaxDistance", c.grassMaxDistance);
+    if (std::isfinite(grassDistance) && grassDistance >= 1024.0 && grassDistance <= 200000.0)
+        c.grassMaxDistance = static_cast<float>(grassDistance);
+    const auto nativeLimit = ini.GetDoubleValue(section, "NativeGrassLimit", 0.0);
+    if (std::isfinite(nativeLimit) && nativeLimit >= 1024.0 && nativeLimit < c.grassMaxDistance)
+        c.nativeGrassLimit = static_cast<float>(nativeLimit);
+    const auto groundFade = ini.GetDoubleValue(section, "GroundFadeSeconds", c.groundFadeSeconds);
+    if (std::isfinite(groundFade)) c.groundFadeSeconds = static_cast<float>(std::clamp(groundFade, 0.0, 30.0));
+    const auto fullDistance = ini.GetDoubleValue(section, "GrassFullDistance", 0.0);
+    if (std::isfinite(fullDistance) && fullDistance >= 1024.0 && fullDistance <= 200000.0)
+        c.grassFullDistance = static_cast<float>(fullDistance);
+    const auto mode = ini.GetLongValue(section, "DebugMode", c.debugMode);
+    if (mode >= 0 && static_cast<unsigned long>(mode) < debugModeCount)
+        c.debugMode = static_cast<std::uint32_t>(mode);
+    return c;
+}
+} // namespace snan::skse

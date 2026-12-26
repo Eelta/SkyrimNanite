@@ -1,0 +1,34 @@
+#pragma once
+#include "world/TerrainShadow.h"
+#include <DirectXMath.h>
+#include <d3d11.h>
+#include <memory>
+
+namespace snan::viewer {
+// One worker per uploaded world. A background thread receives a normalized sun
+// direction and returns CPU height data. Only the rendering thread uses D3D.
+class TerrainLighting {
+public:
+    TerrainLighting(world::TerrainHeightfield field, bool synchronous, world::TerrainHeightfield casters = {});
+    ~TerrainLighting();
+    TerrainLighting(const TerrainLighting&) = delete;
+    TerrainLighting& operator=(const TerrainLighting&) = delete;
+
+    struct Binding {
+        DirectX::XMFLOAT4 scaleBias{};
+        float blend{};
+        ID3D11ShaderResourceView* current{};
+        ID3D11ShaderResourceView* previous{};
+    };
+    // A zero binding leaves the engine lighting intact. Offline replay can
+    // request synchronous generation so even the first recorded frame is valid.
+    Binding Prepare(ID3D11Device* device, const DirectX::XMFLOAT3& towardSun) noexcept;
+
+    // Resident, unshadowed LAND heights, lazily exposed only to the grass pass.
+    ID3D11ShaderResourceView* GrassHeights(ID3D11Device* device) noexcept;
+
+private:
+    struct State;
+    std::unique_ptr<State> state_;
+};
+} // namespace snan::viewer

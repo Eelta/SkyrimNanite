@@ -1,0 +1,1800 @@
+#pragma once
+
+// SkyrimNanite - self-contained D3D11.1 GPU-driven Nanite renderer.
+//
+// * Headless (offscreen, for Catch2 GPU tests / --benchmark) or swapchain (interactive viewer) mode.
+// * External mode (SkyrimNanite.dll): borrows Skyrim's live device + immediate context, renders the distant world
+//   into private Reverse-Z targets and composites it into Skyrim's own G-buffer / depth-stencil
+//   (RenderIntoExternalTargets).
+// * Any number of SnanAssets are packed into unified GPU buffers; instances reference them by index.
+// * Per frame: 2-phase GPU culling (previous-frame Hi-Z, then current-frame Hi-Z re-test), DAG cut,
+//   per-material-bucket triangle compaction and ONE DrawInstancedIndirect per bucket per phase.
+// * GPU paged geometry streaming: pinned root DAG groups + a fixed LRU pool. Non-root groups come either from a CPU
+//   backing store (in-memory assets) or straight from the .snan files on disk (disk-backed assets, read by a
+//   background DiskPageLoader thread; the render thread never touches the disk).
+// * Optional GPU distant grass (Stage 2e-B): sliding window of NGIO grass instances around the camera, one cull
+//   dispatch + ONE DrawInstancedIndirect into the same Reverse-Z distant targets as the Nanite world.
+
+#include "core/SgrsFormat.h"
+#include "pipeline/GrassLod.h"
+#include "viewer/TerrainLighting.h"
+#include "viewer/DistantSun.h"
+#include "viewer/LandPass.h"
+#include "viewer/TreeCanopy.h"
+#include "viewer/PersistentRefCandidate.h"
+#include "viewer/GrassLeaving.h"
+#include "viewer/ObjectPlacement.h"
+#include "viewer/NativeLighting.h"
+#include "core/SnanFormat.h"
+
+#include <DirectXMath.h>
+#include <d3d11_1.h>
+#include <dxgi1_2.h>
+#include <wrl/client.h>
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <span>
+#include <unordered_map>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace snan::world
+{
+    struct FxCatalog;
+    struct ParentCatalog;
+}
+
+namespace snan::viewer
+{
+    using Microsoft::WRL::ComPtr;
+    class DiskPageLoader;
+    struct PhotoTextureDraw;
+
+    // ------------------------------------------------------------------------------------------
+    // Constants mirrored in Shaders/NaniteCommon.hlsli
+    // ------------------------------------------------------------------------------------------
+    inline constexpr std::uint32_t kMaxMaterialBuckets = 64u;
+    inline constexpr std::uint32_t kDispatchRowGroups = 32768u;
+    inline constexpr std::uint32_t kInvalidCell = 0xFFFFFFFFu;
+    inline constexpr std::uint32_t kMaxClusterIndex = 0x00FFFFFFu;
+    inline constexpr std::uint32_t kMaxDagLevels = 32u;
+    inline constexpr std::uint32_t kQueryRingSize = 4u;
+    // Live Skyrim exterior window (snan::skse::ActiveCellMask): 256 x 256 cells, one bit each.
+    inline constexpr std::uint32_t kCellGridSide = 256u;
+    inline constexpr std::uint32_t kCellMaskWords = kCellGridSide * kCellGridSide / 32u;
+    inline constexpr std::uint32_t kMaterialSliceShift = 16u;
+    inline constexpr std::uint32_t kMaxDiffuseSlice = 0xFFFFu;
+    // GPU paged geometry streaming: the Stats raw UAV holds the kStatCount counters, then RequestedGroupBits[words],
+    // then UsedGroupBits[words] (1 bit per DAG group each). Mirrored as STREAM_FEEDBACK_BASE in NaniteCommon.hlsli.
+    inline constexpr std::uint32_t kStreamFeedbackBaseBytes = 64u;
+    inline constexpr std::uint32_t kNoDiskFile = 0xFFFFFFFFu;
+    // GPU distant grass: every visible grass instance emits ceil(triangles / kGrassChunkTriangles) chunk records, drawn
+    // by ONE DrawInstancedIndirect with 3 * kGrassChunkTriangles vertices per instance. Mirrored in NaniteGrass.hlsl.
+    inline constexpr std::uint32_t kGrassChunkTriangles = 32u;
+    inline constexpr std::uint32_t kGrassMaxChunksPerMesh = 255u;
+    inline constexpr std::uint32_t kGrassStatCount = 16u;
+
+    // ActiveCellMask bit index of an exterior cell; kInvalidCell (always visible) outside the 256x256 window.
+    [[nodiscard]] constexpr std::uint32_t CellGridIndex(std::int32_t cellX, std::int32_t cellY) noexcept
+    {
+        constexpr std::int32_t half = static_cast<std::int32_t>(kCellGridSide / 2u);
+        if (cellX < -half || cellX >= half || cellY < -half || cellY >= half) {
+            return kInvalidCell;
+        }
+        return static_cast<std::uint32_t>((cellY + half) * static_cast<std::int32_t>(kCellGridSide) + (cellX + half));
+    }
+
+    namespace ws
+    {
+        inline constexpr std::uint32_t kP1Chunks = 0u;
+        inline constexpr std::uint32_t kP2Chunks = 4u;
+        inline constexpr std::uint32_t kP1Candidates = 8u;
+        inline constexpr std::uint32_t kP2Candidates = 12u;
+        inline constexpr std::uint32_t kP1Survivors = 16u;
+        inline constexpr std::uint32_t kP2Survivors = 20u;
+        inline constexpr std::uint32_t kP2Instances = 24u;
+        inline constexpr std::uint32_t kP1TotalTris = 28u;
+        inline constexpr std::uint32_t kBucketTris = 64u;
+        inline constexpr std::uint32_t kBucketBase = 576u;
+        inline constexpr std::uint32_t kSizeBytes = 1088u;
+    }
+
+    namespace args
+    {
+        inline constexpr std::uint32_t kP1GroupCull = 0u;
+        inline constexpr std::uint32_t kP1ClusterCull = 12u;
+        inline constexpr std::uint32_t kP1Emit = 24u;
+        inline constexpr std::uint32_t kP2InstanceCull = 36u;
+        inline constexpr std::uint32_t kP2GroupCull = 48u;
+        inline constexpr std::uint32_t kP2ClusterCull = 60u;
+        inline constexpr std::uint32_t kP2Emit = 72u;
+        inline constexpr std::uint32_t kMaxIndexWindows = 8u;
+        inline constexpr std::uint32_t kSecondIndexWindowEmit = 84u;
+        inline constexpr std::uint32_t kDrawBase = kSecondIndexWindowEmit + 12u * (kMaxIndexWindows - 1u);
+        inline constexpr std::uint32_t kSizeBytes = kDrawBase + kMaxIndexWindows * kMaxMaterialBuckets * 20u;
+    }
+
+    enum StatIndex : std::uint32_t
+    {
+        kStatVisibleInstances = 0,
+        kStatDagSelectedClusters = 1,
+        kStatHiZCulledClusters = 2,
+        kStatConeCulledClusters = 3,
+        kStatFrustumCulledClusters = 4,
+        kStatVisibleTriangles = 5,
+        kStatPhase2RescuedClusters = 6,
+        kStatDrawnClusters = 7,
+        kStatHiZCulledInstances = 8,
+        kStatCellCulledInstances = 9,
+        kStatFrustumCulledInstances = 10,
+        kStatLodLevelSum = 11,
+        kStatCandidateClusters = 12,
+        kStatPhase1DeferredClusters = 13,
+        kStatPhase2RescuedInstances = 14,
+        kStatOverflowFlags = 15,
+        kStatCount = 16
+    };
+
+    enum class DebugMode : std::uint32_t
+    {
+        Lit = 0,
+        ClusterId = 1,
+        LodLevel = 2,
+        Normals = 3,
+        Overdraw = 4,
+        Wireframe = 5
+    };
+
+    enum InstanceFlags : std::uint32_t
+    {
+        kInstanceFlagNone = 0u,
+        kInstanceFlagNonUniformScale = 1u << 0u,
+        kInstanceFlagFoliageTransition = 1u << 1u,
+        kInstanceFlagTreePlacement = 1u << 2u,
+        kInstanceFlagAnimated = 1u << 3u,
+        kInstanceFlagShadowOverlap = 1u << 4u, // Eligible for a shadow-only copy just inside the grid.
+        kInstanceFlagEmittanceShift = 8u
+    };
+
+    // ------------------------------------------------------------------------------------------
+    // GPU structures (bit-exact with NaniteCommon.hlsli)
+    // ------------------------------------------------------------------------------------------
+    struct NaniteInstanceGpu
+    {
+        float world0[4];
+        float world1[4];
+        float world2[4];
+        float normal0[4]; // normal0/1/2.w = encoded snow projection (two floats) and determinant sign
+        float normal1[4];
+        float normal2[4];
+        float maxScale;
+        std::uint32_t assetIndex;
+        std::uint32_t materialBase;
+        std::uint32_t materialCount;
+        std::uint32_t treeSupportSplit; // See TreeSupport.h.
+        std::uint32_t flags;
+        std::uint32_t originalOffset; // range of unsimplified cluster IDs in SortedGroups (static uploads)
+        std::uint32_t originalCount;
+    };
+    static_assert(sizeof(NaniteInstanceGpu) == 128);
+
+    // Phase one can reject an instance without reading transforms or materials.
+    struct InstanceBoundsGpu
+    {
+        float worldSphere[4];
+        std::uint32_t cellIndex;
+        std::uint32_t condition;
+    };
+    static_assert(sizeof(InstanceBoundsGpu) == 24);
+
+    struct NaniteAssetGpu
+    {
+        float aabbMin[3];
+        std::uint32_t levelOffset;
+        float aabbMax[3];
+        std::uint32_t levelCount;
+        float lodSphere[4];
+        std::uint32_t groupOffset;
+        std::uint32_t groupCount;
+        std::uint32_t clusterOffset;
+        std::uint32_t clusterCount;
+    };
+    static_assert(sizeof(NaniteAssetGpu) == 64);
+
+    struct NaniteLevelGpu
+    {
+        std::uint32_t groupListOffset;
+        std::uint32_t groupCount;
+        float maxGroupError;
+        float minRefinedError;
+    };
+    static_assert(sizeof(NaniteLevelGpu) == 16);
+
+    struct NaniteMaterialGpu
+    {
+        float baseColor[4];
+        std::uint32_t flags;            // low 16: SnanMaterialFlags, high 16: diffuse Texture2DArray slice
+        std::uint16_t bucket;
+        std::uint16_t normalSlice; // upper half of the HLSL bucketAndNormal word, 0 = geometric normal
+        float alphaThreshold;
+        std::uint32_t specGlossHalf;    // f16x2 (specularStrength, glossiness)
+    };
+    static_assert(sizeof(NaniteMaterialGpu) == 32);
+
+    using AmbientRows = std::array<DirectX::XMFLOAT4, 3>; // RGB rows, scaled world XYZ then bias
+    static_assert(sizeof(AmbientRows) == 48);
+
+    struct NaniteFrameConstants
+    {
+        DirectX::XMFLOAT4X4 viewProj;       // row_major, row-vector convention (v * M)
+        DirectX::XMFLOAT4X4 prevViewProj;
+        DirectX::XMFLOAT4 frustumPlanes[6];
+        DirectX::XMFLOAT3 cameraPos;
+        float projY;
+        float zNear;
+        float zFar;
+        float screenWidth;
+        float screenHeight;
+        float errorThresholdPx;
+        std::uint32_t reverseZ;
+        std::uint32_t enableHiZ;
+        std::uint32_t enableBackfaceCone;
+        std::uint32_t debugMode;
+        std::uint32_t prevHiZValid;
+        std::uint32_t hizMipCount;
+        std::uint32_t instanceCount;
+        DirectX::XMFLOAT3 sunDir;
+        float fogDensity;
+        DirectX::XMFLOAT3 sunColor;
+        float ambientStrength;
+        DirectX::XMFLOAT3 skyColor;
+        std::uint32_t fogMode;          // 0 = exponential (viewer), 1 = Skyrim BSFogProperty
+        DirectX::XMFLOAT3 groundColor;
+        float fogNear;
+        DirectX::XMFLOAT3 fogColor;     // exponential fog color / Skyrim fog near color
+        float fogFar;
+        DirectX::XMFLOAT3 fogFarColor;
+        float fogPower;
+        DirectX::XMFLOAT4 clipPlane;
+        std::uint32_t chunkCapacity;
+        std::uint32_t candidateCapacity;
+        std::uint32_t survivorCapacity;
+        std::uint32_t visibleTriCapacity;
+        std::uint32_t phase2InstanceCapacity;
+        std::uint32_t enableClipPlane;
+        float fogClamp;
+        float terrainBlend;
+        std::uint32_t streamingEnabled;         // 1: GroupResidentBits gate the DAG cut + streaming feedback
+        std::uint32_t streamGroupWords;         // uint words per group bitmask
+        std::uint32_t assetResidentWordOffset;  // first asset "fully resident" word in the residency buffer
+        std::uint32_t useAmbientMatrix;
+        AmbientRows ambientMatrix;
+        DirectX::XMFLOAT4 terrainScaleBias;
+        DirectX::XMFLOAT4 windowGlow;
+        std::uint32_t instanceMaskWordOffset;   // word offset in CellMask for per-instance visibility bits (0 = disabled)
+        float nativeDetail;
+        std::uint32_t geometryOptions;       // bit 0: wide detail, bit 1: prediction, bit 2: object handoff
+        std::uint32_t hasDistantSun;
+        DistantSun::Projection distantSun;
+        float dissolveWeight;
+        float pad[3];
+    };
+    static_assert(sizeof(NaniteFrameConstants) % 16 == 0);
+    static_assert(sizeof(NaniteFrameConstants) == 624);
+
+    // Captured from the same frame's unmodified BSFogProperty and standard-Z
+    // projection. Inputs only live across the synchronous late draw.
+    struct NativeFogInput
+    {
+        struct Constants {
+            DirectX::XMFLOAT4 nearColorDistance{};
+            DirectX::XMFLOAT4 farColorDistance{};
+            DirectX::XMFLOAT4 curve{};  // power, clamp, projection A/B (distance = B / (A - depth))
+            DirectX::XMFLOAT4 sunViewAmount{}; // normalized toward-sun in composite view space. Zero w keeps native repair.
+            DirectX::XMFLOAT4 sunColor{};
+            DirectX::XMFLOAT4 ambientBase{};
+        } constants;
+        ID3D11ShaderResourceView* views[4]{};  // native t0, t1, t3, t4
+    };
+    static_assert(offsetof(NativeFogInput::Constants, sunViewAmount) == 48);
+    static_assert(sizeof(NativeFogInput::Constants) == 96);
+
+    struct NaniteCompositeConstants
+    {
+        DirectX::XMFLOAT4X4 invViewProjRel;
+        DirectX::XMFLOAT4X4 skyViewProjRel;
+        DirectX::XMFLOAT4X4 skyCurUnjitteredRel;
+        DirectX::XMFLOAT4X4 skyPrevUnjitteredRel;
+        DirectX::XMFLOAT4X4 worldToView;
+        float viewportOrigin[2];
+        float viewportSize[2];
+        float maxDepth;
+        float sourceScale[2];
+        float minDepth;
+        DirectX::XMFLOAT4 lodWaterDepth; // depth at NDC (x,y,1), tolerance in w or 0 if unknown
+        std::uint32_t grassOnly;
+        std::uint32_t padding[3];
+        DirectX::XMFLOAT4 screenShade;  // sun shadow strength, occlusion exponent, scene depth a and b
+        DirectX::XMFLOAT4 screenSun;    // towards the sun, pixels per unit at view depth 1
+        DirectX::XMFLOAT4 privateDepth; // private depth a and b, z = 1 with the sun map
+        DistantSun::Projection shadeSun; // camera-relative
+    };
+    static_assert(sizeof(NaniteCompositeConstants) == 496);
+
+    // Grass mesh descriptor (48 bytes, mirrors GrassMesh in NaniteGrass.hlsl).
+    struct GrassMeshGpu
+    {
+        // Keep the indexed source VS fields in one contiguous load.
+        std::uint32_t vertexOffset;
+        std::uint32_t diffuseSlice;
+        float alphaThreshold;
+        std::uint32_t indexOffset;
+        std::uint32_t triangleCount;
+        float boundingRadius;
+        std::uint32_t chunkCount;
+        std::uint32_t topology; // low half the source draw, high half the thinned draw or zero
+        std::uint32_t lodSlice; // one-based slice in byte 0, two mip alpha drops in bytes 1/2; zero keeps source
+        float lodRadius, lodZCenter, lodHalfHeight;
+        std::uint32_t materialFlags; // kSgrsMesh*
+    };
+    static_assert(sizeof(GrassMeshGpu) == 52);
+    static_assert(offsetof(GrassMeshGpu, alphaThreshold) == 8);
+    static_assert(offsetof(GrassMeshGpu, boundingRadius) == 20);
+    static_assert(offsetof(GrassMeshGpu, lodSlice) == 32);
+
+    struct GrassConstants
+    {
+        float maxDistance;
+        float fadeStart;
+        float nativeLimit;
+        std::uint32_t workgroupCount;
+        std::uint32_t chunkCapacity;
+        std::uint32_t hizValid;
+        std::uint32_t meshCount;
+        std::uint32_t topologyCount;
+        DirectX::XMFLOAT4 pixelToNdc;
+        float fullDistance;
+        float thinPixels; // plants with a smaller radius on screen use the thinned draw, zero disables
+        std::uint32_t leavingCount;
+        std::uint32_t mipBiasRow;
+        std::uint32_t leaving[kMaxGrassLeaving]; // cell << 16 | share of its plants still drawn, 16 bit
+    };
+    static_assert(sizeof(GrassConstants) == 192);
+
+    enum GrassStatIndex : std::uint32_t
+    {
+        kGrassStatTested = 0,
+        kGrassStatActiveCellCulled = 1,
+        kGrassStatDistanceCulled = 2,
+        kGrassStatFrustumCulled = 3,
+        kGrassStatHiZCulled = 4,
+        kGrassStatVisible = 5,
+        kGrassStatChunks = 6,          // requested (may exceed the capacity; the draw is clamped)
+        kGrassStatOverflow = 7
+    };
+
+    struct NaniteDispatchConstants
+    {
+        std::uint32_t phase = 1u;
+        std::uint32_t params[7] = {};
+    };
+    static_assert(sizeof(NaniteDispatchConstants) == 32);
+
+    // NaniteDrawCB in NaniteDraw.hlsl, shared by indexed and expanded draws.
+    struct NaniteDrawConstants
+    {
+        std::uint32_t bucket, phase, normalBanks, materialOptions;
+        float snowStrength, invCanopyFadeDistance;
+        float padding[2]{};
+    };
+    static_assert(sizeof(NaniteDrawConstants) == 32);
+
+    // ------------------------------------------------------------------------------------------
+    // Public API types
+    // ------------------------------------------------------------------------------------------
+    struct RendererConfig
+    {
+        std::uint32_t width = 1920u;
+        std::uint32_t height = 1080u;
+        HWND hwnd = nullptr;                    // nullptr -> headless offscreen renderer
+        bool enableDebugLayer = false;
+        bool enableTimestamps = true;
+        std::uint32_t chunkCapacity = 1u << 20;            // per phase
+        std::uint32_t candidateCapacity = 1u << 22;        // per phase
+        std::uint32_t survivorCapacity = 1u << 21;         // per phase
+        std::uint32_t visibleTriangleCapacity = 32u << 20; // both phases, 12 bytes per indexed or 8 per non-indexed triangle
+        // GPU paged cluster geometry streaming (applied at CommitScene). 0 = static full upload of every vertex and
+        // triangle. > 0 = the coarsest (root) DAG groups of every asset stay pinned resident and every finer group
+        // streams on demand into a fixed pool of this many MB, uploading at most streamBudgetMBPerFrame per frame.
+        std::uint32_t geometryPoolMB = 0;
+        std::uint32_t streamBudgetMBPerFrame = 8;
+        // Indexed grass reserves one slot per placement and a second for every
+        // SLOD-capable tuft. The fallback stores kGrassChunkTriangles per slot.
+        std::uint32_t grassChunkCapacity = 9u << 18;
+        bool indexedObjects = true; // fall back to vertex pulling if index allocation fails
+        bool rebuildFinalHiZ = false; // comparison option for the external renderer
+        bool indexedGrass = true;     // hardware vertex reuse across faces of the same grass tuft
+        bool collectGrassStats = true; // enable the optional counters and blocking readback for tools
+        // Split each phase across a reusable indexed stream. The external renderer
+        // also selects smaller windows on cards with up to 8 GiB of dedicated VRAM.
+        bool compactWorkBuffers = false;
+        std::uint32_t compactIndexWindows = 2;
+        bool reuseGrass = false; // Compile the culling that ExternalRenderParams::reuseGrass needs.
+        void ApplyIndexBudget(std::uint64_t dedicatedBytes) noexcept {
+            if (!indexedObjects || !dedicatedBytes || dedicatedBytes > (8ull << 30) ||
+                visibleTriangleCapacity <= (16u << 20)) return;
+            compactWorkBuffers = true;
+            compactIndexWindows = visibleTriangleCapacity > (32u << 20) ? 8u : 4u;
+        }
+        [[nodiscard]] constexpr std::uint32_t PhysicalTriangleCapacity() const noexcept {
+            return indexedObjects && compactWorkBuffers && compactIndexWindows > 1 && visibleTriangleCapacity ?
+                (visibleTriangleCapacity - 1u) / compactIndexWindows + 1u : visibleTriangleCapacity;
+        }
+    };
+
+    // Disk-backed streaming: the .snan files the renderer may read non-root DAG groups from (index = fileIndex).
+    struct DiskBackingStore
+    {
+        std::vector<std::filesystem::path> files;
+    };
+
+    // How one asset is backed on disk. Valid() -> the asset is PARTIAL: only the clusters of its root DAG groups
+    // (groups no cluster refines) reference SnanAsset::vertices / packedTriangles (compacted, roots only); every
+    // other cluster keeps its .snan file-local vertexOffset / triangleOffset and is read from disk on demand.
+    // Requires geometry streaming (CommitScene fails for partial assets with a zero pool).
+    struct SnanDiskSource
+    {
+        std::uint32_t fileIndex = kNoDiskFile;
+        std::uint64_t vertexSectionOffset = 0;      // file byte offset of vertices[0]
+        std::uint64_t triangleSectionOffset = 0;    // file byte offset of packedTriangles[0]
+        std::uint32_t fileVertexCount = 0;
+        std::uint32_t fileTriangleCount = 0;
+        [[nodiscard]] bool Valid() const noexcept { return fileIndex != kNoDiskFile; }
+    };
+
+    // One background disk read: the covering vertex & triangle ranges of all clusters of one non-root DAG group.
+    // Built on demand from StreamCluster file offsets (no per-group table is kept resident).
+    struct DiskGroupPayloadRef
+    {
+        std::uint32_t snanFileIndex = kNoDiskFile;
+        std::uint64_t vertexFileByteOffset = 0;
+        std::uint32_t vertexCount = 0;
+        std::uint64_t triangleFileByteOffset = 0;
+        std::uint32_t triangleCount = 0;
+    };
+
+    // GPU paged geometry streaming telemetry (CPU side, current as of the last UpdateStreaming / FlushStreamingSync).
+    struct GeometryStreamingStats
+    {
+        bool enabled = false;
+        std::uint32_t totalGroups = 0;
+        std::uint32_t residentGroups = 0;         // including pinned roots
+        std::uint32_t pinnedRootGroups = 0;
+        std::uint32_t streamedInThisFrame = 0;    // groups uploaded since the last frame began
+        std::uint32_t evictedThisFrame = 0;
+        std::uint32_t pendingRequests = 0;        // requested, not yet resident (budget / pool limited)
+        bool poolBlockedThisFrame = false;        // no evictable group could supply enough slots
+        bool budgetBlockedThisFrame = false;      // another closure would exceed this frame's upload budget
+        std::uint32_t tooLargeThisFrame = 0;      // full ancestor closure exceeds total pool capacity
+        std::uint64_t totalStreamedIn = 0;
+        std::uint32_t prefetchRequests = 0;       // hints from newest feedback, excluding resident / demanded groups
+        std::uint32_t prefetchedThisFrame = 0;
+        std::uint64_t totalPrefetched = 0;        // groups uploaded with spare capacity (included in totalStreamedIn)
+        std::uint64_t totalPrefetchHits = 0;      // first subsequent use on the visible DAG cut
+        std::uint64_t prefetchDiscards = 0;       // evicted before any such use
+        std::uint64_t totalEvicted = 0;
+        std::uint32_t poolSlotsUsed = 0;          // one slot = one cluster (slotVertices + slotTriangles)
+        std::uint32_t poolSlotsTotal = 0;
+        std::uint32_t slotVertices = 0;
+        std::uint32_t slotTriangles = 0;
+        double poolUsedMB = 0.0;
+        double poolBudgetMB = 0.0;
+        double pinnedMB = 0.0;                    // always-resident root geometry (outside the pool budget)
+        double uploadedMBThisFrame = 0.0;
+        double cpuMsThisFrame = 0.0;              // includes cpuWaitMsThisFrame
+        double cpuWaitMsThisFrame = 0.0;          // blocking feedback maps (FlushStreamingSync, or a full 4-deep ring)
+        std::uint64_t feedbackFrame = 0;          // GPU frame of the newest processed feedback readback
+        std::uint32_t feedbackReadbacks = 0;      // readbacks processed since the last frame began
+        std::uint32_t feedbackDropped = 0;        // readback slots overwritten before the GPU finished them (total)
+        // Disk-backed streaming (DiskPageLoader).
+        bool diskBacked = false;                  // at least one asset streams its non-root groups from disk
+        std::uint32_t diskBackedAssets = 0;
+        std::uint32_t diskReadsInFlight = 0;      // queued or being read by the worker thread
+        std::uint32_t diskPayloadsReady = 0;      // read, waiting for upload budget / pool space
+        std::uint32_t diskReadsThisFrame = 0;     // completed reads drained since the last frame began
+        std::uint32_t diskDeferredThisFrame = 0;  // requests skipped this frame because their payload was still on disk
+        std::uint32_t openFileHandles = 0;
+        std::uint64_t diskReadsTotal = 0;
+        std::uint64_t diskReadErrors = 0;
+        double diskReadMBTotal = 0.0;
+        double diskReadMsTotal = 0.0;             // worker-thread I/O time (never on the render thread)
+        double diskReadyMB = 0.0;                 // CPU payload cache (bounded)
+        double cpuBackingStoreMB = 0.0;           // CPU copies of streamable geometry (0 when every asset is disk-backed)
+    };
+
+    // Distant grass GPU telemetry (blocking readback, see ReadbackGrassStats).
+    struct GrassFrameStats
+    {
+        bool valid = false;
+        std::array<std::uint32_t, kGrassStatCount> raw{};
+        [[nodiscard]] std::uint32_t Tested() const noexcept { return raw[kGrassStatTested]; }
+        [[nodiscard]] std::uint32_t ActiveCellCulled() const noexcept { return raw[kGrassStatActiveCellCulled]; }
+        [[nodiscard]] std::uint32_t DistanceCulled() const noexcept { return raw[kGrassStatDistanceCulled]; }
+        [[nodiscard]] std::uint32_t FrustumCulled() const noexcept { return raw[kGrassStatFrustumCulled]; }
+        [[nodiscard]] std::uint32_t HiZCulled() const noexcept { return raw[kGrassStatHiZCulled]; }
+        [[nodiscard]] std::uint32_t Visible() const noexcept { return raw[kGrassStatVisible]; }
+        [[nodiscard]] std::uint32_t Chunks() const noexcept { return raw[kGrassStatChunks]; }
+        [[nodiscard]] std::uint32_t Overflow() const noexcept { return raw[kGrassStatOverflow]; }
+    };
+
+    enum class GrassCardOrder { Off, Ordered, Append };
+
+    struct GrassSummary
+    {
+        bool loaded = false;
+        bool enabled = true;
+        GrassCardOrder cardOrder{}; // last submitted main view, independent of GPU stats readback
+        [[nodiscard]] const char* CardOrderName() const noexcept
+        {
+            if (cardOrder == GrassCardOrder::Ordered) return "ordered";
+            if (cardOrder == GrassCardOrder::Append) return "append";
+            return "off";
+        }
+        float maxDistance = 24000.0f;
+        std::uint32_t meshCount = 0;
+        std::uint32_t vertexCount = 0;
+        std::uint32_t indexCount = 0;
+        std::uint32_t cellCount = 0;
+        std::uint64_t instanceCount = 0;
+        std::uint32_t lodMeshes = 0;
+        std::uint32_t windowCells = 0;            // cells currently in the sliding GPU window
+        std::uint32_t windowInstances = 0;
+        std::uint32_t windowCapacity = 0;
+        std::uint32_t windowUpdates = 0;
+        double lastWindowUpdateMs = 0.0;          // CPU gather + upload of the last cell-crossing window rebuild
+        double windowMB = 0.0;                    // instance MiB actually uploaded, including any block padding
+        std::uint32_t windowUploadCalls = 0;      // boxed instance updates, excludes the one descriptor upload
+        std::uint32_t windowDescriptorBytes = 0;
+        double cpuMB = 0.0;                       // CPU grass cache (instances + meshes)
+        std::uint64_t gpuBytes = 0;
+    };
+
+    struct Camera
+    {
+        DirectX::XMFLOAT3 position{ 0.0f, 0.0f, 0.0f };
+        DirectX::XMFLOAT3 forward{ 0.0f, 1.0f, 0.0f };
+        DirectX::XMFLOAT3 up{ 0.0f, 0.0f, 1.0f };      // Skyrim world: Z-up
+        float fovYRadians = 1.0471976f;                // 60 degrees
+        float zNear = 10.0f;
+        float zFar = 1000000.0f;
+    };
+
+    struct RenderSettings
+    {
+        bool reverseZ = true;                   // true: D32_FLOAT reverse-Z, false: D24 standard-Z (Skyrim SE)
+        bool enableHiZ = true;                  // 2-phase Hi-Z occlusion culling
+        bool enableBackfaceCone = true;
+        float errorThresholdPx = 1.0f;
+        DebugMode debugMode = DebugMode::Lit;
+        bool enableGrass = true;                // distant grass pass (when a grass cache is uploaded)
+        DirectX::XMFLOAT3 windowGlowColor{ 0.0f, 0.0f, 0.0f };
+        // Optional per-instance XEMI emittance palette ([0]=unlinked, [1..255]=XEMI sources).
+        // When null, slot 0 receives windowGlowColor for backwards compatibility.
+        const std::array<DirectX::XMFLOAT4, 256>* emittancePalette = nullptr;
+        float animationTimeSeconds = 0.0f;      // Elapsed seconds for rigid cyclic distant animations
+        bool enableDistantFx = true;
+    };
+
+    struct GpuFrameStats
+    {
+        bool valid = false;
+        std::uint64_t frameIndex = 0;
+        std::array<std::uint32_t, kStatCount> raw{};
+
+        [[nodiscard]] std::uint32_t VisibleInstances() const noexcept { return raw[kStatVisibleInstances]; }
+        [[nodiscard]] std::uint32_t DagSelectedClusters() const noexcept { return raw[kStatDagSelectedClusters]; }
+        [[nodiscard]] std::uint32_t HiZCulledClusters() const noexcept { return raw[kStatHiZCulledClusters]; }
+        [[nodiscard]] std::uint32_t ConeCulledClusters() const noexcept { return raw[kStatConeCulledClusters]; }
+        [[nodiscard]] std::uint32_t FrustumCulledClusters() const noexcept { return raw[kStatFrustumCulledClusters]; }
+        [[nodiscard]] std::uint32_t VisibleTriangles() const noexcept { return raw[kStatVisibleTriangles]; }
+        [[nodiscard]] std::uint32_t Phase2RescuedClusters() const noexcept { return raw[kStatPhase2RescuedClusters]; }
+        [[nodiscard]] std::uint32_t DrawnClusters() const noexcept { return raw[kStatDrawnClusters]; }
+        [[nodiscard]] std::uint32_t HiZCulledInstances() const noexcept { return raw[kStatHiZCulledInstances]; }
+        [[nodiscard]] std::uint32_t CellCulledInstances() const noexcept { return raw[kStatCellCulledInstances]; }
+        [[nodiscard]] std::uint32_t OverflowFlags() const noexcept { return raw[kStatOverflowFlags]; }
+        [[nodiscard]] double AverageLodLevel() const noexcept
+        {
+            return DrawnClusters() ? static_cast<double>(raw[kStatLodLevelSum]) / DrawnClusters() : 0.0;
+        }
+    };
+
+    // Main-view handoff. Readbacks can lag submissions by several frames.
+    // A quiet CPU queue alone says nothing about the latest rendered cut.
+    struct PrewarmProgress
+    {
+        bool active = false;
+        bool failed = false;
+        std::uint64_t firstFrame = 0;
+        std::uint64_t nextObservation = 0;
+        std::uint32_t quietBatches = 0;
+
+        void Begin(std::uint64_t frame) noexcept
+        {
+            *this = {};
+            active = true;
+            firstFrame = nextObservation = frame;
+        }
+
+        void CheckGpu(const GpuFrameStats& gpu) noexcept
+        {
+            if (active && gpu.frameIndex >= firstFrame && (!gpu.valid || gpu.OverflowFlags()))
+                failed = true;
+        }
+
+        void Observe(std::uint64_t submitted, const GeometryStreamingStats& s, const GpuFrameStats& gpu) noexcept
+        {
+            if (!active)
+                return;
+            if (gpu.valid)
+                CheckGpu(gpu); // an empty latest slot can simply mean the first result has not arrived
+            if (s.diskReadErrors || s.feedbackDropped)
+                failed = true;
+            // Cached payloads may outlive the last request. Only demand,
+            // residency changes and in-flight work invalidate a quiet cut.
+            if (s.pendingRequests || s.streamedInThisFrame || s.evictedThisFrame || s.diskReadsInFlight ||
+                s.diskReadsThisFrame || s.diskDeferredThisFrame || s.tooLargeThisFrame ||
+                s.poolBlockedThisFrame || s.budgetBlockedThisFrame) {
+                quietBatches = 0;
+                nextObservation = submitted;
+                return;
+            }
+            if (failed || !gpu.valid || gpu.frameIndex < nextObservation ||
+                (s.enabled && (!s.feedbackReadbacks || s.feedbackFrame < nextObservation)))
+                return;
+            // One observation per poll, even if several staging copies finished together.
+            nextObservation = (s.enabled && s.feedbackFrame < gpu.frameIndex ? s.feedbackFrame : gpu.frameIndex) + 1;
+            if (quietBatches < kQueryRingSize)
+                ++quietBatches;
+        }
+
+        [[nodiscard]] bool Ready() const noexcept { return active && !failed && quietBatches == kQueryRingSize; }
+    };
+
+    struct GpuPassTimings
+    {
+        bool valid = false;
+        std::uint64_t frameIndex = 0;
+        double phase1CullMs = 0.0;
+        double phase1DrawMs = 0.0;
+        double hizBuild1Ms = 0.0;
+        double phase2CullMs = 0.0;
+        double phase2DrawMs = 0.0;
+        double hizBuild2Ms = 0.0;
+        double landMs = 0.0;
+        double grassMs = 0.0;                     // distant grass cull + draw
+        double compositeMs = 0.0;                 // external pass, including the two depth snapshots
+        double totalMs = 0.0;
+        bool disjoint = false;                    // driver explicitly marked this clock interval unreliable
+
+        static GpuPassTimings FromTimestamps(std::uint64_t frame, bool complete,
+            const D3D11_QUERY_DATA_TIMESTAMP_DISJOINT& clock, const std::array<UINT64, 10>& ticks);
+    };
+
+    // Everything SkyrimNanite.dll hands to the renderer for one distant-world (or water reflection) pass.
+    // Matrices are row-major, row-vector convention (clip = float4(world - posAdjust, 1) * M), exactly as in
+    // Skyrim's BSGraphics camera state. All views are borrowed for the duration of the call only.
+    struct ExternalRenderParams
+    {
+        // Borrowed Skyrim targets (main world pass).
+        ID3D11RenderTargetView* mainRTV = nullptr;          // RENDER_TARGETS::kMAIN (HDR)
+        ID3D11RenderTargetView* normalRTV = nullptr;        // kNORMAL_TAAMASK_SSRMASK (optional)
+        ID3D11RenderTargetView* motionRTV = nullptr;        // kMOTION_VECTOR (optional)
+        ID3D11DepthStencilView* skyrimDSV = nullptr;        // DEPTHSTENCIL::kMAIN (optional)
+        ID3D11RenderTargetView* mainCopyRTV = nullptr;      // RENDER_TARGETS::kMAIN_COPY (optional, Nanite-masked)
+        ID3D11DepthStencilView* mainCopyDSV = nullptr;      // DEPTHSTENCIL::kMAIN_COPY (optional, Nanite-masked)
+        ID3D11DepthStencilView* postZCopyDSV = nullptr;     // DEPTHSTENCIL::kPOST_ZPREPASS_COPY (optional, Nanite-masked)
+        ID3D11ShaderResourceView* skyrimDepthSRV = nullptr; // read-only view of skyrimDSV (optional, never bound with the DSV)
+        ID3D11ShaderResourceView* mainColorSRV = nullptr;   // borrowed read-only view of mainRTV before compositing
+        bool preserveNativeDepthTies = false;               // optional exterior D24 tie guard, requires both views above
+        bool sceneDepthHiZ = false;
+        bool hostRemapsDepthTest = false; // Host maps LESS_EQUAL to GREATER_EQUAL on reversed scene targets.
+        bool terrainShadows = false;
+        bool nativeDetail = false;
+        bool wideDetail = false;
+        bool predictiveStreaming = false;
+        bool distantSunShadows = false;
+        // Above zero: keep drawing objects beyond this distance, also where the game has its own copy. The
+        // game shades that copy only inside its own shadow range, so it would stay sunlit until then.
+        float nativeShadowRange = 0.0f;
+        bool groundShadows = false; // Keep every eligible object in the sun map, loaded cells included.
+        bool parentLod = false; // Child-owned cells veto even independent placements and sun casters.
+        bool shadowOverlap = false;
+        bool staticLights = false;
+        bool surfaceMasks = false;
+        bool landSurface = false;
+        bool smoothCellHandoff = false;
+        std::uint64_t mainFrameNumber = 0;
+        double mainFrameSeconds = 0; // monotonic time supplied by the host for the handoff fade
+        bool repairWaterHorizon = false;
+        std::optional<float> lodWaterHeight; // world-space Z of native LOD water when known
+        bool blendNearFog = false; // Full-resolution deferred exterior fog only.
+        // Water reflection pass: the targets bound at the injection point (cube face / reflection RT).
+        ID3D11RenderTargetView* passRTV = nullptr;
+        ID3D11DepthStencilView* passDSV = nullptr;
+        D3D11_VIEWPORT viewport{};
+        std::uint32_t rtWidth = 0;
+        std::uint32_t rtHeight = 0;
+
+        // Camera & projection in the host's native depth convention.
+        bool ReversedSceneDepth() const;
+        DirectX::XMFLOAT4X4 viewProj{};                     // jittered (TAA), camera-relative
+        DirectX::XMFLOAT4X4 prevViewProj{};
+        DirectX::XMFLOAT4X4 viewProjUnjittered{};
+        DirectX::XMFLOAT4X4 prevViewProjUnjittered{};
+        DirectX::XMFLOAT4X4 view{};                         // world -> view (normal encoding); zero = identity
+        DirectX::XMFLOAT3 cameraWorldPos{};                 // absolute eye position (LOD + cone culling)
+        DirectX::XMFLOAT3 posAdjust{};
+        DirectX::XMFLOAT3 prevPosAdjust{};
+        float projY = 1.0f;                                 // proj[1][1]
+        float zNear = 15.0f;
+        float zFar = 1000000.0f;                            // far plane of the private Reverse-Z pass
+
+        // Live Skyrim lighting & fog.
+        DirectX::XMFLOAT3 sunDir{ 0.0f, 0.0f, 1.0f };       // towards the sun
+        DirectX::XMFLOAT3 sunColor{ 1.0f, 1.0f, 1.0f };
+        DirectX::XMFLOAT3 skyAmbient{ 0.3f, 0.3f, 0.3f };
+        DirectX::XMFLOAT3 groundAmbient{ 0.2f, 0.2f, 0.2f };
+        std::optional<AmbientRows> ambientMatrix; // absent in the viewer, legacy replays and DALC fallback
+        DirectX::XMFLOAT3 fogNearColor{};
+        DirectX::XMFLOAT3 fogFarColor{};
+        float fogNear = 0.0f;
+        float fogFar = 0.0f;                                // fogFar <= fogNear disables fog
+        float fogPower = 1.0f;
+        float fogClamp = 1.0f;
+        DirectX::XMFLOAT3 windowGlowColor{ 0.0f, 0.0f, 0.0f };
+        // Optional per-instance XEMI emittance palette ([0]=unlinked, [1..255]=XEMI sources).
+        // When null, slot 0 receives windowGlowColor for backwards compatibility.
+        const std::array<DirectX::XMFLOAT4, 256>* emittancePalette = nullptr;
+
+        // Darkening of the distant surfaces worked out from depth. Zero is off.
+        float screenShadow = 0.0f;
+        float screenOcclusion = 0.0f;
+        float skyCover = 0.0f; // Sky light lost under full cover. Needs one of the two above and the sun map.
+
+        // Water reflection mode.
+        bool isWaterReflection = false;
+        bool hasClipPlane = false;
+        DirectX::XMFLOAT4 clipPlane{};                      // keep dot(float4(worldPos, 1), clipPlane) >= 0
+
+        // GPU cell mask (ActiveCellMask words). Uploaded only when it differs from the last upload.
+        std::span<const std::uint32_t> cellVisibleBitmask{};
+        // Reverse cell ownership for these pieces only. Live and parent masks still win.
+        std::span<const ObjectPlacement> objectHandoff{};
+        std::span<const ObjectPlacement> objectDissolve{}; // blended over the game's finished copy at the weight below
+        float dissolveWeight = 1.0f;
+        // Optional loaded-cell exclusions for grass when the object handoff moves inward.
+        std::span<const std::uint32_t> grassCellVisibleBitmask{};
+        std::span<const GrassLeaving> grassLeaving{}; // visible above, but thinning out
+
+        // Renderer settings (reverseZ is ignored: the main pass is always Reverse-Z D32, reflections use passDSV).
+        bool enableHiZ = true;
+        bool enableBackfaceCone = true;
+        float errorThresholdPx = 2.0f;
+        float distantRenderScale = 1.0f;
+        DebugMode debugMode = DebugMode::Lit;
+        bool enableGrass = true;                            // distant grass (when a grass cache is uploaded)
+        // Private main-view comparisons. Neither option changes a reflection or a shadow pass.
+        bool fullGeometry = false;
+        bool finerNeedles = false;
+        const PhotoTextureDraw* photoTextures = nullptr;   // borrowed for this main view only
+        float animationTimeSeconds = 0.0f;                 // elapsed seconds for rigid cyclic animations
+        bool enableDistantFx = true;
+        // Main view only. Draw the grass of one section per frame and move the rest to the new camera (DistantReuse.h).
+        bool reuseGrass = false;
+        // Main view only. Light the scene with the installed renderer's own shader, into its G-buffer.
+        const NativeLightingInputs* nativeLighting = nullptr;
+    };
+
+    struct SceneGpuSummary
+    {
+        std::uint32_t assetCount = 0;
+        std::uint32_t instanceCount = 0;
+        std::uint32_t clusterCount = 0;
+        std::uint32_t groupCount = 0;
+        std::uint32_t vertexCount = 0;
+        std::uint32_t triangleCount = 0;
+        std::uint32_t materialCount = 0;
+        std::uint32_t bucketCount = 0;
+        std::uint64_t gpuBytes = 0;               // estimate for primary scene and work buffers, excludes textures and grass
+        std::uint64_t visibleTriangleBytes = 0;
+        std::uint64_t candidateBytes = 0;
+        std::uint64_t clusterScratchBytes = 0;
+        std::uint64_t geometryBytes = 0;          // vertex + triangle buffers actually allocated (pinned + pool when streaming)
+        std::uint64_t staticGeometryBytes = 0;    // vertex + triangle bytes a static full upload needs
+        bool streaming = false;
+    };
+
+    // ------------------------------------------------------------------------------------------
+    // Renderer
+    // ------------------------------------------------------------------------------------------
+    // Relative to one asset. An empty range selects its original full table.
+    struct InstanceMaterials
+    {
+        std::uint32_t offset{}, count{};
+    };
+
+    class DistantReuse;
+
+    class D3D11NaniteRenderer
+    {
+    public:
+        D3D11NaniteRenderer();   // out of line: owns a std::unique_ptr<DiskPageLoader>
+        ~D3D11NaniteRenderer();
+        D3D11NaniteRenderer(const D3D11NaniteRenderer&) = delete;
+        D3D11NaniteRenderer& operator=(const D3D11NaniteRenderer&) = delete;
+
+        // Returns false if no hardware D3D11 adapter exists (or creation fails); see outError.
+        [[nodiscard]] bool Initialize(const RendererConfig& config, std::string* outError = nullptr);
+        // Borrowed-device mode (Skyrim): no device or swapchain creation, no ClearState on the borrowed context.
+        // Shaders are compiled from shaderDir (e.g. <Skyrim>/Data/SKSE/Plugins/SkyrimNanite/Shaders).
+        [[nodiscard]] bool InitializeExternal(ID3D11Device* borrowedDevice, ID3D11DeviceContext* borrowedContext,
+            const RendererConfig& config, const std::filesystem::path& shaderDir, std::string* outError = nullptr);
+        void Shutdown();
+        [[nodiscard]] bool Resize(std::uint32_t width, std::uint32_t height, std::string* outError = nullptr);
+
+        // --- Scene -----------------------------------------------------------------------------
+        void ClearScene();
+        // Pressure/unload path. Also frees the shared grass cell mask. Call
+        // ClearGrass first. The device, shaders, queries and work buffers stay.
+        void ReleaseSceneBuffers();
+        // Create on the context thread. The result is restricted to scene and grass
+        // uploads. It owns device references but has no context, shaders or targets.
+        // Null means resource creation must stay on the context thread.
+        [[nodiscard]] std::unique_ptr<D3D11NaniteRenderer> NewUploadTarget() const;
+        // Accept a complete upload on its originating renderer, between scenes.
+        [[nodiscard]] bool AdoptUpload(D3D11NaniteRenderer& source);
+        // Leave the exterior without holding any game surfaces or allowing
+        // delayed GPU samples from this view to affect the next one.
+        void InvalidateExternalHistory() noexcept;
+        // Returns the asset index. Assets must pass ValidateSnanAsset. materialDiffuseSlices[i] is the diffuse
+        // Texture2DArray slice of asset.materials[i] (missing entries -> slice 0, the white fallback).
+        // disk.Valid() -> partial disk-backed asset (see SnanDiskSource); requires SetDiskBackingStore + streaming.
+        std::uint32_t AddAsset(const SnanAsset& asset, std::span<const std::uint32_t> materialDiffuseSlices = {},
+            const SnanDiskSource& disk = {}, std::span<const std::uint32_t> normalSlices = {},
+            std::span<const std::uint32_t> glowSlices = {});
+        std::uint32_t AddAsset(SnanAsset&& asset, std::span<const std::uint32_t> materialDiffuseSlices = {},
+            const SnanDiskSource& disk = {}, std::span<const std::uint32_t> normalSlices = {},
+            std::span<const std::uint32_t> glowSlices = {});
+        // Files referenced by SnanDiskSource::fileIndex (applied at CommitScene).
+        void SetDiskBackingStore(std::shared_ptr<const DiskBackingStore> store) { m_diskStore = std::move(store); }
+        // world: row-vector (DirectXMath) object->world matrix. cellIndex = kInvalidCell -> always visible.
+        std::uint32_t AddInstance(std::uint32_t assetIndex, const DirectX::XMFLOAT4X4& world, std::uint32_t cellIndex = kInvalidCell,
+            DirectX::XMFLOAT2 snow = {}, std::uint32_t condition = 0, bool treePlacement = false, bool questTree = false,
+            InstanceMaterials materials = {}, std::uint8_t emittanceIndex = 0, RigidSpin spin = {},
+            std::uint32_t formId = 0, std::uint32_t worldFlags = 0, std::int16_t cellX = 0, std::int16_t cellY = 0);
+        [[nodiscard]] std::uint32_t AnimatedInstanceCount() const noexcept { return static_cast<std::uint32_t>(m_animatedInstances.size()); }
+        [[nodiscard]] bool CommitScene(std::string* outError = nullptr, std::span<const std::uint32_t> conditions = {});
+        // Frees the CPU copies kept for re-committing; the committed GPU scene stays renderable.
+        void ReleaseSceneSourceData();
+        void SetCellVisible(std::uint32_t cellIndex, bool visible);   // GPU bitmask update only, no rebuild
+        [[nodiscard]] bool IsCellVisible(std::uint32_t cellIndex) const;
+        // Replaces the leading words of the cell bitmask (e.g. ActiveCellMask::cellVisibleBitmask).
+        void SetCellVisibilityMask(std::span<const std::uint32_t> words);
+        // Bit n-1 controls instances with condition n. Zero is unconditional.
+        bool SetConditionVisibilityMask(std::span<const std::uint32_t> words);
+        [[nodiscard]] std::span<const std::uint32_t> ConditionVisibilityMask() const noexcept {
+            if (!m_sceneCommitted) return {};
+            return std::span<const std::uint32_t>(m_cellBits).subspan(m_cellWords, m_conditionWords);
+        }
+        // Per-instance live-3D exclusion (hides specific Nanite instances while native Skyrim draws their 3D,
+        // e.g. uLargeRefLODGridSize Large References and IsFullLOD persistent references outside the active 5x5 grid).
+        void SetHiddenInstances(std::span<const std::uint32_t> instanceIndices);
+        void SetHiddenFormIds(std::span<const std::uint32_t> formIds);
+        [[nodiscard]] std::uint32_t HiddenInstanceCount() const noexcept { return static_cast<std::uint32_t>(m_hiddenInstances.size()); }
+        [[nodiscard]] std::span<const PersistentRefCandidate> PersistentRefCandidates() const noexcept { return m_persistentRefs; }
+        [[nodiscard]] std::span<const ObjectPlacement> ObjectPlacements(std::uint32_t cell) const;
+        [[nodiscard]] PlacementCoverage PhotoCoverage(std::uint32_t form, std::uint32_t cell) const;
+        // Diffuse Texture2DArray (slice 0 = white). nullptr binds the internal 1x1 white single-slice fallback.
+        void SetNormalAtlas(ID3D11ShaderResourceView* primary, ID3D11ShaderResourceView* overflow = nullptr);
+        [[nodiscard]] bool LandSurfaceReady() const noexcept { return bool(m_land); }
+        [[nodiscard]] bool CellHistoryReady() const noexcept { return bool(m_cellHistory.srv); }
+        // First blend pass of a crossing only. The count excludes depth and
+        // ownership rejects. A missing query result is distinct from zero.
+        struct CellFadeSample {
+            std::uint64_t frame{}, pixels{};
+            std::uint32_t cells{};
+        };
+        [[nodiscard]] std::optional<CellFadeSample> CellFadeResult() const noexcept { return m_cellHistory.result; }
+        void SetSurfaceLighting(ID3D11ShaderResourceView* grid, ID3D11ShaderResourceView* primary,
+                                ID3D11ShaderResourceView* overflow) noexcept {
+            m_lampGrid = grid;
+            m_specular = primary;
+            m_specularOverflow = overflow;
+        }
+        [[nodiscard]] bool StaticLightsActive() const noexcept { return (m_frame.geometryOptions & 8u) != 0; }
+        [[nodiscard]] bool SurfaceMasksActive() const noexcept { return (m_frame.geometryOptions & 16u) != 0; }
+        void SetLandSurface(std::unique_ptr<LandPass> land) noexcept { m_land = std::move(land); }
+        bool SetTerrain(world::TerrainHeightfield field, bool synchronous = false,
+                        world::TerrainHeightfield casters = {}) noexcept;
+        [[nodiscard]] bool TerrainShadowReady() const noexcept { return m_terrainBinding.current != nullptr; }
+        [[nodiscard]] bool DistantSunReady() const noexcept { return m_frame.hasDistantSun != 0u; }
+        [[nodiscard]] const DistantSun& SunMap() const noexcept { return m_distantSun; }
+        [[nodiscard]] bool DistantSunFailed() const noexcept { return m_distantSun.failed; }
+        [[nodiscard]] std::uint64_t DistantSunRefreshes() const noexcept { return m_distantSun.refreshes; }
+        // Darken the red channel of the game's shadow mask where only distant objects cast.
+        // Call after the game filled it and before it lights the world. Uses the last sun map.
+        bool ShadeNativeSun(const NativeSunView& view);
+        // Synchronous diagnostic only. Zero if inactive, UINT32_MAX for
+        // overflow or unavailable counters. Never block the game on this.
+        [[nodiscard]] std::uint32_t ReadbackDistantSunChunks() const;
+        void SetSnowColor(std::uint32_t rgba) {
+            // Bits 8..31 hold RGB. Bit 2 distinguishes a valid black source from no source.
+            m_snowColor = (rgba >> 24) == 255u ? (rgba << 8) | 4u : 0u;
+        }
+        void SetMaterialDetail(bool normals, bool snow, std::uint32_t opaqueDetail = 0,
+                               float snowStrength = 1.f, float canopyFadeDistance = 0.f) {
+            m_enableNormals = normals;
+            m_snowStrength = snowStrength >= 0.f && snowStrength <= 1.f ? snowStrength : 1.f;
+            m_enableSnow = snow && m_snowStrength > 0.f;
+            m_invCanopyFadeDistance = canopyFadeDistance >= 1.f && canopyFadeDistance <= 200000.f
+                ? 1.f / canopyFadeDistance : 0.f;
+            m_opaqueDetail = opaqueDetail <= 2 ? opaqueDetail : 0;
+        }
+        // Bias another module gives the anisotropic samplers of OpaqueDetail=2, or 0.
+        [[nodiscard]] float UpscalerMipBias() const noexcept { return m_upscalerMipBias; }
+        void SetDiffuseAtlas(ID3D11ShaderResourceView* atlasSrv, ID3D11ShaderResourceView* overflowSrv = nullptr);
+        void SetGlowAtlas(ID3D11ShaderResourceView* glowSrv);
+        // Decodes raw DDS glow maps into a 256x256 mipmapped Texture2DArray (slice 0 = black, slices 1..N = maps).
+        bool UploadGlowAtlas(std::span<const std::vector<std::uint8_t>> ddsBlobs, std::string* outError = nullptr);
+        // Distant transparent & emissive FX sidecar (world.sfx): waterfalls, rapids, fires, glowing embers.
+        bool UploadFxCatalog(const world::FxCatalog* catalog, const world::ParentCatalog* parents = nullptr,
+                             std::string* outError = nullptr);
+        void ClearFxCatalog();
+        [[nodiscard]] std::uint32_t FxInstanceCount() const noexcept { return static_cast<std::uint32_t>(m_fx.instances.size()); }
+        [[nodiscard]] std::uint32_t FxDrawnInstancesLastFrame() const noexcept { return m_fx.drawnInstancesLastFrame; }
+
+        // --- GPU paged geometry streaming ------------------------------------------------------
+        // Pool / per-frame upload budget for the next CommitScene (poolBytes = 0 -> static full upload).
+        void SetGeometryStreaming(std::uint64_t poolBytes, std::uint64_t uploadBudgetBytesPerFrame);
+        void SetGeometryStreamingMB(std::uint32_t poolMB, std::uint32_t uploadBudgetMBPerFrame)
+        {
+            SetGeometryStreaming(static_cast<std::uint64_t>(poolMB) << 20u, static_cast<std::uint64_t>(uploadBudgetMBPerFrame) << 20u);
+        }
+        [[nodiscard]] bool IsStreamingGeometry() const noexcept { return m_stream.enabled; }
+        [[nodiscard]] const GeometryStreamingStats& StreamingStats() const noexcept { return m_streamStats; }
+        // Deterministic tests / benchmarks: waits for every in-flight feedback readback and services every request
+        // that fits the pool (no per-frame upload budget). Normal frames never stall (RenderFrame /
+        // RenderIntoExternalTargets poll the feedback ring with D3D11_MAP_FLAG_DO_NOT_WAIT).
+        void FlushStreamingSync();
+        // Monotonic residency invariant + pool accounting check. Empty string = OK.
+        [[nodiscard]] std::string ValidateStreamingInvariants() const;
+        [[nodiscard]] bool IsGroupResident(std::uint32_t groupIndex) const noexcept;
+        // Disk-backed streaming: waits until the background reader has finished every queued read and moves the
+        // payloads into the ready cache (FlushStreamingSync already does this; deterministic tests / --benchmark).
+        void FlushDiskStreamingForTests();
+
+        // --- Distant grass (Stage 2e-B) ---------------------------------------------------------
+        // Uploads the unique grass meshes once and keeps the instances on the CPU for the sliding window.
+        // meshDiffuseSlices[i] = diffuse Texture2DArray slice of grass.meshes[i] (missing -> 0, white).
+        [[nodiscard]] bool UploadGrassCache(SgrsGrassCache grass, std::span<const std::uint32_t> meshDiffuseSlices,
+            std::string* outError = nullptr, const pipeline::GrassLod* lod = nullptr);
+        void ClearGrass();
+        void SetDistantGrass(bool enabled, float maxDistance, float nativeLimit = 0.0f, float fullDistance = 0.0f);
+        void SetGrassLod(bool enabled) noexcept { m_useGrassLod = enabled; }
+        void SetGrassThinning(float pixels) noexcept { m_grassThinPixels = pixels; }
+        [[nodiscard]] bool HasGrass() const noexcept { return m_grass.loaded; }
+        [[nodiscard]] const GrassSummary& GrassInfo() const noexcept { return m_grassSummary; }
+        // Synchronous (stalling) readback of the last frame's grass cull counters.
+        [[nodiscard]] GrassFrameStats ReadbackGrassStats();
+
+        // --- Frame -----------------------------------------------------------------------------
+        void RenderFrame(const Camera& camera, const RenderSettings& settings);
+        // External mode. Main pass: 2-phase cull + draw into private Reverse-Z targets, then one fullscreen
+        // composite into Skyrim's targets + depth. Water reflection: draws straight into passRTV/passDSV.
+        // Returns false if the parameters are unusable (nothing is drawn).
+        bool RenderIntoExternalTargets(const ExternalRenderParams& params);
+        // Verify and load the locally compiled copy of the host's lighting shader. False leaves it unavailable.
+        bool LoadNativeLighting(const std::filesystem::path& directory, const std::filesystem::path& hostShaders,
+                                std::string* outError);
+        [[nodiscard]] bool NativeLightingLoaded() const noexcept { return m_native.resolve != nullptr; }
+        // True when the last main pass wrote the host's G-buffer instead of its final colour.
+        [[nodiscard]] bool NativeLightingResolved() const noexcept { return m_native.resolved; }
+        // Grass and effects over the finished host image. Only once, after a resolved main pass in the same frame.
+        bool RenderOverlays(const ExternalRenderParams& params);
+        [[nodiscard]] std::uint32_t FullGeometryBatches() const noexcept {
+            return m_sceneCommitted && !m_stream.enabled ? static_cast<std::uint32_t>(m_originalBatches.size()) : 0;
+        }
+        // Private main view only. No native depth input or writes to borrowed targets.
+        // A true result means accepted for processing. Suppression is a separate,
+        // next-frame decision after PrewarmReady() and the caller's scene checks.
+        bool PrewarmExternalView(const ExternalRenderParams& params);
+        [[nodiscard]] bool PrewarmReady() const noexcept { return m_prewarm.Ready(); }
+        void ResetPrewarm() noexcept;
+        [[nodiscard]] std::uint64_t NextFrameIndex() const noexcept { return m_frameIndex; }
+        // True when the optional D24 precheck ran for this external draw.
+        [[nodiscard]] bool NativeDepthTiesActive() const { return m_nativeTiesActive; }
+        // Single-use snapshot between the main composite and matching fog draw.
+        // Passing a deferred-fog color SRV requires an isolated context. Without
+        // one, the full copy preserves the caller's pipeline bindings.
+        bool CaptureBeforeFog(ID3D11RenderTargetView* color, ID3D11ShaderResourceView* deferredColor = nullptr);
+        [[nodiscard]] bool HasFogMask() const { return m_capturedColor && m_maskedFog; }
+        bool RepairWaterHorizon(ID3D11RenderTargetView* color, ID3D11DepthStencilView* depth,
+                                const D3D11_VIEWPORT& viewport, ID3D11ShaderResourceView* postZ,
+                                const NativeFogInput* fog = nullptr);
+        // Camera position (in the matrix' own space) of a perspective row-vector view-projection matrix.
+        [[nodiscard]] static DirectX::XMFLOAT3 EyeFromViewProj(const DirectX::XMFLOAT4X4& viewProj);
+        // True when triangles whose cross(b - a, c - a) normal faces the eye project counter-clockwise.
+        [[nodiscard]] static bool ProjectionKeepsCounterClockwise(const DirectX::XMFLOAT4X4& viewProj, const DirectX::XMFLOAT3& eye);
+        void Present(bool vsync);
+        void InvalidateHiZHistory() noexcept { m_prevHiZValid = false; m_reuseStale = true; }
+        // Main views since the start that used older grass, and how many of those drew all of it.
+        [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> ReuseCounts() const noexcept;
+        [[nodiscard]] std::string ReuseEdges() const;
+        // Atomically recompiles renderer HLSL shaders from m_shaderDir. Keeps existing shaders on any error.
+        [[nodiscard]] bool ReloadShaders(std::string* outError = nullptr);
+
+        // Synchronous (stalling) readbacks of the most recently rendered frame - deterministic tests/benchmark.
+        [[nodiscard]] GpuFrameStats ReadbackLastFrameStats();
+        [[nodiscard]] GpuPassTimings ReadbackLastFrameTimings();
+        // Non-stalling: latest results that the 4-frame query ring has already resolved.
+        [[nodiscard]] const GpuFrameStats& LatestStats() const noexcept { return m_latestStats; }
+        // Sticky until the exterior is invalidated. Several readbacks (including
+        // reflections) can complete together and overwrite LatestStats().
+        [[nodiscard]] const std::optional<GpuFrameStats>& RejectedMainFrame() const noexcept { return m_rejectedMain; }
+        [[nodiscard]] const GpuPassTimings& LatestTimings() const noexcept { return m_latestTimings; }
+
+        [[nodiscard]] bool ReadbackColorRgba8(std::vector<std::uint32_t>& outPixels);
+        // Depth values in [0,1] (D32 float or D24 unorm decoded).
+        [[nodiscard]] bool ReadbackDepth(std::vector<float>& outDepth);
+
+        // --- Introspection ---------------------------------------------------------------------
+        [[nodiscard]] std::uint32_t IndirectDrawCallsLastFrame() const noexcept { return m_drawCallsLastFrame; }
+        [[nodiscard]] std::uint32_t ComputeDispatchesLastFrame() const noexcept { return m_dispatchesLastFrame; }
+        [[nodiscard]] bool IndexedObjects() const noexcept { return m_config.indexedObjects; }
+        [[nodiscard]] bool CompactWorkBuffers() const noexcept { return m_config.compactWorkBuffers; }
+        [[nodiscard]] std::uint32_t IndexWindowCount() const noexcept { return CompactWorkBuffers() ? m_config.compactIndexWindows : 1u; }
+        [[nodiscard]] std::uint32_t VisibleTriangleCapacity() const noexcept { return m_config.visibleTriangleCapacity; }
+        [[nodiscard]] const SceneGpuSummary& Summary() const noexcept { return m_summary; }
+        [[nodiscard]] std::uint32_t Width() const noexcept { return m_width; }
+        [[nodiscard]] std::uint32_t Height() const noexcept { return m_height; }
+        [[nodiscard]] ID3D11Device* Device() const noexcept { return m_device.Get(); }
+        [[nodiscard]] ID3D11DeviceContext* Context() const noexcept { return m_context.Get(); }
+        // First stored level covers 2x2 full-resolution pixels, plus odd trailing edges.
+        [[nodiscard]] ID3D11Texture2D* HiZTexture() const noexcept { return m_hizTex.Get(); }
+        [[nodiscard]] ID3D11RenderTargetView* BackBufferRtv() const noexcept { return m_backBufferRtv.Get(); }
+        [[nodiscard]] const std::string& AdapterName() const noexcept { return m_adapterName; }
+        [[nodiscard]] std::uint32_t CellCount() const noexcept { return m_cellCount; }
+        [[nodiscard]] bool IsExternal() const noexcept { return m_external; }
+        [[nodiscard]] bool HasScene() const noexcept { return m_sceneCommitted; }
+        // Front-face winding used by the last pass (true: counter-clockwise).
+        [[nodiscard]] bool LastFrontCounterClockwise() const noexcept { return m_lastFrontCCW; }
+        // Process-local video memory in use (IDXGIAdapter3::QueryVideoMemoryInfo); 0 if unavailable.
+        [[nodiscard]] std::uint64_t QueryProcessVideoMemoryBytes() const;
+        // Debug layer only: returns (and clears) D3D11 warning/error messages emitted so far.
+        [[nodiscard]] std::vector<std::string> DrainDebugMessages();
+
+    private:
+        struct GpuBuffer
+        {
+            ComPtr<ID3D11Buffer> buffer;
+            ComPtr<ID3D11ShaderResourceView> srv;
+            ComPtr<ID3D11UnorderedAccessView> uav;
+        };
+
+        struct PendingAsset
+        {
+            SnanAsset asset;
+            std::vector<std::uint32_t> diffuseSlices;
+            std::vector<std::uint32_t> normalSlices;
+            std::vector<std::uint32_t> glowSlices;
+            SnanDiskSource disk;
+        };
+
+        // Targets and fixed-function choices for one cull + draw execution.
+        struct PassTargets
+        {
+            ID3D11RenderTargetView* rtvs[5] = {};
+            std::uint32_t rtvCount = 0;
+            ID3D11DepthStencilView* dsv = nullptr;
+            ID3D11ShaderResourceView* depthSrv = nullptr;
+            ID3D11ShaderResourceView* sceneDepth = nullptr;
+            float sceneDepthScale{}, sceneDepthOffset{};
+            const ExternalRenderParams* composite = nullptr;
+            DirectX::XMFLOAT4X4 compositeViewProj{};
+            D3D11_VIEWPORT viewport{};
+            ID3D11DepthStencilState* depthState = nullptr;
+            bool gbuffer = false;
+            bool photoDepthOnly = false;
+            bool material = false; // surface data for the native resolve, no shading
+            bool reverseZ = true;
+            bool frontCCW = false;
+        };
+
+        struct PendingInstance
+        {
+            std::uint32_t assetIndex = 0;
+            DirectX::XMFLOAT4X4 world{};
+            std::uint32_t cellIndex = kInvalidCell;
+            DirectX::XMFLOAT2 snow{};
+            std::uint32_t condition{};
+            bool treePlacement = false;
+            bool questTree = false;
+            InstanceMaterials materials;
+            std::uint8_t emittanceIndex = 0;
+            RigidSpin spin{};
+            std::uint32_t formId = 0;
+            std::uint32_t worldFlags = 0;
+            std::int16_t cellX = 0;
+            std::int16_t cellY = 0;
+        };
+
+        struct AnimatedInstance
+        {
+            std::uint32_t instanceIndex = 0;
+            DirectX::XMFLOAT4X4 baseWorld{};
+            RigidSpin spin{};
+            NaniteInstanceGpu templateGpu{};
+        };
+
+        struct QuerySlot
+        {
+            ComPtr<ID3D11Query> disjoint;
+            std::array<ComPtr<ID3D11Query>, 10> stamps;
+            ComPtr<ID3D11Buffer> statsStaging;
+            bool pending = false;
+            bool retired = false;
+            bool externalMain = false;
+            bool hasTimestamps = false;
+            bool statsResolved = false;
+            bool timingsResolved = false;
+            std::uint64_t frameIndex = 0;
+            GpuFrameStats stats{};
+            GpuPassTimings timings{};
+        };
+
+        bool RenderExternalView(const ExternalRenderParams& params, bool prewarm);
+        bool CreateDevice(std::string* outError);
+        bool CompileShaders(std::string* outError);
+        bool CreateStaticResources(std::string* outError);
+        bool CreateSizeDependentResources(std::string* outError);
+        bool CreateDepthResources(bool reverseZ, std::string* outError);
+        bool CreateWorkBuffers(std::string* outError);
+
+        bool CreateStructuredBuffer(GpuBuffer& out, std::uint32_t stride, std::uint32_t count, const void* data, bool uav, std::string* outError);
+        bool CreateRawBuffer(GpuBuffer& out, std::uint32_t bytes, bool uav, bool srv, bool indirectArgs, std::string* outError, bool indexBuffer = false);
+
+        void UpdateFrameConstants(const Camera& camera, const RenderSettings& settings);
+        void FinalizeFrameConstants(const RenderSettings& settings, bool reverseZ, bool useHiZ, bool sceneSeed);
+        void UploadFrameConstants(const NaniteFrameConstants& constants);
+        void ExecutePasses(const RenderSettings& settings, const PassTargets& targets, bool useHiZ, bool updateHistory,
+            bool drawGrass = false);
+        bool EnsureExternalTargets(std::uint32_t width, std::uint32_t height, std::string* outError);
+        void ShadeDistantColor(const ExternalRenderParams& params);
+        void CompositeIntoSkyrim(const ExternalRenderParams& params, const DirectX::XMFLOAT4X4& viewProjRelRevZ);
+        bool EnsureNativeTargets();
+        void UpdateHostDepthCopy(const ExternalRenderParams& p);
+        void ResolveNativeLighting(const ExternalRenderParams& params, const DirectX::XMFLOAT4X4& viewProjRelRevZ, bool grass);
+        void SetFrameFog(const ExternalRenderParams& params);
+        void UploadCellMaskIfDirty();
+        void UpdateAnimatedInstances(float timeSeconds);
+        bool InitializeCommon(std::string* outError);
+        void SetDispatchConstants(std::uint32_t phase, std::initializer_list<std::uint32_t> params);
+        void BindCullResources(bool bindIndirectArgsUav);
+        void UnbindCompute();
+        struct OriginalBatch { std::uint32_t first, count; };
+        void RunCullPhase(std::uint32_t phase, const OriginalBatch* originals = nullptr);
+        void DrawPhase(std::uint32_t phase, const RenderSettings& settings, const PassTargets& targets);
+        void DrawWindow(std::uint32_t phase, const RenderSettings& settings, const PassTargets& targets,
+                        std::uint32_t drawTable);
+        void BuildHiZ(const PassTargets& targets);
+        void BuildIndirectArgs(std::uint32_t counterOffset, std::uint32_t capacity, std::uint32_t itemsPerGroup, std::uint32_t argsOffset);
+        void Dispatch2D(std::uint32_t groups);
+
+        void CollectQueryResults(bool blocking);
+        bool ResolveSlot(QuerySlot& slot, bool blocking);
+
+        // GPU paged geometry streaming.
+        static constexpr std::uint32_t kNoGroup = 0xFFFFFFFFu;
+
+        struct StreamGroup
+        {
+            std::uint32_t clusterOffset = 0;      // global cluster range (contiguous)
+            std::uint32_t clusterCount = 0;
+            std::uint32_t parentOffset = 0;       // into m_stream.edges: coarser groups holding clusters simplified from this group
+            std::uint32_t parentCount = 0;
+            std::uint32_t asset = 0;
+            std::uint32_t uploadBytes = 0;        // vertex + triangle bytes of all clusters
+            std::uint32_t residentChildren = 0;   // finer groups currently resident (never evict while > 0)
+            std::uint32_t depth = 0;
+            std::uint64_t lastUsed = 0;           // frame index of the last GPU "used" feedback (or of the upload)
+            std::uint32_t lruPrev = kNoGroup;
+            std::uint32_t lruNext = kNoGroup;
+            std::uint32_t visitStamp = 0;
+            bool resident = false;
+            bool pinned = false;
+            bool speculative = false;
+            bool disk = false;                    // non-pinned group of a disk-backed asset: payload comes from disk
+        };
+
+        struct StreamCluster
+        {
+            std::uint32_t srcVertex = 0;          // into m_stream.vertices (CPU backing store) or the .snan vertex section
+            std::uint32_t srcTriangle = 0;        // into m_stream.triangles or the .snan triangle section
+            std::uint32_t packedCounts = 0;
+            std::uint32_t slot = 0xFFFFFFFFu;     // pool slot while resident (non-pinned)
+        };
+
+        struct StreamReadbackSlot
+        {
+            std::uint64_t predictionEpoch = 0;
+            ComPtr<ID3D11Buffer> staging;
+            bool pending = false;
+            std::uint64_t frameIndex = 0;
+        };
+
+        // A disk read that completed: vertices (8 words each) then packed triangles of one group's covering ranges.
+        struct DiskPayload
+        {
+            std::vector<std::uint32_t> words;
+            std::uint32_t vertexBegin = 0;        // file-local index of words[0]'s vertex
+            std::uint32_t vertexWords = 0;
+            std::uint32_t triangleBegin = 0;
+            std::uint64_t readyFrame = 0;         // frame the read completed (stale payloads are dropped)
+        };
+
+        enum DiskState : std::uint8_t
+        {
+            kDiskNone = 0,
+            kDiskInFlight = 1,
+            kDiskReady = 2,
+            kDiskFailed = 3
+        };
+
+        struct StreamingState
+        {
+            bool enabled = false;
+            std::uint64_t poolBytesSetting = 0;
+            std::uint64_t budgetBytesSetting = 8ull << 20u;
+            std::uint32_t groupWords = 0;
+            std::uint32_t assetWords = 0;
+            std::uint32_t slotVertices = 0;
+            std::uint32_t slotTriangles = 0;
+            std::uint32_t slotCount = 0;
+            std::uint32_t pinnedVertices = 0;
+            std::uint32_t pinnedTriangles = 0;
+            std::vector<StreamGroup> groups;
+            std::vector<std::uint32_t> edges;             // parent lists (CSR)
+            std::vector<StreamCluster> clusters;
+            std::vector<SnanGpuVertex> vertices;          // CPU backing store (every cluster)
+            std::vector<std::uint32_t> triangles;
+            std::vector<std::uint32_t> freeSlots;
+            std::vector<std::uint32_t> residencyBits;     // [groupWords] groups, [assetWords] assets fully resident
+            std::vector<std::uint32_t> assetResidentGroups;
+            std::vector<std::uint32_t> assetGroupCount;
+            std::vector<std::uint32_t> pending;           // requested, not yet resident
+            std::uint32_t speculativeSlots = 0;
+            std::vector<std::uint32_t> predicted;         // expendable, never counted as demand
+            std::vector<std::uint32_t> central;           // bitmask for visible priority at equal depth
+            std::uint64_t predictionEpoch = 1;            // discard stale hints on cuts, disable or prewarm
+            bool predicting = false;
+            DirectX::XMFLOAT3 lastEye{}, lastForward{}, lead{};
+            DirectX::XMFLOAT4 inverseTurn{};
+            std::vector<std::uint32_t> requestStamp;      // dedupe of pending
+            std::uint32_t requestEpoch = 0;
+            std::uint32_t visitEpoch = 0;
+            std::uint32_t lruHead = kNoGroup;             // most recently used
+            std::uint32_t lruTail = kNoGroup;             // least recently used
+            std::uint64_t lastFeedbackFrame = 0;
+            bool haveFeedback = false;
+            bool residencyDirty = false;
+            std::array<StreamReadbackSlot, kQueryRingSize> readback{};
+            std::uint32_t readbackCursor = 0;
+            std::uint32_t residentCount = 0;
+            std::uint32_t pinnedCount = 0;
+            std::uint64_t pinnedBytes = 0;
+            std::uint64_t uploadedBytesThisFrame = 0;
+            // Upload batch (mapped lazily, flushed by DispatchStreamUploads).
+            std::uint32_t uploadDataCapacityWords = 0;
+            std::uint32_t uploadCmdCapacity = 0;
+            std::uint32_t batchCmds = 0;
+            std::uint32_t batchWords = 0;
+            std::uint32_t* mappedData = nullptr;
+            std::uint32_t* mappedCmds = nullptr;
+            // Disk-backed streaming.
+            bool anyDisk = false;
+            bool allDisk = false;
+            std::vector<TreeCanopy> canopies;
+            std::vector<SnanDiskSource> assetDisk;        // per asset (invalid = in-memory)
+            std::vector<std::uint8_t> diskState;          // per group (DiskState)
+            std::unordered_map<std::uint32_t, DiskPayload> diskReady;
+            std::vector<std::pair<std::uint32_t, std::uint64_t>> diskReadyOrder;   // FIFO (group, readyFrame), oldest first
+            std::uint64_t diskReadyBytes = 0;
+            std::uint64_t diskInFlightBytes = 0;
+            std::uint32_t diskInFlight = 0;
+            std::uint64_t diskCacheCapBytes = 64ull << 20u;
+        };
+
+        bool BuildStreamingState(std::vector<SnanGpuVertex>& vertices, std::vector<std::uint32_t>& triangles,
+            std::vector<SnanGpuCluster>& clusters, const std::vector<SnanGpuGroup>& groups, const std::vector<NaniteAssetGpu>& assets,
+            std::vector<SnanDiskSource> assetDisk, std::vector<TreeCanopy> canopies, std::string* outError);
+        void ResetStreamingState();
+        void BeginStreamingFrame();
+        void UpdatePrediction(const ExternalRenderParams* view);
+        void UpdateStreaming(bool blocking, bool unlimitedBudget);
+        void CollectStreamingFeedback(bool blocking);
+        void ProcessStreamingRequests(bool unlimitedBudget, bool blockingDisk);
+        bool RequestDiskRead(std::uint32_t g, bool unlimited);
+        void DrainDiskCompletions();
+        bool EvictForSlots(std::uint32_t slotsNeeded);
+        void EvictGroup(std::uint32_t g);
+        void MakeGroupResident(std::uint32_t g, bool speculative = false);
+        void QueueClusterUpload(std::uint32_t clusterIndex, const DiskPayload* payload);
+        void DispatchStreamUploads();
+        void UploadResidencyIfDirty();
+        void LruRemove(std::uint32_t g);
+        void LruPushFront(std::uint32_t g);
+        void TouchGroup(std::uint32_t g, std::uint64_t frame);
+        void SetResidentBit(std::uint32_t g, bool resident);
+        void RefreshStreamingStats();
+
+        // Distant grass.
+        bool CreateGrassResources(std::string* outError);
+        void UpdateGrassWindow(const DirectX::XMFLOAT3& cameraWorldPos);
+        void DrawGrassPass(const PassTargets& targets, bool hizValid);
+        ID3D11ShaderResourceView* GrassCellMask(std::span<const std::uint32_t> words);
+        [[nodiscard]] bool GrassActive(const RenderSettings& settings) const noexcept;
+
+        RendererConfig m_config{};
+        std::uint32_t m_width = 0;          // allocated target size
+        std::uint32_t m_height = 0;
+        std::uint32_t m_viewW = 0;          // logical (viewport) size of the current pass
+        std::uint32_t m_viewH = 0;
+        std::uint32_t m_mainViewW = 0;      // logical size of the last external main pass (Hi-Z history)
+        std::uint32_t m_mainViewH = 0;
+        bool m_external = false;
+        const D3D11NaniteRenderer* m_uploadOwner = nullptr; // identity only, never dereferenced
+        std::filesystem::path m_shaderDir;
+        std::unordered_map<std::wstring, std::uint64_t> m_shaderHashes;
+        std::string m_adapterName;
+
+        ComPtr<ID3D11Device> m_device;
+        ComPtr<ID3D11DeviceContext> m_context;
+        ComPtr<IDXGISwapChain1> m_swapChain;
+        ComPtr<ID3D11RenderTargetView> m_backBufferRtv;
+        ComPtr<ID3D11Texture2D> m_backBuffer;
+
+        // Shaders
+        ComPtr<ID3D11ComputeShader> m_csInstanceCull;
+        ComPtr<ID3D11ComputeShader> m_csPredict;
+        ComPtr<ID3D11ComputeShader> m_csOriginals;
+        ComPtr<ID3D11ComputeShader> m_csBuildArgs;
+        ComPtr<ID3D11ComputeShader> m_csGroupCull;
+        ComPtr<ID3D11ComputeShader> m_csClusterCull;
+        ComPtr<ID3D11ComputeShader> m_csBucketPrefix;
+        ComPtr<ID3D11ComputeShader> m_csEmitTriangles;
+        ComPtr<ID3D11ComputeShader> m_csHiZPair;
+        ComPtr<ID3D11ComputeShader> m_csHiZReduce;
+        ComPtr<ID3D11VertexShader> m_vsDraw[2];
+        ComPtr<ID3D11VertexShader> m_vsLit[2];
+        ComPtr<ID3D11PixelShader> m_psLit[2];
+        struct NativeTarget
+        {
+            ComPtr<ID3D11RenderTargetView> rtv;
+            ComPtr<ID3D11ShaderResourceView> srv;
+        };
+        struct
+        {
+            ComPtr<ID3D11PixelShader> material[2], resolve, grassMaterial, grassLodMaterial, grassResolve;
+            ComPtr<ID3D11VertexShader> grassVs[2]; // [indexed]
+            ComPtr<ID3D11Buffer> constants, zeros;
+            std::array<NativeTarget, 5> targets;
+            std::uint32_t width{}, height{}, viewW{}, viewH{};
+            NaniteFrameConstants frame{};
+            DirectX::XMFLOAT4X4 viewProjRel{};
+            UINT mipBiasRow = 36; // Developer shaders require c36.w.
+            bool resolved{}, grass{}, overlays{}, combined{};
+            ComPtr<ID3D11Texture2D> sceneDepth, hostCopy; // the textures the views below belong to
+            ComPtr<ID3D11ShaderResourceView> sceneDepthSrv;
+            ComPtr<ID3D11UnorderedAccessView> hostCopyUav;
+        } m_native;
+        ComPtr<ID3D11ComputeShader> m_csNativeDepth;
+        // [gbuffer][alphaTest]
+        ComPtr<ID3D11PixelShader> m_psDraw[2][2];
+        ComPtr<ID3D11VertexShader> m_vsFullscreen;
+        // [normal][motion]
+        ComPtr<ID3D11PixelShader> m_psComposite[2][2];
+        ComPtr<ID3D11PixelShader> m_psDepthCopy;
+        ComPtr<ID3D11PixelShader> m_psVisibleDepth;
+        ComPtr<ID3D11PixelShader> m_psVisibleCopy;
+        ComPtr<ID3D11PixelShader> m_psWithOwnership[2][2];
+        ComPtr<ID3D11PixelShader> m_psNativeTies[2][2], m_psNativeTiesWithOwnership[2][2];
+        ComPtr<ID3D11PixelShader> m_psNativeTieDepth;
+        ComPtr<ID3D11ComputeShader> m_csNativeTies;
+        bool m_nativeTiesActive{};
+        ComPtr<ID3D11PixelShader> m_psScreenShade;
+        std::unique_ptr<DistantReuse> m_reuse;
+        bool m_reusing{}, m_reuseStale{}, m_reuseFailed{};
+        std::uint64_t m_reuseFrame{}; // The host frame that last used it.
+        ComPtr<ID3D11PixelShader> m_psWaterHorizon;
+        ComPtr<ID3D11PixelShader> m_psImageFog;
+        ComPtr<ID3D11PixelShader> m_psMaskedFog;
+        ComPtr<ID3D11ComputeShader> m_csCompareRGB;
+        ComPtr<ID3D11ComputeShader> m_csFogBackdrop;
+        ComPtr<ID3D11ShaderResourceView> m_fogBackdropSrv;
+        ComPtr<ID3D11UnorderedAccessView> m_fogBackdropUav;
+        ComPtr<ID3D11BlendState> m_bsNearFog;
+        ComPtr<ID3D11BlendState> m_bsDissolve; // first target only: alpha blend, target alpha kept
+        bool m_fogBackdropReady{}, m_fogBackdropUnavailable{};
+        // Native ownership is consumed before fog can reuse the packed mask.
+        ComPtr<ID3D11ShaderResourceView> m_packedMaskSrv;
+        ComPtr<ID3D11UnorderedAccessView> m_packedMaskUav;
+        UINT m_maskWidth{}, m_maskHeight{};
+        bool m_maskedFog{}, m_fogMaskFits{}, m_maskUnavailable{};
+        ComPtr<ID3D11Buffer> m_imageFogCb;
+        ComPtr<ID3D11RenderTargetView> m_ownedRtv;
+        ComPtr<ID3D11ShaderResourceView> m_ownedSrv;
+        ComPtr<ID3D11ShaderResourceView> m_lateSceneDepth;
+        ComPtr<ID3D11Resource> m_latePostZ;
+        ComPtr<ID3D11RenderTargetView> m_lateColor, m_capturedColor;
+        ComPtr<ID3D11Texture2D> m_beforeFog;
+        ComPtr<ID3D11ShaderResourceView> m_beforeFogSrv;
+        UINT m_ownedWidth{}, m_ownedHeight{};
+        void BeginReuse(const ExternalRenderParams& params, bool fullView);
+        bool PrepareOwnership(const ExternalRenderParams& params);
+        bool CompatibleSurfaceViews(const ExternalRenderParams& params, double& a, double& b) const;
+        bool PrepareNativeTies(const ExternalRenderParams& params);
+        void TransitionCells(const ExternalRenderParams& params, float depthA, float depthB);
+        struct CellHistory {
+            ComPtr<ID3D11ShaderResourceView> srv;
+            ComPtr<ID3D11RenderTargetView> rtv;
+            ComPtr<ID3D11BlendState> blend;
+            ComPtr<ID3D11Buffer> constants;
+            std::array<std::uint32_t, kCellMaskWords> visible{};
+            std::vector<ObjectPlacement> objectHandoff;
+            DirectX::XMFLOAT4X4 viewProj{};
+            DirectX::XMFLOAT3 eye{}, adjustment{};
+            std::uint32_t width{}, height{};
+            std::uint64_t frame{};
+            double captured{};
+            ComPtr<ID3D11Query> coverage;
+            CellFadeSample pending{};
+            std::optional<CellFadeSample> result;
+            bool fading{};
+        } m_cellHistory;
+        ComPtr<ID3D11PixelShader> m_psCellHistory, m_psCellBlend;
+        bool CaptureFogBackdrop(const ExternalRenderParams& params);
+        bool EnsurePackedMask(UINT width, UINT height);
+        void DispatchPackedMask(ID3D11ComputeShader* shader, ID3D11ShaderResourceView* const (&inputs)[6]);
+        bool CaptureFogMask(ID3D11ShaderResourceView* color, ID3D11Resource* expected);
+        ComPtr<ID3D11BlendState> m_bsMultiply;
+        ComPtr<ID3D11BlendState> m_bsWaterHorizon;
+
+        // Fixed-function state
+        ComPtr<ID3D11Buffer> m_frameCb;
+        ComPtr<ID3D11Buffer> m_dispatchCb;
+        ComPtr<ID3D11Buffer> m_drawCb;
+        ComPtr<ID3D11Buffer> m_emittanceCb;
+        ComPtr<ID3D11Buffer> m_compositeCb;
+        std::array<DirectX::XMFLOAT4, 256> m_lastEmittance{};
+        bool m_emittanceDirty = true;
+        void UpdateEmittanceConstants(const DirectX::XMFLOAT3& fallbackGlow,
+                                      const std::array<DirectX::XMFLOAT4, 256>* palette);
+        ComPtr<ID3D11RasterizerState> m_rsCullBackCW;     // front = clockwise
+        ComPtr<ID3D11RasterizerState> m_rsCullBackCCW;    // front = counter-clockwise
+        ComPtr<ID3D11RasterizerState> m_rsCullNone, m_rsCullNoneCCW;
+        ComPtr<ID3D11RasterizerState> m_rsCullBackCWAlpha, m_rsCullBackCCWAlpha;
+        ComPtr<ID3D11RasterizerState> m_rsCullNoneAlpha, m_rsCullNoneCCWAlpha;
+        ComPtr<ID3D11DepthStencilState> m_dsReverse;
+        ComPtr<ID3D11DepthStencilState> m_dsReverseEqual;
+        ComPtr<ID3D11DepthStencilState> m_dsStandard;
+        ComPtr<ID3D11DepthStencilState> m_dsStandardLessEqual;
+        ComPtr<ID3D11DepthStencilState> m_dsReadOnlyReverse;
+        ComPtr<ID3D11DepthStencilState> m_dsReadOnlyStandard;
+        ComPtr<ID3D11DepthStencilState> m_dsDisabled;
+        ComPtr<ID3D11SamplerState> m_samplerLinearWrap;
+        ComPtr<ID3D11SamplerState> m_samplerLinearClamp;
+        ComPtr<ID3D11SamplerState> m_opaqueSamplers[2];
+        ComPtr<ID3D11Texture2D> m_fallbackAtlasTex;
+        ComPtr<ID3D11ShaderResourceView> m_fallbackAtlasSrv;
+        ComPtr<ID3D11Texture2D> m_fallbackGlowTex;
+        ComPtr<ID3D11ShaderResourceView> m_fallbackGlowSrv;
+        ComPtr<ID3D11Texture2D> m_ownedGlowTex;
+        ComPtr<ID3D11ShaderResourceView> m_glowAtlasSrv;
+        ComPtr<ID3D11PixelShader> m_psGlowBlit;
+        ComPtr<ID3D11ShaderResourceView> m_diffuseAtlasSrv, m_overflowAtlasSrv;
+        ComPtr<ID3D11ShaderResourceView> m_normalAtlasSrv, m_normalOverflowSrv;
+        std::unique_ptr<LandPass> m_land;
+        std::unique_ptr<TerrainLighting> m_terrain;
+        TerrainLighting::Binding m_terrainBinding{};
+        ComPtr<ID3D11ShaderResourceView> m_lampGrid, m_specular, m_specularOverflow;
+        DistantSun m_distantSun;
+        GpuBuffer m_sunCasterCells;
+        ComPtr<ID3D11ComputeShader> m_csSunCount, m_csSunCull, m_csSunArgs;
+        ComPtr<ID3D11VertexShader> m_vsSun;
+        ComPtr<ID3D11PixelShader> m_psSun;
+        bool PrepareDistantSun(const ExternalRenderParams* view);
+        void DrawDistantSun();
+        ComPtr<ID3D11PixelShader> m_psNativeSun, m_psCoarseGround;
+        ComPtr<ID3D11BlendState> m_bsMinRed;
+        ComPtr<ID3D11Buffer> m_nativeSunCb;
+        bool m_enableNormals = true, m_enableSnow = true;
+        float m_snowStrength = 1.f, m_invCanopyFadeDistance = 0.f;
+        std::uint32_t m_snowColor = 0;
+        std::uint32_t m_opaqueDetail = 0;
+        float m_upscalerMipBias = 0.0f;
+        ComPtr<ID3D11BlendState> m_bsOpaque;
+        ComPtr<ID3D11BlendState> m_bsAdditive;
+        ComPtr<ID3D11BlendState> m_bsFxAlpha;
+        ComPtr<ID3D11BlendState> m_bsFxAdditive;
+
+        // Render targets
+        ComPtr<ID3D11Texture2D> m_colorTex;
+        ComPtr<ID3D11RenderTargetView> m_colorRtv;
+        // External mode intermediates.
+        ComPtr<ID3D11Texture2D> m_distantColorTex;          // R16G16B16A16_FLOAT
+        ComPtr<ID3D11RenderTargetView> m_distantColorRtv;
+        ComPtr<ID3D11ShaderResourceView> m_distantColorSrv;
+        ComPtr<ID3D11Texture2D> m_distantNormalTex;         // R10G10B10A2_UNORM world normal
+        ComPtr<ID3D11RenderTargetView> m_distantNormalRtv;
+        ComPtr<ID3D11ShaderResourceView> m_distantNormalSrv;
+        ComPtr<ID3D11Texture2D> m_depthTex;
+        ComPtr<ID3D11DepthStencilView> m_depthDsv;
+        ComPtr<ID3D11ShaderResourceView> m_depthSrv;
+        bool m_depthIsReverse = true;
+        ComPtr<ID3D11Texture2D> m_hizTex;
+        ComPtr<ID3D11ShaderResourceView> m_hizSrvAll;
+        std::vector<ComPtr<ID3D11ShaderResourceView>> m_hizMipSrvs;
+        std::vector<ComPtr<ID3D11UnorderedAccessView>> m_hizMipUavs;
+        std::uint32_t m_hizMipCount = 1;
+
+        // Scene buffers
+        GpuBuffer m_vertices;
+        GpuBuffer m_triangles;
+        GpuBuffer m_clusters;
+        GpuBuffer m_groups;
+        GpuBuffer m_assets;
+        GpuBuffer m_levels;
+        GpuBuffer m_sortedGroups;
+        GpuBuffer m_instances;
+        GpuBuffer m_instanceBounds;
+        GpuBuffer m_materials;
+        GpuBuffer m_cellMask;
+        GpuBuffer m_residency;              // GroupResidentBits + asset fully-resident bits (1-word dummy when static)
+        GpuBuffer m_streamUploadCmds;       // dynamic uint4 (cluster, dstVertex, dstTriangle, srcWord)
+        GpuBuffer m_streamUploadData;       // dynamic uint words (vertices then packed triangles per cluster)
+        ComPtr<ID3D11ComputeShader> m_csStreamScatter;
+        StreamingState m_stream;
+        GeometryStreamingStats m_streamStats{};
+        std::shared_ptr<const DiskBackingStore> m_diskStore;
+        std::unique_ptr<DiskPageLoader> m_diskLoader;
+
+        // Distant grass.
+        struct GrassState
+        {
+            bool loaded = false;
+            bool enabled = true;
+            float maxDistance = 24000.0f;
+            float nativeLimit = 0.0f;
+            float fullDistance = 0.0f;
+            SgrsGrassCache cpu;                                  // meshes + every instance (sliding window source)
+            std::vector<std::uint32_t> cellGrid;                 // per cell record: CellGridIndex
+            std::vector<DirectX::XMFLOAT4> cellRootBounds;       // XY extents of the placement origins per source cell
+            std::vector<std::uint32_t> cellCullSpheres;          // packed conservative bounds, zero if unrepresentable
+            std::vector<std::uint32_t> cellFirstGroup;           // retained descriptor offset by immutable SGRS cell
+            std::vector<std::uint32_t> descriptors;              // uint4 per cull workgroup, followed by indexed draw ranges
+            struct Topology {
+                std::uint32_t firstIndex;
+                std::uint32_t indexCount;
+                std::uint32_t windowCount;
+                std::uint32_t source = UINT32_MAX; // thinned draws fill the range of this one from its end
+            };
+            std::vector<Topology> topologies;
+            std::vector<std::uint32_t> cellTopologyCounts;       // empty on the chunk fallback
+            ComPtr<ID3D11ShaderResourceView> lodTexture;
+            bool lodWindow = false;
+            bool indexedWindow = false;
+            bool windowValid = false;
+            std::int32_t windowCellX = 0;
+            std::int32_t windowCellY = 0;
+            float windowDistance = 0.0f;
+            std::uint32_t windowInstanceCount = 0;
+            std::uint32_t workgroupCount = 0;
+            std::uint32_t cardTileCapacity = 0;
+            std::uint32_t argsBytes = 0;
+            std::uint32_t windowCapacity = 0;
+            std::uint32_t visibleCapacity = 0;                   // entries in m_grassVisible, at least the chunk capacity
+            std::uint32_t descriptorCapacity = 0;
+            bool statsPending = false;
+        };
+        GrassState m_grass;
+        bool m_useGrassLod = true; // Standalone callers opt in by passing the companion at upload.
+        float m_grassThinPixels = 5.f;
+        GrassSummary m_grassSummary{};
+        GpuBuffer m_grassVertices;
+        GpuBuffer m_grassIndices;
+        GpuBuffer m_grassMeshes;
+        GpuBuffer m_grassYawBounds;         // optional, 256 rotated AABBs per mesh
+        GpuBuffer m_grassInstances;          // sliding window
+        GpuBuffer m_grassDescriptors;        // workgroups and draw ranges
+        GpuBuffer m_grassCellMask;
+        std::array<std::uint32_t, kCellMaskWords> m_grassCellBits{};
+        GpuBuffer m_grassVisible;            // instance indices or packed chunks for the fallback
+        GpuBuffer m_grassArgs;               // indirect arguments (raw)
+        ComPtr<ID3D11Buffer> m_grassIndexBuffer;
+        GpuBuffer m_grassStats;              // raw counters
+        ComPtr<ID3D11Buffer> m_grassCb;
+        ComPtr<ID3D11Buffer> m_grassStatsStaging;
+        ComPtr<ID3D11ComputeShader> m_csGrassCull;
+        ComPtr<ID3D11ComputeShader> m_csGrassArgs;
+        ComPtr<ID3D11ComputeShader> m_csGrassCardArgs;
+        ComPtr<ID3D11ComputeShader> m_csGrassCardScatter;
+        ComPtr<ID3D11VertexShader> m_vsGrass;
+        ComPtr<ID3D11VertexShader> m_vsIndexedGrass;
+        ComPtr<ID3D11VertexShader> m_vsGrassLod;
+        ComPtr<ID3D11PixelShader> m_psGrassLod[2];
+        ComPtr<ID3D11PixelShader> m_psGrass[2];   // [gbuffer]
+
+        // Distant FX overlay pass (world.sfx -> NaniteFx.hlsl).
+        struct FxDrawInstanceGpu
+        {
+            float world0[4];
+            float world1[4];
+            float world2[4];
+            float pivot[3];
+            std::uint32_t materialAndFade; // low 16: materialIndex, high 16: f16(maxDistance / 16)
+        };
+        static_assert(sizeof(FxDrawInstanceGpu) == 64);
+
+        struct FxPassConstants
+        {
+            DirectX::XMFLOAT4X4 viewProj;
+            float origin[3];
+            float timeSec;
+            std::uint32_t cameraRelative;
+            std::uint32_t vertexOffset;
+            std::uint32_t instanceBase;
+            std::uint32_t compacted;
+        };
+        static_assert(sizeof(FxPassConstants) == 96);
+
+        struct FxCpuSubmesh
+        {
+            std::uint32_t materialIndex{};
+            std::uint32_t vertexOffset{};
+            std::uint32_t indexOffset{};
+            std::uint32_t indexCount{};
+            float pivot[3]{};
+            bool additive{};
+            bool doubleSided{};
+            bool testDepth{};
+            DirectX::XMFLOAT3 lo{}, hi{};
+        };
+        struct FxCpuAsset
+        {
+            std::uint32_t firstSubmesh{};
+            std::uint32_t submeshCount{};
+            std::uint32_t kind{};
+        };
+        struct FxCpuInstance
+        {
+            float world0[4]{};
+            float world1[4]{};
+            float world2[4]{};
+            float sphereCenter[3]{};
+            float sphereRadius{};
+            std::uint32_t assetIndex{};
+            std::uint32_t cellIndex{kInvalidCell};
+            std::uint32_t condition{};
+            std::uint32_t formId{};
+            float maxDistance{250000.f};
+            std::uint16_t maxDistHalf{};
+        };
+        struct FxState
+        {
+            bool ready = false;
+            GpuBuffer vertices;
+            ComPtr<ID3D11Buffer> indexBuffer;
+            GpuBuffer materials;
+            ComPtr<ID3D11Texture2D> atlasTex;
+            ComPtr<ID3D11ShaderResourceView> atlasSrv;
+            ComPtr<ID3D11Buffer> instanceBuffer;
+            ComPtr<ID3D11ShaderResourceView> instanceSrv;
+            std::uint32_t instanceCapacity = 0;
+            std::vector<FxCpuAsset> assets;
+            std::vector<FxCpuSubmesh> submeshes;
+            std::vector<FxCpuInstance> instances;
+            struct DrawBatch {
+                std::uint32_t submeshIndex{};
+                std::uint32_t instanceBase{};
+                std::uint32_t instanceCount{};
+                bool additive{};
+                bool doubleSided{};
+                std::uint32_t indirectOffset = UINT_MAX;
+            };
+            std::vector<std::pair<std::uint32_t, std::uint32_t>> visiblePairs; // (submeshIdx, instIdx)
+            std::vector<FxDrawInstanceGpu> stagedInstances;
+            std::vector<DrawBatch> batches;
+            std::uint32_t drawnInstancesLastFrame = 0;
+        };
+        FxState m_fx;
+        float m_fxTime = 0.0f;
+        ComPtr<ID3D11VertexShader> m_vsFx;
+        ComPtr<ID3D11PixelShader> m_psFx;
+        ComPtr<ID3D11Buffer> m_fxCb;
+        ComPtr<ID3D11ComputeShader> m_csFxCull;
+        ComPtr<ID3D11Buffer> m_fxCullCb;
+        void CullFxBatches(const ExternalRenderParams& view);
+        std::vector<std::uint32_t> m_hiddenFormIdSet;
+        void DrawFxPass(ID3D11RenderTargetView* rtv, ID3D11DepthStencilView* dsv, const D3D11_VIEWPORT& vp,
+                        const DirectX::XMFLOAT4X4& viewProj, const DirectX::XMFLOAT3& origin,
+                        bool cameraRelative, bool reverseZ, bool frontCCW, const ExternalRenderParams* main = nullptr);
+        void DrawFxBatches(ID3D11RenderTargetView* rtv, ID3D11DepthStencilView* dsv, const D3D11_VIEWPORT& vp,
+                           const DirectX::XMFLOAT4X4& viewProj, const DirectX::XMFLOAT3& origin,
+                           bool cameraRelative, bool reverseZ, bool frontCCW);
+
+        // Work buffers
+        GpuBuffer m_workState;
+        GpuBuffer m_stats;
+        GpuBuffer m_candidates;
+        GpuBuffer m_clusterScratch; // sequentially stores chunks, then survivors, once per phase
+        GpuBuffer m_phase2Instances;
+        GpuBuffer m_indirectArgs;
+        GpuBuffer m_visibleTris;
+        std::uint32_t m_phase2InstanceCapacity = 1;
+
+        // Scene CPU state
+        std::vector<PendingAsset> m_pendingAssets;
+        std::vector<PendingInstance> m_pendingInstances;
+        std::vector<AnimatedInstance> m_animatedInstances;
+        float m_lastAnimTime = 0.0f;
+        bool m_animDirty = false;
+        std::vector<std::uint32_t> m_cellBits;
+        std::size_t m_cellWords{};
+        std::size_t m_conditionWords{};
+        std::size_t m_instanceMaskOffset{};
+        std::size_t m_instanceMaskWords{};
+        std::uint32_t m_cellCount = 0;
+        bool m_cellMaskDirty = false, m_conditionsDirty = false;
+        std::uint32_t m_instanceCount = 0;
+        struct FormInstance {
+            std::uint32_t form, instance, cell, condition;
+            auto operator<=>(const FormInstance&) const = default;
+        };
+        std::vector<FormInstance> m_formInstances; // sorted by (formId, instanceIndex)
+        std::vector<PersistentRefCandidate> m_persistentRefs;
+        std::vector<ObjectPlacement> m_objectPlacements;
+        std::vector<ObjectPlacement> m_objectHandoff, m_objectDissolve;
+        void UpdateObjectHandoff(std::span<const ObjectPlacement> objects, std::span<const ObjectPlacement> dissolve);
+        std::vector<std::uint32_t> m_hiddenInstances;
+        std::vector<std::uint32_t> m_scratchHiddenInstances;
+        std::vector<std::uint32_t> m_scratchHiddenFormInstances;
+        std::vector<OriginalBatch> m_originalBatches;
+        std::vector<std::uint8_t> m_bucketClass;           // bit 0: double-sided, bit 1: alpha-tested
+        std::uint32_t m_bucketCount = 0;
+        SceneGpuSummary m_summary{};
+        bool m_sceneCommitted = false;
+
+        // Frame state
+        NaniteFrameConstants m_frame{};
+        PrewarmProgress m_prewarm{};
+        DirectX::XMFLOAT4X4 m_prevViewProj{};
+        bool m_prevHiZValid = false;
+        bool m_prevReverseZ = true;
+        std::uint64_t m_frameIndex = 0;
+        bool m_lastFrontCCW = false;
+        std::uint32_t m_drawCallsLastFrame = 0;
+        std::uint32_t m_dispatchesLastFrame = 0;
+
+        std::array<QuerySlot, kQueryRingSize> m_querySlots{};
+        std::uint32_t m_lastSlot = 0;
+        GpuFrameStats m_latestStats{};
+        std::optional<GpuFrameStats> m_rejectedMain;
+        GpuPassTimings m_latestTimings{};
+    };
+}

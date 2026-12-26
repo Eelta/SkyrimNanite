@@ -1,0 +1,1803 @@
+#include "NaniteRuntimeBackend.h"
+#include "FrameHitch.h"
+#include "PhotoCapture.h"
+#include "PhotoControls.h"
+#include "WaterReflection.h"
+#include "pipeline/ProfileSources.h"
+#include "pipeline/StaticLightCache.h"
+#include "viewer/ParentVisibility.h"
+#include "viewer/ReplayFrame.h"
+#include "world/BsaReader.h"
+#include "world/EmittanceCatalog.h"
+#include "world/FxCatalog.h"
+#include "world/EnableParents.h"
+#include <spdlog/spdlog.h>
+#include <psapi.h>
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <exception>
+#include <format>
+#include <ranges>
+#include <string>
+#include <unordered_set>
+#include <utility>
+
+namespace snan::skse {
+namespace {
+using namespace DirectX;
+bool IsZero(const XMFLOAT3& v) {
+    return v.x == 0 && v.y == 0 && v.z == 0;
+}
+// Row-vector perspective, _34 = +1 (LH) or -1 (RH). Positive _43 puts
+// the near plane at z_ndc = 1, as in the Community Shaders reverse-Z camera.
+float ProjectionAtZero(const XMFLOAT4X4& proj) {
+    return proj._33 != 0 ? -proj._34 * proj._43 / proj._33 : 0.0f;
+}
+float ProjectionAtOne(const XMFLOAT4X4& proj) {
+    return proj._34 != proj._33 ? proj._43 / (proj._34 - proj._33) : 0.0f;
+}
+float ProjectionNearPlane(const XMFLOAT4X4& proj) {
+    return proj._43 > 0.f ? ProjectionAtOne(proj) : ProjectionAtZero(proj);
+}
+float ProjectionFarPlane(const XMFLOAT4X4& proj) {
+    return proj._43 > 0.f ? ProjectionAtZero(proj) : ProjectionAtOne(proj);
+}
+// directionalAmbientTransform rows are the R, G, B channels: colour = scale * dot(row.xyz, n) + row.w.
+bool EvaluateDirectionalAmbient(const SkyrimFrameSnapshot& f, XMFLOAT3& up, XMFLOAT3& down,
+                                viewer::AmbientRows* matrix = nullptr) {
+    const float s = f.directionalAmbientScale != 0 ? f.directionalAmbientScale : 1.0f;
+    viewer::AmbientRows t{};
+    bool any = false;
+    for (size_t c = 0; c < t.size(); ++c) {
+        const auto& src = f.directionalAmbientTransform[c];
+        const auto& row = t[c] = {s * src.x, s * src.y, s * src.z, src.w};
+        if (!(std::isfinite(row.x) && std::isfinite(row.y) && std::isfinite(row.z) && std::isfinite(row.w)))
+            return false;
+        any |= row.x != 0 || row.y != 0 || row.z != 0 || row.w != 0;
+    }
+    if (!any)
+        return false;
+    if (matrix) *matrix = t;
+    // Endpoints remain available for diagnostics. The shader clamps after evaluating
+    // each surface normal, so a negative -Z endpoint does not bias vertical surfaces.
+    auto eval = [&](float nz) {
+        return XMFLOAT3{std::max(0.0f, t[0].z * nz + t[0].w), std::max(0.0f, t[1].z * nz + t[1].w),
+                        std::max(0.0f, t[2].z * nz + t[2].w)};
+    };
+    up = eval(1.0f);
+    down = eval(-1.0f);
+    return true;
+}
+bool SmallCard(ID3D11Device* device) {
+    Microsoft::WRL::ComPtr<IDXGIDevice> dxgi;
+    Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+    DXGI_ADAPTER_DESC desc{};
+    return device && SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dxgi))) && SUCCEEDED(dxgi->GetAdapter(&adapter)) &&
+           SUCCEEDED(adapter->GetDesc(&desc)) && desc.DedicatedVideoMemory && desc.DedicatedVideoMemory <= (8ull << 30);
+}
+
+// Process private bytes / working set in MB (SkyrimSE.exe RAM telemetry).
+std::pair<double, double> ProcessMemoryMB() {
+    PROCESS_MEMORY_COUNTERS_EX pmc{};
+    pmc.cb = sizeof(pmc);
+    if (!GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc)))
+        return {0.0, 0.0};
+    return {static_cast<double>(pmc.PrivateUsage) / 1048576.0, static_cast<double>(pmc.WorkingSetSize) / 1048576.0};
+}
+std::string V3(const XMFLOAT3& v) {
+    char b[96];
+    std::snprintf(b, sizeof(b), "(%.3f, %.3f, %.3f)", v.x, v.y, v.z);
+    return b;
+}
+std::string M44(const XMFLOAT4X4& m) {
+    std::string s;
+    for (int r = 0; r < 4; ++r) {
+        char b[128];
+        std::snprintf(b, sizeof(b), "%s[%.6g %.6g %.6g %.6g]", r ? " " : "", m.m[r][0], m.m[r][1], m.m[r][2], m.m[r][3]);
+        s += b;
+    }
+    return s;
+}
+void LogFrameDiagnostic(const SkyrimFrameSnapshot& f, const viewer::ExternalRenderParams& p, bool reflection) {
+    const auto eyeRel = viewer::D3D11NaniteRenderer::EyeFromViewProj(f.viewProjMat);
+    spdlog::info("==== SkyrimNanite first {} exterior frame diagnostic (frame {}) ====",
+                 reflection ? "REFLECTION" : "MAIN", f.frameNumber);
+    spdlog::info("  world={:08X} screen={}x{} rt={}x{} viewport=({}, {}, {}x{}, z {}..{}) drs={}x{}", f.worldspaceFormId,
+                 f.screenWidth, f.screenHeight, f.rtWidth, f.rtHeight, f.viewport.TopLeftX, f.viewport.TopLeftY,
+                 f.viewport.Width, f.viewport.Height, f.viewport.MinDepth, f.viewport.MaxDepth, f.drsScaleX,
+                 f.drsScaleY);
+    spdlog::info("  boundViewports={} viewportSynthesized={} worldMaxDepth={:.10g}", f.boundViewportCount,
+                 f.viewportSynthesized, f.worldMaxDepth);
+    spdlog::info("  viewNear={} viewFar={} projNear={:.4f} projFar={:.1f} (proj _33={:.9f} _43={:.6f}) -> private "
+                 "RevZ zNear={} zFar={} projY={}",
+                 f.viewNear, f.viewFar, ProjectionNearPlane(f.projMat), ProjectionFarPlane(f.projMat), f.projMat._33,
+                 f.projMat._43, p.zNear, p.zFar, p.projY);
+    spdlog::info("  posAdjust={} prevPosAdjust={} eyeRelFromViewProj={} cameraWorldPos={}", V3(f.posAdjust),
+                 V3(f.prevPosAdjust), V3(eyeRel), V3(p.cameraWorldPos));
+    if (!reflection)
+        spdlog::info("  LOD water plane available={} height={} repair={}", p.lodWaterHeight.has_value(),
+                     p.lodWaterHeight.value_or(0.f), p.repairWaterHorizon);
+    spdlog::info("  engineCamera={} (has={}) player={} | cameraWorldPos-engineCamera={}", V3(f.engineCameraPos),
+                 f.hasEngineCamera, V3(f.playerPos),
+                 V3({p.cameraWorldPos.x - f.engineCameraPos.x, p.cameraWorldPos.y - f.engineCameraPos.y,
+                     p.cameraWorldPos.z - f.engineCameraPos.z}));
+    spdlog::info("  viewMat     {}", M44(f.viewMat));
+    spdlog::info("  projMat     {}", M44(f.projMat));
+    spdlog::info("  viewProj    {}", M44(f.viewProjMat));
+    spdlog::info("  viewProjUnj {}", M44(f.viewProjUnjittered));
+    spdlog::info("  sunDir(engine, light->scene)={} -> shader toward-sun={} sunColor={} sunAmbient={}", V3(f.sunDir),
+                 V3(p.sunDir), V3(f.sunColor), V3(f.sunAmbient));
+    spdlog::info("  dirAmbient +X={} -X={} +Y={} -Y={} +Z={} -Z={} scale={}", V3(f.directionalAmbient[0][0]),
+                 V3(f.directionalAmbient[0][1]), V3(f.directionalAmbient[1][0]), V3(f.directionalAmbient[1][1]),
+                 V3(f.directionalAmbient[2][0]), V3(f.directionalAmbient[2][1]), f.directionalAmbientScale);
+    {
+        XMFLOAT3 up{}, down{};
+        const bool engine = EvaluateDirectionalAmbient(f, up, down);
+        const auto* t = f.directionalAmbientTransform;
+        spdlog::info("  ambientMatrix R=[{:.4f} {:.4f} {:.4f} | {:.4f}] G=[{:.4f} {:.4f} {:.4f} | {:.4f}] B=[{:.4f} "
+                     "{:.4f} {:.4f} | {:.4f}] -> engine n=+Z {} n=-Z {} (valid={}) => shader sky={} ground={}",
+                     t[0].x, t[0].y, t[0].z, t[0].w, t[1].x, t[1].y, t[1].z, t[1].w, t[2].x, t[2].y, t[2].z, t[2].w,
+                     V3(up), V3(down), engine, V3(p.skyAmbient), V3(p.groundAmbient));
+    }
+    spdlog::info("  fog near={} far={} power={} clamp={} nearColor={} farColor={}", f.fogNear, f.fogFar, f.fogPower,
+                 f.fogClamp, V3(f.fogNearColor), V3(f.fogFarColor));
+    spdlog::info("  targets main={} normal={} motion={} DSV={} depthSRV={} passRTV={} passDSV={}",
+                 static_cast<const void*>(f.mainRTV), static_cast<const void*>(f.normalRTV),
+                 static_cast<const void*>(f.motionRTV), static_cast<const void*>(f.mainDSV),
+                 static_cast<const void*>(f.depthSRV), static_cast<const void*>(f.passRTV),
+                 static_cast<const void*>(f.passDSV));
+    spdlog::info("  activeCells excluded={} isWaterReflection={} hasPlane={} plane=({}, {}, {}, {}) debugMode={} "
+                 "suppressed obj/tree={}/{} culled obj/tree={}/{} errorPx={} hiZ={}",
+                 f.activeCells ? f.activeCells->excludedCount : 0u, reflection, f.hasWaterReflectPlane,
+                 f.waterReflectPlane.x, f.waterReflectPlane.y, f.waterReflectPlane.z, f.waterReflectPlane.w,
+                 f.settings.debugMode, f.suppressedObjects, f.suppressedTrees, f.culledObjectLOD, f.culledTreeLOD,
+                 f.settings.errorThresholdPx, f.settings.enableHiZ);
+}
+} // namespace
+
+struct NaniteRuntimeBackend::ExteriorUpload {
+    static constexpr std::array kRequiredTopFiles{"world.ssrc", "world.swld", "world.sman", "diffuse.satl"};
+    static constexpr std::array kOptionalTopFiles{"build.json", "world.spar", "world.smtl", "normal.satl",
+                                                  "grass.sgrs", "grass.slod", "terrain.sthf", "mountains.sthf",
+                                                  "world.semi", "world.sani", "world.sfx", "world.land", "land.satl", "world.slit"};
+    // A season folder takes most of its texture slices from the world's own files.
+    static constexpr std::array kSharedTopFiles{"diffuse.satl", "normal.satl"};
+    static constexpr std::size_t kTopFileCount =
+        kRequiredTopFiles.size() + kOptionalTopFiles.size() + kSharedTopFiles.size();
+
+    explicit ExteriorUpload(UploadSettings s) : settings(s) {}
+    std::uint32_t worldId{};
+    std::string season;
+    std::filesystem::path dir;
+    UploadSettings settings;
+    std::uint64_t order{};
+    std::shared_ptr<const viewer::DiskBackingStore> disk;
+    std::shared_ptr<const world::ParentCatalog> catalog;
+    std::shared_ptr<const world::EmittanceCatalog> emittance;
+    std::shared_ptr<const pipeline::ProfileSources> sources;
+    std::vector<pipeline::ProfileSources::Entry> files;
+
+    // Per-pass lighting, grass range, visibility and material settings are
+    // reapplied independently. These settings affect the upload itself.
+    bool Matches(std::uint32_t id, std::string_view wanted, const Config& cfg) const {
+        return worldId == id && season == wanted && cfg.diskBackedStreaming && settings == UploadSettings(cfg);
+    }
+
+    static std::vector<pipeline::ProfileSources::Entry> IdentifyTopFiles(const std::filesystem::path& dir) {
+        std::vector<pipeline::ProfileSources::Entry> result;
+        result.reserve(kTopFileCount);
+        for (auto name : kRequiredTopFiles)
+            result.push_back(pipeline::IdentifyProfileFile(name, dir / name));
+        for (auto name : kOptionalTopFiles)
+            result.push_back(pipeline::IdentifyProfileFile(name, dir / name, true));
+        for (auto name : kSharedTopFiles)
+            result.push_back(pipeline::IdentifyProfileFile(std::string("shared-") + name, dir.parent_path() / name, true));
+        return result;
+    }
+
+    // Run on the loader. world.ssrc binds the input table to
+    // SWLD, SMAN, SPAR and SMTL. Also check the actual output files used by
+    // this upload, including the deferred geometry that may still be read.
+    static std::vector<pipeline::ProfileSources::Entry> IdentifyFiles(
+        const std::filesystem::path& dir, const viewer::DiskBackingStore& store,
+        std::stop_token stop, bool comparing) {
+        auto result = IdentifyTopFiles(dir);
+        result.reserve(kTopFileCount + store.files.size());
+        // A rebuilt SMAN can legitimately omit an old file. A missing
+        // comparison entry forces a fresh load of the current manifest.
+        auto meshes = pipeline::IdentifyCookedMeshes(store.files, comparing, stop);
+        if (stop.stop_requested()) return {};
+        result.append_range(std::views::as_rvalue(meshes));
+        return result;
+    }
+
+    static std::vector<pipeline::ProfileSources::Entry> Snapshot(
+        const std::filesystem::path& dir, const viewer::DiskBackingStore& store,
+        std::stop_token stop, std::uint64_t started, bool comparing = false) {
+        std::vector<pipeline::ProfileSources::Entry> result;
+        try {
+            result = IdentifyFiles(dir, store, stop, comparing);
+        } catch (const std::runtime_error& e) {
+            // Identity support is an extra condition for reuse. A virtual
+            // filesystem may allow the normal verified load but lack file IDs.
+            spdlog::warn("[ExteriorCache] reuse unavailable: {}", e.what());
+            return {};
+        }
+        // A confirmed write during validation is unsafe even for a cold load.
+        for (const auto& entry : result)
+            if (entry.changed > started)
+                throw std::runtime_error("Exterior cache changed during load: " + entry.path);
+        return result;
+    }
+};
+
+NaniteRuntimeBackend::NaniteRuntimeBackend(std::filesystem::path dataDir, std::filesystem::path captureDir)
+    : dataDir_(std::move(dataDir)), captureDir_(std::move(captureDir)) {}
+
+NaniteRuntimeBackend::~NaniteRuntimeBackend() {
+    photoSources_.Shutdown();
+    StopLoaders();
+    shadowBatcher_.Shutdown();
+    renderer_.Shutdown();
+}
+
+std::filesystem::path NaniteRuntimeBackend::CacheDirectory(const std::filesystem::path& dataDir, std::uint32_t id) {
+    char hex[16];
+    std::snprintf(hex, sizeof(hex), "%08X", id);
+    return dataDir / "Cache" / hex;
+}
+
+std::filesystem::path NaniteRuntimeBackend::WorldDirectory(std::uint32_t id) const {
+    const auto dir = CacheDirectory(dataDir_, id);
+    return cacheRoot_.empty() ? dir : cacheRoot_ / dir.filename();
+}
+
+std::filesystem::path NaniteRuntimeBackend::SeasonDirectory(std::uint32_t id) const {
+    const auto dir = WorldDirectory(id);
+    return season_.empty() ? dir : dir / season_;
+}
+
+bool NaniteRuntimeBackend::HasWorld(std::uint32_t id) const {
+    std::error_code ec;
+    const auto dir = WorldDirectory(id);
+    return std::filesystem::is_regular_file(dir / "world.swld", ec) &&
+           std::filesystem::is_regular_file(dir / "world.sman", ec) &&
+           std::filesystem::is_regular_file(dir / "diffuse.satl", ec);
+}
+
+void NaniteRuntimeBackend::OnGridWorldChanged() {
+    renderer_.InvalidateExternalHistory();
+    handoff_ = {};
+    resumedReady_ = IsDatasetReady();
+    lastReflectionSucceeded_ = true;
+    firstPublicFrame_ = renderer_.NextFrameIndex();
+    spdlog::info("[ParentLOD] retained dataset={:08X} uploaded={:08X} ready={} uploads={}",
+                 requestedWorld_, uploadedWorld_, resumedReady_, completedUploads_);
+}
+
+bool NaniteRuntimeBackend::SetSeason(std::uint32_t id, std::string_view season) {
+    std::error_code ec;
+    const auto dir = WorldDirectory(id);
+    const bool baked = !season.empty() && std::filesystem::is_regular_file(dir / season / "world.swld", ec);
+    if (!season.empty())
+        spdlog::info("[Seasons] {:08X} {}: {}", id, season, baked ? "has its own data" : "uses the usual world");
+    const std::string next(baked ? season : std::string_view{});
+    return std::exchange(season_, next) != next;
+}
+
+viewer::ExternalRenderParams NaniteRuntimeBackend::MakeRenderParams(const SkyrimFrameSnapshot& f, bool reflection) {
+    viewer::ExternalRenderParams p;
+    p.mainRTV = f.mainRTV;
+    p.normalRTV = f.normalRTV;
+    p.motionRTV = f.motionRTV;
+    p.skyrimDSV = f.mainDSV;
+    if (!reflection && f.settings.syncMainCopies) {
+        p.mainCopyRTV = f.mainCopyRTV;
+        p.mainCopyDSV = f.mainCopyDSV;
+        p.postZCopyDSV = f.postZCopyDSV;
+        p.lodWaterHeight = f.lodWaterHeight;
+    }
+    p.repairWaterHorizon = f.settings.repairWaterHorizon && p.postZCopyDSV && p.skyrimDSV && f.depthSRV &&
+                           f.settings.debugMode == 0;
+    p.sceneDepthHiZ = f.settings.sceneDepthHiZ;
+    p.blendNearFog = f.blendNearFog && p.repairWaterHorizon && !reflection;
+    p.terrainShadows = f.settings.terrainShadows;
+    p.preserveNativeDepthTies = f.settings.preserveNativeDepthTies && !reflection && !f.isWaterReflectionPass &&
+                                f.settings.syncMainCopies && f.settings.debugMode == 0 && f.settings.distantRenderScale == 1.f &&
+                                p.mainRTV && p.skyrimDSV && f.mainColorSRV && f.depthSRV &&
+                                p.mainCopyRTV && p.mainCopyDSV && p.postZCopyDSV;
+    const bool mainLit = !reflection && !f.isWaterReflectionPass && f.settings.debugMode == 0;
+    p.nativeDetail = mainLit && f.settings.nativeDetail;
+    p.wideDetail = mainLit && f.settings.wideDetail;
+    p.predictiveStreaming = mainLit && f.settings.predictiveStreaming;
+    p.groundShadows = mainLit && f.settings.groundShadows;
+    p.distantSunShadows = p.groundShadows || (mainLit && f.settings.distantSunShadows);
+    p.parentLod = f.parentLod;
+    p.shadowOverlap = !f.parentLod && p.distantSunShadows && f.settings.shadowOverlap;
+    p.reuseGrass = !f.parentLod && mainLit && f.settings.reuseDistantGrass && !f.settings.benchmarkRun && !f.settings.captureFrame;
+    p.staticLights = mainLit && f.settings.staticLights;
+    p.surfaceMasks = p.nativeDetail && f.settings.surfaceMasks;
+    if (mainLit) p.screenShadow = f.screenShadow, p.screenOcclusion = f.screenOcclusion, p.skyCover = p.groundShadows ? f.skyCover : 0.f;
+    p.landSurface = mainLit && f.settings.landSurface;
+    p.smoothCellHandoff = !f.parentLod && mainLit && f.settings.smoothCellHandoff && p.repairWaterHorizon &&
+        f.settings.syncMainCopies && f.settings.distantRenderScale == 1.f;
+    // The full-screen resolve matches one private pixel to one host pixel.
+    if (mainLit && !f.fullGeometry && f.settings.distantRenderScale == 1.f && f.communityShaders)
+        p.nativeLighting = f.nativeLighting;
+    if (p.nativeLighting) p.smoothCellHandoff = p.landSurface = p.preserveNativeDepthTies = false;
+    if (!f.parentLod && p.groundShadows && f.settings.objectHandoff && !p.nativeLighting) p.nativeShadowRange = f.nativeShadowRange;
+    p.mainFrameNumber = f.frameNumber;
+    if (!f.parentLod && mainLit && f.settings.objectHandoff && !f.fullGeometry)
+        p.objectHandoff = f.objectHandoff;
+    if (p.nativeShadowRange > 0.f && !f.fullGeometry) p.objectDissolve = f.objectDissolve, p.dissolveWeight = f.dissolveWeight;
+    if (p.smoothCellHandoff)
+        p.mainFrameSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    p.mainColorSRV = (p.preserveNativeDepthTies || p.smoothCellHandoff) ? f.mainColorSRV : nullptr;
+    p.skyrimDepthSRV = (p.repairWaterHorizon || p.sceneDepthHiZ || p.preserveNativeDepthTies || p.screenShadow > 0.f || p.screenOcclusion > 0.f) ? f.depthSRV : nullptr;
+    p.passRTV = f.passRTV;
+    p.passDSV = f.passDSV;
+    p.viewport = f.viewport;
+    p.rtWidth = f.rtWidth ? f.rtWidth : f.screenWidth;
+    p.rtHeight = f.rtHeight ? f.rtHeight : f.screenHeight;
+
+    p.viewProj = f.viewProjMat;
+    const bool reverse = f.ReversedSceneDepth();
+    const bool standard = f.projMat._33 > 1.f && f.projMat._33 < 1.01f && f.projMat._43 < 0.f;
+    // CS remaps the requested LESS_EQUAL state on its reversed scene DSVs.
+    // The unhooked viewer and replay path have to bind GREATER_EQUAL directly.
+    p.hostRemapsDepthTest = f.communityShaders && reverse;
+    // The composite writes SV_Depth explicitly, so the rasterizer won't
+    // apply the original viewport's depth transform for us. Fold it into
+    // the native projection used for both depth writes and scene Hi-Z.
+    // ToReverseZ replaces this column entirely for the private surface.
+    if (!reflection && !f.isWaterReflectionPass && f.worldMaxDepth < 1.f &&
+        WorldDrawTargets::SupportedDepth(f.worldMaxDepth) && f.projMat._34 == 1.f &&
+        (standard || reverse) && f.projMat._44 == 0.f) {
+        // RSGetViewports returns the canonical range [0, M]. CS actually
+        // rasterizes the reversed camera into [1-M, 1]. The offset multiplies W.
+        const float offset = reverse ? 1.f - f.worldMaxDepth : 0.f;
+        for (auto& row : p.viewProj.m)
+            row[2] = row[2] * f.worldMaxDepth + row[3] * offset;
+    }
+    p.viewProjUnjittered = f.viewProjUnjittered;
+    p.prevViewProj = f.prevViewProjUnjittered;
+    p.prevViewProjUnjittered = f.prevViewProjUnjittered;
+    p.view = f.viewMat;
+    p.posAdjust = f.posAdjust;
+    p.prevPosAdjust = f.prevPosAdjust;
+    // Skyrim's matrices are camera-relative: recover the (possibly mirrored) eye from the matrix itself so LOD
+    // distances and normal-cone culling also use the reflected eye in water reflection passes.
+    const auto eye = viewer::D3D11NaniteRenderer::EyeFromViewProj(f.viewProjMat);
+    p.cameraWorldPos = {eye.x + f.posAdjust.x, eye.y + f.posAdjust.y, eye.z + f.posAdjust.z};
+    p.projY = f.projMat._22 != 0 ? std::abs(f.projMat._22) : 1.0f;
+    // RendererShadowState::viewNear reads 0 on LoreRim AE 1.6.1170: fall back to the projection's own near plane.
+    const float projNear = ProjectionNearPlane(f.projMat);
+    p.zNear = f.viewNear > 0 ? f.viewNear : (projNear > 0.1f && projNear < 1000.0f ? projNear : 15.0f);
+    // Private Reverse-Z range: at least Skyrim's far plane, never shorter than 1M units.
+    p.zFar = std::max(f.viewFar, 1000000.0f);
+
+    // NiDirectionalLight::GetWorldDirection points from the sun into the scene; the shader wants "towards the sun".
+    p.sunDir = {-f.sunDir.x, -f.sunDir.y, -f.sunDir.z};
+    if (IsZero(p.sunDir))
+        p.sunDir = {0, 0, 1};
+    p.sunColor = f.sunColor;
+    p.skyAmbient = f.directionalAmbient[2][0];    // DALC "Z+" slot
+    p.groundAmbient = f.directionalAmbient[2][1]; // DALC "Z-" slot
+    // The engine's own DirectionalAmbient matrix (what BSLightingShader evaluates as M * float4(n, 1)) settles which
+    // colour lights up- and down-facing surfaces, independent of how the DALC slots are named.
+    XMFLOAT3 up, down;
+    viewer::AmbientRows matrix{};
+    if (EvaluateDirectionalAmbient(f, up, down, &matrix)) {
+        p.ambientMatrix = matrix;
+        p.skyAmbient = up;
+        p.groundAmbient = down;
+    }
+    if (!p.ambientMatrix && IsZero(p.skyAmbient) && IsZero(p.groundAmbient))
+        p.skyAmbient = p.groundAmbient = f.sunAmbient;
+    p.fogNearColor = f.fogNearColor;
+    p.fogFarColor = f.fogFarColor;
+    p.fogNear = f.fogNear;
+    p.fogFar = f.fogFar;
+    p.fogPower = f.fogPower > 0 ? f.fogPower : 1.0f;
+    p.fogClamp = f.fogClamp > 0 ? f.fogClamp : 1.0f;
+    const float glowFactor = f.settings.debugMode == 0
+        ? SkyrimFrameSnapshot::ComputeWindowGlowFactor(f.gameHour) : 0.0f;
+    const float glowStrength = 1.90f * glowFactor * std::clamp(f.windowGlowScale, 0.0f, 2.0f);
+    p.windowGlowColor = { 1.00f * glowStrength, 0.58f * glowStrength, 0.20f * glowStrength };
+
+    p.isWaterReflection = reflection;
+    p.hasClipPlane = reflection && f.hasWaterReflectPlane &&
+                     water::NormalizeClipPlane(f.waterReflectPlane, p.clipPlane);
+    if (!p.hasClipPlane)
+        p.clipPlane = {};
+    if (f.activeCells)
+        p.cellVisibleBitmask = f.activeCells->cellVisibleBitmask;
+    if (f.grassActiveCells)
+        p.grassCellVisibleBitmask = f.grassActiveCells->cellVisibleBitmask;
+    if (!reflection) p.grassLeaving = f.grassLeaving;
+
+    p.enableHiZ = f.settings.enableHiZ;
+    p.enableBackfaceCone = true;
+    p.errorThresholdPx = f.settings.errorThresholdPx;
+    p.distantRenderScale = f.settings.distantRenderScale;
+    p.debugMode = static_cast<viewer::DebugMode>(std::min<std::uint32_t>(f.settings.debugMode, 5));
+    p.enableGrass = f.settings.enableDistantGrass && !reflection;
+    p.enableDistantFx = f.settings.enableDistantFx;
+    p.fullGeometry = !reflection && f.fullGeometry;
+    p.finerNeedles = !reflection && f.finerNeedles;
+    return p;
+}
+
+void NaniteRuntimeBackend::OnDeviceReady(ID3D11Device* device, ID3D11DeviceContext* context, const Config& settings) try {
+    viewer::RendererConfig cfg;
+    cfg.compactWorkBuffers = settings.compactWorkBuffers || settings.doubleTriangleCapacity;
+    if (settings.doubleTriangleCapacity) cfg.visibleTriangleCapacity *= 2u;
+    cfg.reuseGrass = settings.reuseDistantGrass;
+    cfg.collectGrassStats = false; // the plugin only consumes asynchronous timings and CPU window metadata
+    cfg.width = 1920; // resized to Skyrim's kMAIN on the first pass
+    cfg.height = 1080;
+    std::string error;
+    const auto shaders = dataDir_ / "Shaders";
+    initialized_ = renderer_.InitializeExternal(device, context, cfg, shaders, &error);
+    if (initialized_)
+        spdlog::info("Nanite renderer ready on {} (shaders {})", renderer_.AdapterName(), shaders.string());
+    else
+        spdlog::error("Nanite renderer initialization failed: {}", error);
+    if (initialized_ && settings.nativeLighting) {
+        // <Data>/SKSE/Plugins/SkyrimNanite holds this plugin's files. The renderer keeps its own in <Data>/Shaders.
+        if (renderer_.LoadNativeLighting(dataDir_, dataDir_.parent_path().parent_path().parent_path() / "Shaders", &error))
+            spdlog::info("[NativeLighting] ready");
+        else
+            spdlog::warn("[NativeLighting] unavailable, using the built-in lighting: {}", error);
+    }
+    std::string shadowError;
+    shadowInitialized_ = shadowBatcher_.Initialize(device, context, shaders, &shadowError);
+    if (shadowInitialized_)
+        spdlog::info("Stage 3a shadow cascade batcher ready (shaders {})", shaders.string());
+    else
+        spdlog::warn("Stage 3a shadow cascade batcher unavailable (vanilla shadows stay active): {}", shadowError);
+    ready_.store(false);
+    resumedReady_ = false;
+    shadowReady_.store(false);
+    requestedWorld_ = uploadedWorld_ = 0;
+    upload_.reset();
+    parents_.reset();
+    handoff_ = {};
+    firstPublicFrame_ = 0;
+    completedUploads_ = 0;
+    lastReflectionSucceeded_ = true;
+    hasHiddenFormIds_ = false;
+    lastHiddenFormIds_.clear();
+} catch (const std::exception& e) {
+    OnShutdown();
+    spdlog::error("Renderer setup failed, keeping vanilla LOD: {}", e.what());
+}
+
+void NaniteRuntimeBackend::SetLoadedPlugins(std::vector<std::string> full, std::vector<std::string> light) {
+    fullPlugins_ = std::move(full);
+    lightPlugins_ = std::move(light);
+    spdlog::info("[Sources] Engine slots: {} full, {} light", fullPlugins_.size(), lightPlugins_.size());
+}
+
+std::optional<std::uint64_t> NaniteRuntimeBackend::VerifyCacheSources(
+    std::uint32_t id, const std::filesystem::path& dir, std::stop_token stop,
+    std::shared_ptr<const pipeline::ProfileSources>* outSources) const {
+    if (fullPlugins_.empty() && lightPlugins_.empty() && !std::filesystem::exists(dir / "world.ssrc") &&
+        !std::filesystem::exists(dir / "build.json"))
+        return {};
+    const auto start = std::chrono::steady_clock::now();
+    auto sources = std::make_shared<pipeline::ProfileSources>(pipeline::LoadProfileSources(dir / "world.ssrc"));
+    if (sources->world != id) throw std::runtime_error("world.ssrc targets a different world");
+    // Keep the virtual Data path intact for MO2. Resolving it to a physical
+    // directory can bypass higher-priority loose files in other enabled mods.
+    const auto data = dataDir_.parent_path().parent_path().parent_path();
+    try {
+        pipeline::CheckLiveSources(*sources, data, fullPlugins_, lightPlugins_, stop, Match());
+    } catch (const std::exception& e) {
+        if (stale_ && !stop.stop_requested()) stale_(e.what());
+        throw;
+    }
+    if (!stop.stop_requested())
+        spdlog::info("[Sources] {:08X} checked {} plugins, {} BSAs, {} virtual assets in {:.1f} ms", id,
+                     sources->plugins.size(), sources->archives.size(), sources->assets.size(),
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+    const auto order = sources->loadOrderHash;
+    if (outSources) *outSources = std::move(sources);
+    return order;
+}
+
+void NaniteRuntimeBackend::ReleaseExterior() {
+    resumedReady_ = false;
+    hasHiddenFormIds_ = false;
+    lastHiddenFormIds_.clear();
+    photoSources_.Reset();
+    sourceCatalog_.reset();
+    upload_.reset();
+    emittance_.reset();
+    atlasSlices_.clear();
+    if (!initialized_) return;
+    shadowBatcher_.SetDiffuseAtlas(nullptr);
+    renderer_.SetDiffuseAtlas(nullptr);
+    renderer_.SetNormalAtlas(nullptr);
+    renderer_.SetGlowAtlas(nullptr);
+    renderer_.ClearFxCatalog();
+    renderer_.ClearGrass();
+    renderer_.SetLandSurface({});
+    renderer_.SetTerrain({});
+    renderer_.ReleaseSceneBuffers();
+}
+
+void NaniteRuntimeBackend::OnWorldspaceChanged(std::uint32_t id, const std::string& editorId,
+                                               const Config& settings, WorldChange change) {
+    spdlog::info("Worldspace {:08X} {}", id, editorId);
+    const bool eligible = initialized_ && settings.enabled && upload_ && !renderer_.StreamingStats().diskReadErrors;
+    const bool suspend = change == WorldChange::EnterInterior && !id && eligible && mainPasses_ &&
+                         uploadedWorld_ == requestedWorld_ && upload_->Matches(requestedWorld_, upload_->season, settings);
+    const bool resume = change == WorldChange::ReturnFromInterior && !requestedWorld_ && id && eligible &&
+                        upload_->Matches(id, season_, settings);
+    // Invalidate temporal state even when prewarm is disabled. No queued
+    // result from the old activation can represent the new camera.
+    renderer_.InvalidateExternalHistory();
+    handoff_ = {};
+    firstPublicFrame_ = renderer_.NextFrameIndex();
+    imageTraceId_ = 0;
+    ready_.store(false);
+    resumedReady_ = false;
+    lastReflectionSucceeded_ = true;
+    hasHiddenFormIds_ = false;
+    lastHiddenFormIds_.clear();
+    uploadedWorld_ = 0;
+    parents_.reset();
+    emittance_.reset();
+    requestedWorld_ = id;
+    try {
+        if (suspend)
+            spdlog::info("[ExteriorCache] suspended {:08X} for interior", upload_->worldId);
+        else if (!resume)
+            ReleaseExterior();
+        StartLoad(id, settings, resume ? std::exchange(upload_, {}) : nullptr);
+    } catch (const std::exception& e) {
+        ReleaseExterior();
+        spdlog::error("Cannot start cache load for {:08X}: {}", id, e.what());
+    }
+}
+
+void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
+                                     std::shared_ptr<const ExteriorUpload> suspended) {
+    const auto generation = ++generation_;
+    {
+        std::scoped_lock lock(pendingLock_);
+        pending_.reset();
+        discardSuspended_ = false;
+    }
+    // Repeated doorways must not leak a handle per verification. Never
+    // join a running loader on the immediate-context thread.
+    std::erase_if(retired_, [](std::jthread& t) {
+        return !t.joinable() || WaitForSingleObject(t.native_handle(), 0) == WAIT_OBJECT_0;
+    });
+    if (loader_.joinable()) {
+        loader_.request_stop();
+        retired_.push_back(std::move(loader_));
+    }
+    if (!id || !initialized_)
+        return;
+    const auto dir = SeasonDirectory(id);
+    const bool resuming = bool(suspended);
+    auto load = [this, generation, id, dir, settings, season = season_, suspended = std::move(suspended)](std::stop_token stop)
+        -> std::unique_ptr<Dataset> {
+        const auto start = std::chrono::steady_clock::now();
+        const auto started = pipeline::ProfileTimestamp();
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(dir / "world.swld", ec) ||
+            !std::filesystem::is_regular_file(dir / "world.sman", ec) ||
+            !std::filesystem::is_regular_file(dir / "diffuse.satl", ec)) {
+            spdlog::info("No SkyrimNanite cache in {} - vanilla LOD stays active", dir.string());
+            return {};
+        }
+        auto dataset = std::make_unique<Dataset>(settings);
+        dataset->worldspaceFormId = id;
+        dataset->generation = generation;
+        std::error_code exists;
+        pipeline::SnanTextureAtlas diffuseSource, normalSource;
+        std::string error;
+        bool ok = false;
+        viewer::RealTamrielLoadOptions options;
+        options.runtimeWorldspace = id;
+        options.requireParentCoverage = true; // TrackEnableParents may be hot-reloaded after the scene is uploaded.
+        options.diskBackedGeometry = settings.diskBackedStreaming && settings.geometryPoolMB > 0;
+        std::shared_ptr<const pipeline::ProfileSources> loadedSources;
+        std::optional<std::uint64_t> checkedOrder;
+        if (suspended) {
+            // Fast path: check the top-level cache files first. If the bound manifests
+            // (world.ssrc/swld/sman/spar/smtl) are unchanged, reuse the cached ProfileSources
+            // table and verify all live sources + cooked .snan meshes in one parallel pass.
+            bool topMatches = false;
+            bool boundManifestsMatch = false;
+            if (suspended->sources && suspended->files.size() == ExteriorUpload::kTopFileCount + suspended->disk->files.size()) {
+                try {
+                    const auto topNow = ExteriorUpload::IdentifyTopFiles(dir);
+                    for (const auto& entry : topNow)
+                        if (entry.changed > started)
+                            throw std::runtime_error("Exterior cache changed during load: " + entry.path);
+                    topMatches = std::equal(topNow.begin(), topNow.end(), suspended->files.begin());
+                    // Bound indices in kRequiredTopFiles + kOptionalTopFiles:
+                    // 0=world.ssrc, 1=world.swld, 2=world.sman, 5=world.spar, 6=world.smtl.
+                    boundManifestsMatch = topNow[0] == suspended->files[0] && topNow[1] == suspended->files[1] &&
+                                          topNow[2] == suspended->files[2] && topNow[5] == suspended->files[5] &&
+                                          topNow[6] == suspended->files[6];
+                } catch (const std::runtime_error& e) {
+                    if (std::string_view(e.what()).starts_with("Exterior cache changed during load:"))
+                        throw;
+                    spdlog::warn("[ExteriorCache] reuse check fallback: {}", e.what());
+                }
+            }
+            if (boundManifestsMatch && topMatches) {
+                const auto data = dataDir_.parent_path().parent_path().parent_path();
+                const auto expectedMeshes = std::span(suspended->files).subspan(ExteriorUpload::kTopFileCount);
+                const bool meshesOk = pipeline::CheckLiveSourcesAndMeshes(
+                    *suspended->sources, data, fullPlugins_, lightPlugins_, suspended->disk->files,
+                    expectedMeshes, started, stop, Match());
+                if (stop.stop_requested()) return {};
+                const double verifyMs = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - start).count();
+                spdlog::info("[Sources] {:08X} checked {} plugins, {} BSAs, {} virtual assets + {} meshes in {:.1f} ms",
+                             id, suspended->sources->plugins.size(), suspended->sources->archives.size(),
+                             suspended->sources->assets.size(), suspended->disk->files.size(), verifyMs);
+                if (meshesOk) {
+                    dataset->upload = suspended;
+                    dataset->reuse = true;
+                    if (suspended->catalog)
+                        dataset->scene.parents = std::make_shared<const world::ParentCatalog>(*suspended->catalog);
+                    if (suspended->emittance)
+                        dataset->scene.emittance = suspended->emittance;
+                    dataset->loadMs = verifyMs;
+                    return dataset;
+                }
+                spdlog::info("[ExteriorCache] changed outputs for {:08X}, reloading", id);
+                dataset->restart = true;
+                return dataset;
+            }
+            // Fallback when manifests or optional sidecars changed: verify sources strictly,
+            // then force a clean cold reload if sources are valid.
+            checkedOrder = VerifyCacheSources(id, dir, stop);
+            if (stop.stop_requested()) return {};
+            if (!checkedOrder) throw std::runtime_error("Missing source table on exterior return");
+            if (*checkedOrder == suspended->order &&
+                suspended->files == ExteriorUpload::Snapshot(dir, *suspended->disk, stop, started, true)) {
+                dataset->upload = suspended;
+                dataset->reuse = true;
+                if (suspended->catalog)
+                    dataset->scene.parents = std::make_shared<const world::ParentCatalog>(*suspended->catalog);
+                if (suspended->emittance)
+                    dataset->scene.emittance = suspended->emittance;
+                dataset->loadMs = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - start).count();
+                return dataset;
+            }
+            if (stop.stop_requested()) return {};
+            spdlog::info("[ExteriorCache] changed outputs for {:08X}, reloading", id);
+            // Let the context thread release the suspended scene before allocating
+            // a replacement. Do not hold two complete exteriors even transiently.
+            dataset->restart = true;
+            return dataset;
+        }
+        checkedOrder = VerifyCacheSources(id, dir, stop, &loadedSources);
+        if (stop.stop_requested()) return {};
+        try {
+            ok = viewer::BuildRealTamrielScene(dir / "world.swld", dir / "world.sman", dir / "diffuse.satl",
+                                               dataset->scene, &diffuseSource, &error, options);
+            if (ok && checkedOrder && *checkedOrder != dataset->scene.loadOrderHash) {
+                ok = false;
+                error = "world.ssrc and world.swld load order mismatch";
+            }
+            if (ok && checkedOrder && dataset->scene.conditionalInstances && !dataset->scene.parents) {
+                ok = false;
+                error = "Incomplete enable-parent coverage in packaged cache, missing world.spar";
+            }
+        } catch (const std::exception& e) {
+            error = e.what();
+        }
+        if (stop.stop_requested()) return {};
+        // Read this small optional sidecar on the loader thread even when the
+        // setting is off, so hot reload never has to touch disk during a draw.
+        // Optional load failures keep their existing cold fallback, but
+        // should get another chance to load after the next interior.
+        bool complete = true;
+        const auto terrainFile = dir / "terrain.sthf";
+        if (ok && std::filesystem::exists(terrainFile, exists)) {
+            try {
+                dataset->terrain = world::LoadTerrain(terrainFile, id, dataset->scene.loadOrderHash);
+                spdlog::info("[Terrain] {:08X} {}x{} samples", id, dataset->terrain.width, dataset->terrain.height);
+            } catch (const std::exception& e) {
+                complete = false;
+                spdlog::warn("Ignoring optional terrain {}: {}", terrainFile.string(), e.what());
+            }
+        }
+        const auto mountainFile = dir / "mountains.sthf";
+        if (ok && !dataset->terrain.samples.empty() && std::filesystem::exists(mountainFile, exists)) {
+            try {
+                dataset->mountainCasters = world::LoadTerrainCasters(mountainFile, dataset->terrain, id, dataset->scene.loadOrderHash);
+                spdlog::info("[Terrain] {:08X} using verified mountain casters", id);
+            } catch (const std::exception& e) {
+                complete = false;
+                spdlog::warn("Ignoring optional mountain casters {}: {}", mountainFile.string(), e.what());
+            }
+        }
+        const auto normalFile = dir / "normal.satl";
+        if (ok && std::filesystem::exists(normalFile, exists)) {
+            try {
+                auto normals = pipeline::SnanTextureAtlas::Load(normalFile);
+                viewer::ResolveNormalAtlas(dataset->scene, normals);
+                normalSource = std::move(normals);
+            } catch (const std::exception& e) {
+                complete = false;
+                spdlog::warn("Ignoring optional normal atlas {}: {}", normalFile.string(), e.what());
+            }
+        }
+        if (ok && !viewer::HasCompleteLandscapeNormals(dataset->scene, normalSource)) {
+            error = "Landscape normal materials do not match the cache";
+            ok = false;
+        }
+        if (ok && !viewer::HasCompleteQuestNormals(dataset->scene, normalSource)) {
+            error = "Quest tree normal materials do not match the cache";
+            ok = false;
+        }
+        const auto grassFile = dir / "grass.sgrs";
+        if (ok && settings.enableDistantGrass && std::filesystem::exists(grassFile, exists)) {
+            std::string grassError;
+            if (LoadSgrsFile(grassFile, dataset->grass, &grassError)) {
+                dataset->grassSlices = viewer::ResolveGrassDiffuseSlices(dataset->grass, diffuseSource);
+                dataset->hasGrass = true;
+                const auto lodFile = dir / "grass.slod";
+                if (std::filesystem::exists(lodFile, exists)) {
+                    try {
+                        dataset->grassLod = pipeline::LoadGrassLod(lodFile, dataset->grass, diffuseSource, dataset->grassSlices);
+                    } catch (const std::exception& e) {
+                        complete = false;
+                        spdlog::warn("Ignoring optional grass LOD {}: {}", lodFile.string(), e.what());
+                    }
+                }
+            } else {
+                complete = false;
+                spdlog::warn("Distant grass {} not loaded: {}", grassFile.string(), grassError);
+            }
+        }
+        if (stop.stop_requested() || generation != generation_.load())
+            return {};
+        if (!ok) {
+            spdlog::error("Loading {} failed: {}", dir.string(), error);
+            return {};
+        }
+        if (settings.staticLights) {
+            try {
+                auto lights = pipeline::LoadStaticLights(dir / "world.slit", id, dataset->scene.loadOrderHash);
+                dataset->lamps = std::make_unique<viewer::LightGrid>(lights);
+                spdlog::info("[Surface] {} lamps, peak {} per bin", lights.size(), dataset->lamps->peak);
+            } catch (const std::exception& e) {
+                spdlog::warn("[Surface] no lamp lighting: {}", e.what());
+            }
+        }
+        if (settings.surfaceMasks) {
+            try {
+                dataset->masks = std::make_unique<viewer::SurfaceMasks>(normalSource);
+                spdlog::info("[Surface] {} BC4 mask slices, {:.2f} MiB", dataset->masks->slices,
+                             dataset->masks->pixels.size() / 1048576.);
+            } catch (const std::exception& e) {
+                spdlog::warn("[Surface] using mean highlight: {}", e.what());
+            }
+        }
+        dataset->normals = pipeline::AtlasUpload(std::move(normalSource));
+        if (stop.stop_requested()) return {};
+        dataset->atlas = viewer::PrepareDiffuseUpload(std::move(diffuseSource), dataset->scene, dataset->grassSlices, dataset->grassLod);
+        if (stop.stop_requested()) return {};
+        // Load the small set of unique exterior window glow maps (*_g.dds) from Data/ + BSAs so
+        // night emission follows exact author glow masks without requiring a cache re-cook.
+        try {
+            std::unordered_set<std::string> externalGlowPaths;
+            for (const auto& asset : dataset->scene.assets) {
+                for (const auto& m : asset.materials) {
+                    if ((m.flags & (kMaterialFlagExternalGlow | kMaterialFlagOwnEmit)) != 0u &&
+                        (m.flags & (kMaterialFlagAlphaTest | kMaterialFlagAlphaBlend)) == 0u &&
+                        m.emissiveMultiple > 0.0f && !m.maskOrGlowPath.empty()) {
+                        auto norm = world::NormalizeVirtualPath(m.maskOrGlowPath);
+                        if (!norm.empty()) externalGlowPaths.insert(std::move(norm));
+                    }
+                }
+            }
+            if (!externalGlowPaths.empty()) {
+                const auto glowStart = std::chrono::steady_clock::now();
+                const auto data = dataDir_.parent_path().parent_path().parent_path();
+                world::VirtualFileSystem vfs;
+                vfs.MountLooseRoot(data);
+                std::vector<std::string> modArchives;
+                std::unordered_set<std::string> modArchiveSet;
+                std::error_code glowEc;
+                if (loadedSources) {
+                    for (const auto& a : loadedSources->archives) {
+                        std::string lower = a.path;
+                        std::ranges::transform(lower, lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                        modArchiveSet.insert(std::move(lower));
+                        modArchives.push_back(a.path);
+                    }
+                } else if (std::filesystem::exists(dir / "world.ssrc", glowEc)) {
+                    const auto sources = pipeline::LoadProfileSources(dir / "world.ssrc");
+                    for (const auto& a : sources.archives) {
+                        std::string lower = a.path;
+                        std::ranges::transform(lower, lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                        modArchiveSet.insert(std::move(lower));
+                        modArchives.push_back(a.path);
+                    }
+                }
+                // Preserve the existing order, with mod BSAs winning over base textures.
+                std::vector<std::filesystem::path> archives;
+                for (int idx = 0; idx <= 8; ++idx) {
+                    const auto name = std::format("Skyrim - Textures{}.bsa", idx);
+                    std::string lower = name;
+                    std::ranges::transform(lower, lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                    if (!modArchiveSet.contains(lower)) archives.push_back(data / name);
+                }
+                for (const auto& name : modArchives) {
+                    const auto u8name = std::u8string(reinterpret_cast<const char8_t*>(name.data()), name.size());
+                    archives.push_back(data / std::filesystem::path(u8name));
+                }
+                // Try aliases in authored order, independently of which provider wins for each.
+                auto findGlow = [](const std::string& norm, auto&& visit) {
+                    if (visit(norm)) return true;
+                    if (!norm.starts_with("textures\\") && visit("textures\\" + norm)) return true;
+                    if (norm.ends_with(".dds.dds")) {
+                        const auto trimmed = norm.substr(0, norm.size() - 4);
+                        if (visit(trimmed)) return true;
+                        if (!trimmed.starts_with("textures\\") && visit("textures\\" + trimmed)) return true;
+                    }
+                    return false;
+                };
+                std::vector<std::string> requests;
+                for (const auto& path : externalGlowPaths)
+                    findGlow(path, [&](const auto& key) { requests.push_back(key); return false; });
+                vfs.MountOptionalFiles(archives, requests, stop);
+                if (stop.stop_requested()) return {};
+                std::unordered_map<std::string, std::uint32_t> sliceByPath;
+                std::vector<std::string> sortedPaths(externalGlowPaths.begin(), externalGlowPaths.end());
+                std::ranges::sort(sortedPaths);
+                for (const auto& p : sortedPaths) {
+                    if (stop.stop_requested()) return {};
+                    if (dataset->glowBlobs.size() >= 255u) break;
+                    std::vector<std::uint8_t> bytes;
+                    if (findGlow(p, [&](const auto& key) {
+                            world::SourceIdentity current;
+                            return vfs.ReadOrMatch(key, bytes, current, nullptr) == world::SourceRead::Read && !bytes.empty();
+                        })) {
+                        dataset->glowBlobs.push_back(std::move(bytes));
+                        sliceByPath.emplace(p, static_cast<std::uint32_t>(dataset->glowBlobs.size()));
+                    } else {
+                        spdlog::warn("[GlowAtlas] missing glow map '{}'", p);
+                    }
+                }
+                spdlog::info("[GlowAtlas] resolved {}/{} maps in {:.1f} ms", dataset->glowBlobs.size(),
+                             externalGlowPaths.size(),
+                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - glowStart).count());
+                dataset->scene.assetGlowSlices.resize(dataset->scene.assets.size());
+                for (std::size_t ai = 0; ai < dataset->scene.assets.size(); ++ai) {
+                    const auto& mats = dataset->scene.assets[ai].materials;
+                    auto& dst = dataset->scene.assetGlowSlices[ai];
+                    dst.assign(mats.size(), 0u);
+                    for (std::size_t mi = 0; mi < mats.size(); ++mi) {
+                        const auto& m = mats[mi];
+                        if ((m.flags & (kMaterialFlagAlphaTest | kMaterialFlagAlphaBlend)) != 0u ||
+                            m.emissiveMultiple <= 0.0f || m.maskOrGlowPath.empty())
+                            continue;
+                        if ((m.flags & (kMaterialFlagExternalGlow | kMaterialFlagOwnEmit | kMaterialFlagEmissive)) == 0u)
+                            continue;
+                        const auto norm = world::NormalizeVirtualPath(m.maskOrGlowPath);
+                        if (const auto it = sliceByPath.find(norm); it != sliceByPath.end()) {
+                            dst[mi] = it->second;
+                            ++dataset->glowMappedMaterials;
+                        }
+                    }
+                }
+            }
+        } catch (const std::exception& e) {
+            dataset->glowBlobs.clear();
+            dataset->scene.assetGlowSlices.clear();
+            spdlog::warn("[GlowAtlas] unavailable: {}", e.what());
+        }
+        if (stop.stop_requested()) return {};
+        if (complete && checkedOrder && dataset->scene.diskStore) {
+            auto upload = std::make_shared<ExteriorUpload>(dataset->settings);
+            upload->worldId = id;
+            upload->season = season;
+            upload->dir = dir;
+            upload->order = *checkedOrder;
+            upload->disk = dataset->scene.diskStore;
+            upload->catalog = dataset->scene.parents;
+            upload->emittance = dataset->scene.emittance;
+            upload->sources = std::move(loadedSources);
+            upload->files = ExteriorUpload::Snapshot(dir, *upload->disk, stop, started);
+            if (stop.stop_requested()) return {};
+            if (!upload->files.empty()) dataset->upload = std::move(upload);
+        }
+        if (const auto count = dataset->scene.conditionalInstances) {
+            if (dataset->scene.parents)
+                spdlog::info("[ParentCoverage] world={:08X} ordinaryLinks={} catalog={} tracking={}", id, count,
+                             dataset->scene.parents->parents.size(), settings.trackEnableParents);
+            else
+                spdlog::warn("[ParentCoverage] world={:08X} ordinaryLinks={} no world.spar, legacy untracked visibility",
+                             id, count);
+        }
+        if (dataset->scene.emittance && !dataset->scene.emittance->sources.empty())
+            spdlog::info("[Emittance] world={:08X} sources={} placements={}", id,
+                         dataset->scene.emittance->sources.size(), dataset->scene.emittance->assignments.size());
+        dataset->loadMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        const auto [privateMB, workingSetMB] = ProcessMemoryMB();
+        spdlog::info("Loaded {:08X}: {} placements, {} meshes, {} atlas slices, {} grass instances in {:.0f} ms; "
+                     "geometry {:.1f} MB in RAM, {:.1f} MB left on disk ({}), alpha-blend FX filter removed {} "
+                     "submeshes ({} meshes); process RAM {:.0f} MB private / {:.0f} MB working set",
+                     id, dataset->scene.instances.size(), dataset->scene.assets.size(), dataset->atlas.Paths().size(),
+                     dataset->grass.instances.size(), dataset->loadMs,
+                     static_cast<double>(dataset->scene.residentGeometryBytes) / 1048576.0,
+                     static_cast<double>(dataset->scene.onDiskGeometryBytes) / 1048576.0,
+                     dataset->scene.diskStore ? "disk-backed streaming" : "in-RAM", dataset->scene.fxFilteredSubmeshes,
+                     dataset->scene.fxFilteredMeshes, privateMB, workingSetMB);
+        return dataset;
+    };
+    // Initial data for a device-only streaming upload includes the unused pool tail.
+    // Keep very large custom budgets on the partial UpdateSubresource path.
+    auto target = !resuming && settings.backgroundUpload && settings.geometryPoolMB <= 512
+                      ? renderer_.NewUploadTarget() : nullptr;
+    loader_ = std::jthread([this, load = std::move(load), id, generation, resuming, dir,
+                            target = std::move(target)](std::stop_token stop) mutable {
+        std::scoped_lock serial(loadLock_);
+        if (stop.stop_requested() || generation != generation_.load()) return;
+        std::unique_ptr<Dataset> dataset;
+        try {
+            dataset = load(stop);
+            if (dataset && dataset->settings.land && !dataset->reuse && !dataset->restart && !stop.stop_requested()) {
+                // No immediate-context calls here. On a driver without concurrent
+                // creates, use the original ground instead of blocking activation.
+                if (target) {
+                    try {
+                        dataset->land = viewer::LandPass::Load(target->Device(), dataDir_ / "Shaders", dir, id,
+                                                               dataset->scene.loadOrderHash);
+                        spdlog::info("[Land] {:08X} loaded={}", id, bool(dataset->land));
+                    } catch (const std::exception& e) {
+                        spdlog::warn("[Land] {:08X} retaining native terrain: {}", id, e.what());
+                    }
+                } else {
+                    spdlog::warn("[Land] {:08X} needs background upload, retaining native terrain", id);
+                }
+            }
+            if (target && dataset && !stop.stop_requested()) {
+                dataset->staged = std::move(target);
+                if (!dataset->Prepare(*dataset->staged, stop)) dataset.reset();
+            }
+        } catch (const std::exception& e) {
+            dataset.reset();
+            spdlog::error("Loading {:08X} failed, keeping vanilla LOD: {}", id, e.what());
+        }
+        std::scoped_lock lock(pendingLock_);
+        if (!stop.stop_requested() && generation == generation_.load()) {
+            discardSuspended_ = resuming && !dataset;
+            pending_ = std::move(dataset);
+        }
+    });
+}
+
+void NaniteRuntimeBackend::StopLoaders() {
+    ++generation_;
+    if (loader_.joinable()) {
+        loader_.request_stop();
+        loader_.join();
+    }
+    for (auto& t : retired_)
+        if (t.joinable())
+            t.join();
+    retired_.clear();
+    std::scoped_lock lock(pendingLock_);
+    pending_.reset();
+    discardSuspended_ = false;
+}
+
+bool NaniteRuntimeBackend::Dataset::Prepare(viewer::D3D11NaniteRenderer& target, std::stop_token stop) {
+    // Shared by the device-only worker and the render-thread compatibility path.
+    // No live renderer, shadow state or borrowed context is touched by the worker.
+    const auto start = std::chrono::steady_clock::now();
+    if (!settings.pool && !atlas.Paths().empty()) {
+        try {
+            sourceCatalog = std::make_shared<viewer::PhotoCatalog>();
+            sourceCatalog->Add(atlas, false);
+            sourceCatalog->Add(normals, true);
+        } catch (const std::exception& e) {
+            sourceCatalog.reset();
+            spdlog::warn("[PhotoDDS] Catalog unavailable: {}", e.what());
+        }
+    }
+    // Release atlas bytes as each upload completes so they never overlap
+    // with the large temporary vectors used to build the geometry pool.
+    spdlog::info("Distant materials: {} normal slices, {} mapped materials, {} directional snow placements",
+                 normals.Paths().size(), scene.normalMaterials, scene.snowInstances);
+    spdlog::info("[Atlas] BC1 savings {:.2f} MiB diffuse, {:.2f} MiB normals. Diffuse remap={}",
+                 atlas.BytesSaved() / 1048576.0, normals.BytesSaved() / 1048576.0, atlas.Remapped());
+    spdlog::info("[Atlas] texture payload MiB diffuse={:.2f} normals={:.2f}",
+                 atlas.TexelBytes() / 1048576.0, normals.TexelBytes() / 1048576.0);
+    // The photo mode catalog expects full-size arrays.
+    const bool half = settings.pool && (settings.half == Config::HalfTextures::Always ||
+        (settings.half == Config::HalfTextures::SmallCards && SmallCard(target.Device())));
+    if (half) spdlog::info("[Atlas] uploading half-size textures, a quarter of that memory");
+    if (lamps) {
+        try { lampView = lamps->Upload(target.Device()); }
+        catch (const std::exception& e) { spdlog::warn("[Surface] no lamp lighting: {}", e.what()); }
+        lamps.reset();
+    }
+    if (masks) {
+        try { maskViews = masks->Upload(target.Device()); }
+        catch (const std::exception& e) { spdlog::warn("[Surface] using mean highlight: {}", e.what()); }
+        masks.reset();
+    }
+    if (!normals.Paths().empty()) {
+        try {
+            normalViews = normals.Upload(target.Device(), half);
+        } catch (const std::exception& e) {
+            if (scene.parents && !scene.parents->questTrees.empty()) {
+                spdlog::error("Quest tree normal atlas upload failed, keeping vanilla LOD: {}", e.what());
+                return false;
+            }
+            upload.reset();
+            spdlog::warn("Normal atlas upload failed ({}), using geometric normals", e.what());
+        }
+    }
+    normals = {};
+    const auto normalsDone = std::chrono::steady_clock::now();
+    if (stop.stop_requested()) return false;
+    if (!atlas.Paths().empty()) {
+        try {
+            diffuseViews = atlas.Upload(target.Device(), half);
+            atlasSlices.reserve(atlas.Paths().size());
+            for (std::size_t i = 0; i < atlas.Paths().size(); ++i) {
+                // Shadow registration can encounter an alpha-tested native mesh
+                // that shares a diffuse map with an opaque distant mesh.
+                if (atlas.DroppedAlpha(static_cast<std::uint32_t>(i))) continue;
+                std::string key = atlas.Paths()[i];
+                for (char& ch : key) {
+                    if (ch == '/') ch = '\\';
+                    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                }
+                atlasSlices.emplace(std::move(key), atlas.DeviceSlice(static_cast<std::uint32_t>(i)));
+            }
+        } catch (const std::exception& e) {
+            spdlog::error("Diffuse atlas upload failed, keeping vanilla LOD: {}", e.what());
+            return false;
+        }
+    }
+    atlas = {};
+    const auto diffuseDone = std::chrono::steady_clock::now();
+    if (stop.stop_requested()) return false;
+    target.SetGeometryStreamingMB(settings.pool, settings.budget);
+    std::string error;
+    // The scene helper also uploads FX when it has a context. Reserve the
+    // catalog for activation so the synchronous path doesn't upload it twice.
+    auto fx = std::move(scene.fx);
+    if (!viewer::UploadSceneMove(target, scene, &error)) {
+        spdlog::error("GPU upload of {:08X} failed: {}", worldspaceFormId, error);
+        return false;
+    }
+    target.ReleaseSceneSourceData();
+    const auto geometryDone = std::chrono::steady_clock::now();
+    if (stop.stop_requested()) return false;
+    target.ClearGrass();
+    if (hasGrass) {
+        if (target.UploadGrassCache(std::move(grass), grassSlices, &error, &grassLod)) {
+            const auto& gi = target.GrassInfo();
+            spdlog::info("Distant grass on GPU: {} meshes ({} with LOD), {} cells, {} instances ({:.1f} MB CPU)",
+                         gi.meshCount, gi.lodMeshes, gi.cellCount, gi.instanceCount, gi.cpuMB);
+        } else {
+            upload.reset();
+            spdlog::warn("Distant grass upload failed: {}", error);
+        }
+    }
+    const auto grassDone = std::chrono::steady_clock::now();
+    if (stop.stop_requested()) return false;
+    // Release large CPU inputs on the same thread that consumed them. Only
+    // small control data and the terrain worker inputs are needed for activation.
+    auto parents = std::move(scene.parents);
+    auto emittance = std::move(scene.emittance);
+    scene = {};
+    scene.parents = std::move(parents);
+    scene.emittance = std::move(emittance);
+    scene.fx = std::move(fx);
+    grassLod = {};
+    const auto ms = [](auto begin, auto end) { return std::chrono::duration<double, std::milli>(end - begin).count(); };
+    spdlog::info("[ExteriorUpload] thread={} geometryMs={:.2f} grassMs={:.2f} normalsMs={:.2f} diffuseMs={:.2f} releaseMs={:.2f}",
+                 staged ? "loader" : "render", ms(diffuseDone, geometryDone), ms(geometryDone, grassDone),
+                 ms(start, normalsDone), ms(normalsDone, diffuseDone), ms(grassDone, std::chrono::steady_clock::now()));
+    return !stop.stop_requested();
+}
+
+void NaniteRuntimeBackend::UploadPendingDataset(const Config& settings) {
+    std::unique_ptr<Dataset> dataset;
+    {
+        std::unique_lock lock(pendingLock_, std::try_to_lock);
+        if (!lock || (!pending_ && !discardSuspended_))
+            return;
+        discardSuspended_ = false;
+        dataset = std::move(pending_);
+    }
+    if (!dataset) {
+        ReleaseExterior();
+        return;
+    }
+    if (dataset->generation != generation_.load() || dataset->worldspaceFormId != requestedWorld_)
+        return;
+    const auto start = std::chrono::steady_clock::now();
+    ready_.store(false);
+    // A hot reload or a changed cache can invalidate work while the loader is busy.
+    if (dataset->restart || dataset->settings != UploadSettings(settings)) {
+        dataset.reset();
+        ReleaseExterior();
+        StartLoad(requestedWorld_, settings);
+        return;
+    }
+    if (dataset->reuse) {
+        // A settings reload can race verification. The upload is still
+        // private at this point. Never draw with a differently sized pool.
+        if (!dataset->upload->Matches(requestedWorld_, season_, settings) ||
+            (dataset->scene.parents && !renderer_.SetConditionVisibilityMask(
+                viewer::InitialParentMask(*dataset->scene.parents, settings.trackEnableParents)))) {
+            ReleaseExterior();
+            StartLoad(requestedWorld_, settings);
+            return;
+        }
+        renderer_.SetCellVisibilityMask(ActiveCellMask{}.cellVisibleBitmask);
+        renderer_.SetHiddenFormIds({});
+        lastHiddenFormIds_.clear();
+        hasHiddenFormIds_ = true;
+        renderer_.InvalidateHiZHistory();
+        mainPasses_ = reflectionPasses_ = 0;
+        gpuStatsLogged_ = terrainActive_ = false;
+        uploadedWorld_ = dataset->worldspaceFormId;
+        parents_ = std::move(dataset->scene.parents);
+        emittance_ = std::move(dataset->scene.emittance);
+        upload_ = std::move(dataset->upload);
+        if (!settings.UsesPrewarm()) {
+            ready_.store(true);
+            resumedReady_ = true;
+        }
+        spdlog::info("[ExteriorCache] resumed {:08X} checkedFiles={} verificationMs={:.1f} activationMs={:.3f} "
+                     "geometryUpload=0", uploadedWorld_, upload_->files.size(), dataset->loadMs,
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+        return;
+    }
+    const bool staged = bool(dataset->staged);
+    if (staged ? !renderer_.AdoptUpload(*dataset->staged) : !dataset->Prepare(renderer_)) {
+        spdlog::error("Unable to activate {:08X}, keeping vanilla LOD", requestedWorld_);
+        ReleaseExterior();
+        return;
+    }
+    renderer_.SetNormalAtlas(dataset->normalViews[0].Get(), dataset->normalViews[1].Get());
+    renderer_.SetSurfaceLighting(dataset->lampView.Get(), dataset->maskViews[0].Get(), dataset->maskViews[1].Get());
+    renderer_.SetLandSurface(std::move(dataset->land));
+    renderer_.SetDiffuseAtlas(dataset->diffuseViews[0].Get(), dataset->diffuseViews[1].Get());
+    if (!dataset->glowBlobs.empty()) {
+        std::string glowErr;
+        const auto glowStart = std::chrono::steady_clock::now();
+        if (renderer_.UploadGlowAtlas(dataset->glowBlobs, &glowErr)) {
+            spdlog::info("[GlowAtlas] uploaded {} window glow maps ({} materials) in {:.1f} ms",
+                         dataset->glowBlobs.size(), dataset->glowMappedMaterials,
+                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - glowStart).count());
+        } else {
+            spdlog::warn("[GlowAtlas] upload failed: {}", glowErr);
+            dataset->upload.reset();
+        }
+    } else {
+        renderer_.SetGlowAtlas(nullptr);
+    }
+    if (dataset->scene.fx && !dataset->scene.fx->instances.empty()) {
+        std::string fxErr;
+        const auto fxStart = std::chrono::steady_clock::now();
+        if (renderer_.UploadFxCatalog(dataset->scene.fx.get(), dataset->scene.parents.get(), &fxErr)) {
+            spdlog::info("[DistantFX] uploaded {} assets ({} instances, {} textures) in {:.1f} ms",
+                         dataset->scene.fx->assets.size(), dataset->scene.fx->instances.size(),
+                         dataset->scene.fx->textures.size(),
+                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - fxStart).count());
+        } else {
+            spdlog::warn("[DistantFX] upload failed: {}", fxErr);
+            dataset->upload.reset();
+            renderer_.ClearFxCatalog();
+        }
+    } else {
+        renderer_.ClearFxCatalog();
+    }
+    shadowBatcher_.SetDiffuseAtlas(dataset->diffuseViews[0].Get(), dataset->diffuseViews[1].Get());
+    atlasSlices_ = std::move(dataset->atlasSlices);
+    photoSources_.Reset();
+    sourceCatalog_ = std::move(dataset->sourceCatalog);
+    terrainActive_ = false;
+    if (!renderer_.SetTerrain(std::move(dataset->terrain), false, std::move(dataset->mountainCasters))) {
+        dataset->upload.reset();
+        spdlog::warn("[Terrain] Could not initialize shadow worker for {:08X}", dataset->worldspaceFormId);
+    }
+    renderer_.InvalidateHiZHistory();
+    hasHiddenFormIds_ = false;
+    lastHiddenFormIds_.clear();
+    mainPasses_ = reflectionPasses_ = 0;
+    gpuStatsLogged_ = grassFallbackLogged_ = false;
+    uploadedWorld_ = dataset->worldspaceFormId;
+    parents_ = std::move(dataset->scene.parents);
+    emittance_ = std::move(dataset->scene.emittance);
+    ++completedUploads_;
+    if (dataset->upload && dataset->upload->Matches(uploadedWorld_, season_, settings))
+        upload_ = std::move(dataset->upload);
+    const auto& s = renderer_.Summary();
+    spdlog::info("[WorkBuffers] MiB visibleTriangles={:.1f} candidates={:.1f} clusterScratch={:.1f} indexed={} windows={} capacity={}",
+                 s.visibleTriangleBytes / 1048576.0, s.candidateBytes / 1048576.0, s.clusterScratchBytes / 1048576.0,
+                 renderer_.IndexedObjects(), renderer_.CompactWorkBuffers() ? 2 : 1, renderer_.VisibleTriangleCapacity());
+    spdlog::info("Dataset {:08X} on GPU: {} instances, {} clusters, {} buckets, {:.1f} MB",
+                 uploadedWorld_, s.instanceCount, s.clusterCount, s.bucketCount,
+                 static_cast<double>(s.gpuBytes) / 1048576.0);
+    const auto& gs = renderer_.StreamingStats();
+    dataset.reset();
+    spdlog::info("[ExteriorCache] activated {:08X} backgroundUpload={} activationMs={:.3f}", uploadedWorld_,
+                 staged, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+    const auto [privateMB, workingSetMB] = ProcessMemoryMB();
+    if (gs.enabled)
+        spdlog::info("Geometry streaming ON ({}): {:.1f} MB geometry VRAM (static would be {:.1f} MB) = pinned roots {:.1f} "
+                     "MB ({}/{} groups) + {:.1f} MB LRU pool ({} slots of {} verts + {} tris), upload budget {} MB/frame, CPU "
+                     "backing store {:.1f} MB; process RAM {:.0f} MB private / {:.0f} MB working set",
+                     gs.diskBacked ? "disk-backed: non-root groups read from .snan by a background thread" : "in-RAM backing store",
+                     static_cast<double>(s.geometryBytes) / 1048576.0, static_cast<double>(s.staticGeometryBytes) / 1048576.0,
+                     gs.pinnedMB, gs.pinnedRootGroups, gs.totalGroups, gs.poolBudgetMB, gs.poolSlotsTotal, gs.slotVertices,
+                     gs.slotTriangles, settings.streamBudgetMBPerFrame, gs.cpuBackingStoreMB, privateMB, workingSetMB);
+    else
+        spdlog::info("Geometry streaming OFF (GeometryPoolMB=0): {:.1f} MB static geometry VRAM",
+                     static_cast<double>(s.geometryBytes) / 1048576.0);
+}
+
+bool NaniteRuntimeBackend::BeginDistantFrame(std::uint64_t frame, std::uint32_t world, const Config& settings,
+                                             const BenchmarkPose& camera, bool drewMain) {
+    if (!initialized_ || world != requestedWorld_) world = 0;
+    const bool uploaded = world && uploadedWorld_ == world;
+    const auto previous = handoff_.mode;
+    const bool reset = handoff_.Begin(frame, world, settings, camera, drewMain && uploaded && IsDatasetReady(),
+                                      uploaded && renderer_.PrewarmReady());
+    if (reset) renderer_.ResetPrewarm();
+    if (!handoff_.Visible()) ready_.store(false);
+    const bool warming = handoff_.mode == DistantHandoff::Mode::Warming;
+    if (previous != handoff_.mode) {
+        if (warming) {
+            privateStart_ = frame;
+            privatePasses_ = 0;
+        }
+        spdlog::info("[Prewarm] frame={} world={:08X} state={} privatePasses={}", frame, world,
+                     warming ? "private" : handoff_.Visible() ? "visible" : "inactive", privatePasses_);
+    } else if (warming && frame > privateStart_ && (frame - privateStart_) % 600 == 0) {
+        // A timeout is diagnostic only. Keep native LOD until convergence.
+        const auto& s = renderer_.StreamingStats();
+        spdlog::warn("[Prewarm] frame={} world={:08X} state=timeout privatePasses={} uploaded={} pending={} "
+                     "inFlight={} errors={} dropped={} blocked={}", frame, world, privatePasses_, uploaded,
+                     s.pendingRequests, s.diskReadsInFlight, s.diskReadErrors, s.feedbackDropped, s.poolBlockedThisFrame);
+    }
+    return handoff_.Visible();
+}
+
+void NaniteRuntimeBackend::Render(const SkyrimFrameSnapshot& frame, bool reflection) try {
+    if (reflection)
+        lastReflectionSucceeded_ = false;
+    if (!initialized_ || !frame.worldspaceFormId || requestedWorld_ != frame.worldspaceFormId)
+        return;
+    if (!reflection && shaderReloadPending_.exchange(false, std::memory_order_acq_rel)) {
+        std::string err;
+        if (renderer_.ReloadShaders(&err)) {
+            photoSources_.Reset();
+            spdlog::info("[ShaderReload] frame={} Recompiled shaders from disk", frame.frameNumber);
+        } else {
+            spdlog::warn("[ShaderReload] frame={} Failed (keeping previous shaders): {}", frame.frameNumber, err);
+        }
+    }
+    const bool gated = frame.settings.UsesPrewarm();
+    if (gated && !handoff_.Matches(frame.frameNumber, frame.worldspaceFormId))
+        return;
+    const bool privatePass = gated && !handoff_.Visible();
+    UploadPendingDataset(frame.settings);
+    renderer_.SetDistantGrass(frame.settings.enableDistantGrass, frame.settings.grassMaxDistance,
+                              frame.parentLod ? 0.f : frame.settings.nativeGrassLimit, frame.settings.grassFullDistance);
+    renderer_.SetGrassLod(frame.settings.enableGrassLod);
+    renderer_.SetMaterialDetail(frame.settings.enableDistantNormals, frame.settings.enableDirectionalSnow,
+                                frame.settings.opaqueDetail, frame.settings.directionalSnowStrength,
+                                frame.settings.treeCanopyFadeDistance);
+    if (uploadedWorld_ != frame.worldspaceFormId)
+        return;
+    // A reflection may finish the upload, but it draws directly to a borrowed
+    // target. Only one validated main callback may advance private feedback.
+    if (privatePass && (reflection || handoff_.warmed))
+        return;
+    auto params = MakeRenderParams(frame, reflection);
+    if (emittance_ && !emittance_->sources.empty() && frame.settings.debugMode == 0) {
+        emittancePalette_.fill(DirectX::XMFLOAT4{0.0f, 0.0f, 0.0f, 0.0f});
+        // Slot 0 stays black when world.semi is active (retail rule: External_Emittance with no XEMI stays unlit).
+        const float scale = 1.90f * std::clamp(frame.windowGlowScale, 0.0f, 2.0f);
+        const std::size_t n = std::min<std::size_t>(emittance_->sources.size(), 255u);
+        for (std::size_t i = 0; i < n; ++i) {
+            const auto rgb = world::EvaluateEmittanceLinearRgb(emittance_->sources[i], frame.gameHour);
+            emittancePalette_[i + 1] = {rgb[0] * scale, rgb[1] * scale, rgb[2] * scale, 0.0f};
+        }
+        params.emittancePalette = &emittancePalette_;
+    }
+    if (frame.settings.benchmarkRun != 0 || frame.settings.captureFrame != 0) {
+        // Freeze rigid cyclic animations at t=0 during fixed benchmark windows and photo captures.
+        params.animationTimeSeconds = 0.0f;
+        hasAnimClock_ = false;
+    } else {
+        if (!reflection) {
+            const auto now = std::chrono::steady_clock::now();
+            if (hasAnimClock_) {
+                const float dt = std::chrono::duration<float>(now - lastAnimClock_).count();
+                animTimeSeconds_ += std::clamp(dt, 0.0f, 0.1f);
+            }
+            lastAnimClock_ = now;
+            hasAnimClock_ = true;
+        }
+        params.animationTimeSeconds = animTimeSeconds_;
+    }
+    // The last engine matrix may refer to the loading camera or an
+    // interior. The first public exterior draw must have zero motion.
+    if (!reflection && !mainPasses_) {
+        params.prevViewProj = params.prevViewProjUnjittered = params.viewProjUnjittered;
+        params.prevPosAdjust = params.posAdjust;
+    }
+    const auto trace = frame.settings.ImageTrace();
+    const bool reference = trace == ImageTraceMode::Reference;
+    if (!privatePass && !reflection && frame.settings.captureFrame != lastCapture_ && (reference || IsDatasetReady())) {
+        lastCapture_ = frame.settings.captureFrame;
+        if (lastCapture_ && !captureDir_.empty()) {
+            try {
+                const auto file = std::format("SkyrimNanite-View-{}-{}-{}.snview", GetCurrentProcessId(),
+                                              GetTickCount64(), lastCapture_);
+                viewer::CaptureReplay(captureDir_ / file, *frame.context, params, frame.worldspaceFormId,
+                                      frame.settings.grassMaxDistance);
+                spdlog::info("[Capture] id={} frame={} file={}", lastCapture_, frame.frameNumber, file);
+                if (frame.settings.captureSceneColor) {
+                    auto color = captureDir_ / file;
+                    color.replace_extension(".rgba16f");
+                    viewer::CaptureSceneColor(color, *frame.context, params);
+                    spdlog::info("[Capture] id={} scene={}", lastCapture_, color.filename().string());
+                    if (trace != ImageTraceMode::Off)
+                        imageTraceId_ = lastCapture_;
+                }
+            } catch (const std::exception& e) {
+                spdlog::warn("[Capture] id={} failed: {}", lastCapture_, e.what());
+            }
+        }
+    }
+    // Leave both the main view and reflections entirely with the game for
+    // this explicit observation. The replay captured above is pre-composite.
+    if (reference)
+        return;
+    const bool compare = !reflection && !privatePass && !photo::Locked(frame.settings) && IsDatasetReady();
+    params.fullGeometry &= compare && renderer_.FullGeometryBatches() && params.distantRenderScale == 1.f;
+    params.finerNeedles &= compare;
+    if (!reflection && !privatePass && (params.fullGeometry || photoSources_.Status().state != photo::TextureState::Off)) {
+        photoSources_.BeforeDraw(params, frame.context, frame.sourceTextures && compare, dataDir_ / "Shaders",
+                                 renderer_.ConditionVisibilityMask());
+    }
+    // A recording is optional. A full disk or a failed readback must never
+    // trip the outer render failure path or disable the distant world.
+    std::optional<photo::SpotCapture> spot;
+    if (compare && frame.recordSpot && frame.sourceTextures &&
+        (!params.photoTextures || !params.photoTextures->lookup)) {
+        frame.recordSpot->Set(false, "Source textures not ready. Hold the camera still.");
+    } else if (compare && frame.recordSpot) {
+        try {
+            spot.emplace().Begin(captureDir_, frame, params, params.fullGeometry, params.finerNeedles,
+                                 parents_.get(), renderer_.ConditionVisibilityMask());
+        } catch (const std::exception& e) {
+            spot.reset();
+            frame.recordSpot->Set(false, e.what());
+            spdlog::warn("[Photo] Input capture failed: {}", e.what());
+        }
+    }
+    if (!hasHiddenFormIds_ || !std::ranges::equal(lastHiddenFormIds_, frame.hiddenFormIds)) {
+        renderer_.SetHiddenFormIds(frame.hiddenFormIds);
+        lastHiddenFormIds_.assign(frame.hiddenFormIds.begin(), frame.hiddenFormIds.end());
+        hasHiddenFormIds_ = true;
+    }
+    const bool tracing = !reflection && frameHitch.Active();
+    const auto before = privatePass || tracing ? renderer_.NextFrameIndex() : 0;
+    const auto grassBefore = tracing ? renderer_.GrassInfo().windowUpdates : 0;
+    const float det = DirectX::XMVectorGetX(DirectX::XMMatrixDeterminant(DirectX::XMLoadFloat4x4(&frame.viewProjMat)));
+    if ((!reflection && !frame.mainDSV) || !std::isfinite(det) || det == 0.0f ||
+        !std::isfinite(frame.viewport.Width) || !std::isfinite(frame.viewport.Height) ||
+        !(privatePass ? renderer_.PrewarmExternalView(params) : renderer_.RenderIntoExternalTargets(params))) {
+        if (!reflection) {
+            ready_.store(false);
+            resumedReady_ = false;
+        }
+        if (failedPasses_++ % 600 == 0)
+            spdlog::warn("{} pass skipped #{}: unusable targets (main={} pass={} rt={}x{} viewport=({}, {}, {}x{}) "
+                         "boundViewports={} synthesized={} zNear={})",
+                         reflection ? "Reflection" : "Main", failedPasses_, static_cast<const void*>(frame.mainRTV),
+                         static_cast<const void*>(frame.passRTV), frame.rtWidth, frame.rtHeight,
+                         frame.viewport.TopLeftX, frame.viewport.TopLeftY, frame.viewport.Width,
+                         frame.viewport.Height, frame.boundViewportCount, frame.viewportSynthesized, params.zNear);
+        return;
+    }
+    if (static float bias{}; std::exchange(bias, renderer_.UpscalerMipBias()) != renderer_.UpscalerMipBias())
+        spdlog::info("Distant rock and walls use the upscaler's mip bias {}", renderer_.UpscalerMipBias());
+    if (reflection)
+        lastReflectionSucceeded_ = true;
+    // Only use same-pass CPU metadata. Private warmup can return successfully
+    // without drawing, in which case the previous pass's numbers are stale.
+    if (tracing && renderer_.NextFrameIndex() != before) {
+        const auto& gi = renderer_.GrassInfo();
+        frameHitch.NoteGrass(grassBefore, gi.windowUpdates, gi.lastWindowUpdateMs);
+        const auto& gs = renderer_.StreamingStats();
+        if (gs.enabled)
+            frameHitch.NoteStreaming(gs.cpuMsThisFrame, gs.cpuWaitMsThisFrame, gs.streamedInThisFrame,
+                                     gs.pendingRequests, gs.poolBlockedThisFrame);
+    }
+    // Readbacks are asynchronous. A completed main failure can surface in
+    // a later main or reflection callback. Revoke suppression for the next
+    // traversal and keep native LOD until a new exterior activation.
+    if (const auto& rejected = renderer_.RejectedMainFrame()) {
+        // A lost device also makes the counters unreadable. Name it, so the
+        // log does not read like a bad frame of ours.
+        if (const HRESULT lost = frame.device ? frame.device->GetDeviceRemovedReason() : S_OK; FAILED(lost))
+            throw std::runtime_error(std::format("the graphics device was lost (0x{:08X}) by main frame {}",
+                                                 static_cast<unsigned>(lost), rejected->frameIndex));
+        throw std::runtime_error(std::format("main frame {} rejected (valid={} overflow=0x{:X} requestedTriangles={})",
+                                             rejected->frameIndex, rejected->valid, rejected->OverflowFlags(),
+                                             rejected->VisibleTriangles()));
+    }
+    if (privatePass) {
+        handoff_.warmed = true;
+        firstPublicFrame_ = renderer_.NextFrameIndex();
+        if (firstPublicFrame_ != before) ++privatePasses_;
+        gpuStatsLogged_ = false;
+        return;
+    }
+    if (!reflection) {
+        ready_.store(true);
+        resumedReady_ = false;
+        if (params.photoTextures && params.photoTextures->survey)
+            photoSources_.AfterDraw(params, frame.context, sourceCatalog_, dataDir_,
+                                    upload_ ? upload_->dir : WorldDirectory(uploadedWorld_),
+                                    uploadedWorld_, fullPlugins_, lightPlugins_);
+        if (spot) {
+            try {
+                spot->Finish(frame, params);
+                const auto name = spot->Name();
+                frame.recordSpot->Set(true, name.c_str());
+                spdlog::info("[Photo] spot={} frame={} full={} finer={} batches={} camera=({:.1f},{:.1f},{:.1f}) sourceDDS={}",
+                             name, frame.frameNumber, params.fullGeometry, params.finerNeedles,
+                             params.fullGeometry ? renderer_.FullGeometryBatches() : 0,
+                             params.cameraWorldPos.x, params.cameraWorldPos.y, params.cameraWorldPos.z,
+                             bool(params.photoTextures && params.photoTextures->lookup));
+            } catch (const std::exception& e) {
+                frame.recordSpot->Set(false, e.what());
+                spdlog::warn("[Photo] Output capture failed: {}", e.what());
+            }
+        }
+        const auto& gi = renderer_.GrassInfo();
+        if (!grassFallbackLogged_ && gi.cardOrder == viewer::GrassCardOrder::Append) {
+            grassFallbackLogged_ = true;
+            spdlog::warn("Distant grass: window exceeds ordered card capacity, using append order "
+                         "({} cells, {} instances)", gi.windowCells, gi.windowInstances);
+        }
+    }
+    const auto count = reflection ? ++reflectionPasses_ : ++mainPasses_;
+    if (count == 1 || count == 600) // pass 600 = settled gameplay frame (pass 1 can be the fade-in)
+        LogFrameDiagnostic(frame, params, reflection);
+    const auto& t = renderer_.LatestTimings();
+    const auto& st = renderer_.LatestStats();
+    if (!reflection && params.smoothCellHandoff) {
+        if (const auto sample = renderer_.CellFadeResult())
+            spdlog::info("[CellFade] frame={} changedCells={} firstBlendPixels={}",
+                         sample->frame, sample->cells, sample->pixels);
+    }
+    if (!reflection && (terrainActive_ != renderer_.TerrainShadowReady() || count == 1)) {
+        terrainActive_ = renderer_.TerrainShadowReady();
+        spdlog::info("[Terrain] requested={} active={} towardSun={} frame={}", params.terrainShadows,
+                     terrainActive_, V3(params.sunDir), frame.frameNumber);
+    }
+    if (!reflection && (count == 1 || count == 600) &&
+        (params.staticLights || params.surfaceMasks || params.shadowOverlap)) {
+        spdlog::info("[Surface] lampsActive={} masksActive={} overlapRequested={} compactRequested={}",
+                     renderer_.StaticLightsActive(), renderer_.SurfaceMasksActive(), params.shadowOverlap,
+                     frame.settings.compactWorkBuffers);
+    }
+    if (!reflection && (count == 1 || count == 600) &&
+        (params.nativeDetail || params.wideDetail || params.predictiveStreaming || params.landSurface ||
+         params.distantSunShadows || params.smoothCellHandoff)) {
+        spdlog::info("[Continuity] detail={} LAND={} sunReady={} sunFailed={} refreshes={} historyReady={} "
+                     "wideDetail={} predictiveStreaming={}",
+                     params.nativeDetail, params.landSurface && renderer_.LandSurfaceReady(),
+                     renderer_.DistantSunReady(), renderer_.DistantSunFailed(), renderer_.DistantSunRefreshes(),
+                     renderer_.CellHistoryReady(), params.wideDetail, params.predictiveStreaming);
+    }
+    // Stats/timings come from a non-blocking readback ring: they resolve a few frames after the first pass.
+    // Both rings can still describe a private submission after transfer.
+    if (firstPublicFrame_ && (st.frameIndex < firstPublicFrame_ || t.frameIndex < firstPublicFrame_))
+        return;
+    const bool firstStats = !reflection && !gpuStatsLogged_ && st.valid;
+    if (firstStats || count == 1 || count % 600 == 0) {
+        gpuStatsLogged_ |= firstStats;
+        spdlog::info("{} pass #{} (frame {}, debugMode {}): stats valid={} frame {}: GPU total {:.3f} ms "
+                     "[p1 cull {:.3f} draw {:.3f} hiz {:.3f} | p2 cull {:.3f} draw {:.3f} hiz {:.3f} | composite {:.3f}], {} draws, "
+                     "visibleInstances={} cellCulledInstances={} hizCulledInstances={} dagSelected={} drawnClusters={} "
+                     "visibleTris={} frustumCulled={} coneCulled={} hizCulled={} phase2Rescued={} avgLod={:.2f} "
+                     "overflowFlags=0x{:X} suppressed obj/tree={}/{} excludedCells={}",
+                     reflection ? "Reflection" : "Main", count, frame.frameNumber, frame.settings.debugMode, st.valid,
+                     st.frameIndex, t.totalMs, t.phase1CullMs, t.phase1DrawMs, t.hizBuild1Ms, t.phase2CullMs,
+                     t.phase2DrawMs, t.hizBuild2Ms, t.compositeMs, renderer_.IndirectDrawCallsLastFrame(), st.VisibleInstances(),
+                     st.CellCulledInstances(), st.HiZCulledInstances(), st.DagSelectedClusters(), st.DrawnClusters(),
+                     st.VisibleTriangles(), st.FrustumCulledClusters(), st.ConeCulledClusters(),
+                     st.HiZCulledClusters(), st.Phase2RescuedClusters(), st.AverageLodLevel(), st.OverflowFlags(),
+                     frame.suppressedObjects, frame.suppressedTrees,
+                     frame.activeCells ? frame.activeCells->excludedCount : 0u);
+        if (params.reuseGrass) {
+            const auto [views, full] = renderer_.ReuseCounts();
+            spdlog::info("[Reuse] {} views, {} drawn in full, last section edges {}", views, full, renderer_.ReuseEdges());
+        }
+        const auto& gs = renderer_.StreamingStats();
+        if (!reflection && gs.enabled)
+            spdlog::info("Geometry streaming: pool {:.1f} / {:.1f} MB, resident groups {} / {} (pinned roots {}, {:.1f} MB), "
+                         "this frame +{} streamed / -{} evicted ({:.2f} MB, {:.3f} ms CPU), pending {}, totals {} streamed / {} "
+                         "evicted, feedback frame {} (dropped {})",
+                         gs.poolUsedMB, gs.poolBudgetMB, gs.residentGroups, gs.totalGroups, gs.pinnedRootGroups, gs.pinnedMB,
+                         gs.streamedInThisFrame, gs.evictedThisFrame, gs.uploadedMBThisFrame, gs.cpuMsThisFrame,
+                         gs.pendingRequests, gs.totalStreamedIn, gs.totalEvicted, gs.feedbackFrame, gs.feedbackDropped);
+        if (!reflection && gs.enabled && params.predictiveStreaming)
+            spdlog::info("[Prediction] frame={} prefetchRequests={} prefetchedThisFrame={} totalPrefetched={} "
+                         "totalPrefetchHits={} prefetchDiscards={}",
+                         frame.frameNumber, gs.prefetchRequests, gs.prefetchedThisFrame, gs.totalPrefetched,
+                         gs.totalPrefetchHits, gs.prefetchDiscards);
+        if (!reflection && gs.diskBacked)
+            spdlog::info("Disk streaming: {} reads ({:.1f} MB, {:.0f} ms worker I/O), {} in flight, {} payloads ready "
+                         "({:.1f} MB), {} deferred this frame, {} errors, {} open .snan handles",
+                         gs.diskReadsTotal, gs.diskReadMBTotal, gs.diskReadMsTotal, gs.diskReadsInFlight,
+                         gs.diskPayloadsReady, gs.diskReadyMB, gs.diskDeferredThisFrame, gs.diskReadErrors,
+                         gs.openFileHandles);
+        if (!reflection && renderer_.HasGrass()) {
+            const auto& gi = renderer_.GrassInfo();
+            spdlog::info("Distant grass: window {} cells / {} instances ({} rebuilds, last {:.3f} ms), "
+                         "GPU {:.3f} ms, cardOrder={}", gi.windowCells, gi.windowInstances, gi.windowUpdates,
+                         gi.lastWindowUpdateMs, t.grassMs, gi.CardOrderName());
+        }
+    }
+} catch (const std::exception& e) {
+    ready_.store(false);
+    resumedReady_ = false;
+    lastReflectionSucceeded_ = false;
+    uploadedWorld_ = 0;
+    parents_.reset();
+    ReleaseExterior();
+    spdlog::error("Rendering {:08X} failed, keeping vanilla LOD: {}", requestedWorld_, e.what());
+}
+
+bool NaniteRuntimeBackend::SetParentMask(const world::ParentCatalog& catalog, std::span<const std::uint32_t> words) {
+    return uploadedWorld_ && uploadedWorld_ == requestedWorld_ && parents_.get() == &catalog &&
+           renderer_.SetConditionVisibilityMask(words);
+}
+
+void NaniteRuntimeBackend::OnRenderDistantWorld(const SkyrimFrameSnapshot& frame) {
+    imageTraceId_ = 0;
+    Render(frame, false);
+}
+
+void NaniteRuntimeBackend::OnRenderOverlays(const SkyrimFrameSnapshot& frame) {
+    if (IsDatasetReady()) renderer_.RenderOverlays(MakeRenderParams(frame, false));
+}
+
+bool NaniteRuntimeBackend::OnCaptureBeforeFog(ID3D11RenderTargetView* color, ID3D11ShaderResourceView* deferredColor) {
+    if (!IsDatasetReady() || !renderer_.CaptureBeforeFog(color, deferredColor))
+        return false;
+    if (deferredColor && renderer_.HasFogMask()) {
+        static bool logged = false;
+        if (!logged) {
+            spdlog::info("[ImageFog] captured full-resolution RGB mask before native fog");
+            logged = true;
+        }
+    }
+    return true;
+}
+
+bool NaniteRuntimeBackend::OnRepairWaterHorizon(ID3D11RenderTargetView* color, ID3D11DepthStencilView* depth,
+                                                const D3D11_VIEWPORT& viewport, ID3D11ShaderResourceView* postZ,
+                                                const viewer::NativeFogInput* fog) {
+    return IsDatasetReady() && renderer_.RepairWaterHorizon(color, depth, viewport, postZ, fog);
+}
+
+void NaniteRuntimeBackend::OnRenderWaterReflection(const SkyrimFrameSnapshot& frame) {
+    Render(frame, true);
+}
+
+void NaniteRuntimeBackend::OnShutdown() {
+    photoSources_.Shutdown();
+    sourceCatalog_.reset();
+    StopLoaders();
+    handoff_ = {};
+    upload_.reset();
+    parents_.reset();
+    ready_.store(false);
+    resumedReady_ = false;
+    shadowReady_.store(false);
+    atlasSlices_.clear();
+    shadowBatcher_.Shutdown();
+    shadowInitialized_ = false;
+    renderer_.Shutdown();
+    initialized_ = false;
+    requestedWorld_ = uploadedWorld_ = 0;
+    lastReflectionSucceeded_ = true;
+    hasHiddenFormIds_ = false;
+    lastHiddenFormIds_.clear();
+    spdlog::info("Nanite renderer shutdown");
+    if (auto logger = spdlog::default_logger())
+        logger->flush();
+}
+
+bool NaniteRuntimeBackend::IsDatasetReady() const {
+    // A dataset that is on the GPU but cannot be drawn (unusable targets) must never hide vanilla LOD.
+    return ready_.load();
+}
+
+void NaniteRuntimeBackend::PollPendingDataset(const Config& settings) {
+    if (initialized_ && requestedWorld_)
+        UploadPendingDataset(settings);
+}
+
+bool NaniteRuntimeBackend::HasPendingDataset() const {
+    std::unique_lock lock(pendingLock_, std::try_to_lock);
+    return lock && (pending_ || discardSuspended_);
+}
+
+bool NaniteRuntimeBackend::IsResumedReady() const {
+    return resumedReady_;
+}
+
+void NaniteRuntimeBackend::OnActiveShadowSceneChanged(std::vector<snan::ShadowMeshData> meshes,
+                                                      std::vector<snan::ShadowInstanceData> instances) {
+    shadowReady_.store(false);
+    if (!shadowInitialized_)
+        return;
+    if (instances.empty() || meshes.empty()) {
+        shadowBatcher_.ClearScene();
+        return;
+    }
+    std::string error;
+    if (!shadowBatcher_.UploadScene(meshes, instances, &error)) {
+        spdlog::warn("Stage 3a shadow scene upload failed ({}); vanilla shadow draws stay active", error);
+        shadowBatcher_.ClearScene();
+        return;
+    }
+    shadowPasses_.fill(0);
+    shadowSuppressedTotal_.fill(0);
+    shadowEvictionsTotal_ = 0;
+    shadowReady_.store(shadowBatcher_.HasScene());
+    spdlog::info("Stage 3a shadow scene on GPU: {} meshes, {} static instances (opaque={}, doubleSided={}, alphaTest={}), "
+                 "{:.2f} MB VRAM",
+                 shadowBatcher_.MeshCount(), shadowBatcher_.InstanceCount(), shadowBatcher_.BucketInstanceCount(0),
+                 shadowBatcher_.BucketInstanceCount(1), shadowBatcher_.BucketInstanceCount(2),
+                 static_cast<double>(shadowBatcher_.GpuBytes()) / 1048576.0);
+}
+
+void NaniteRuntimeBackend::OnActiveShadowSceneCleared() {
+    shadowReady_.store(false);
+    if (shadowInitialized_)
+        shadowBatcher_.ClearScene();
+}
+
+void NaniteRuntimeBackend::OnShadowInstanceEvicted(std::uint32_t instanceIndex) {
+    if (!shadowInitialized_ || !shadowReady_.load())
+        return;
+    if (shadowBatcher_.SetInstanceHidden(instanceIndex, true))
+        ++shadowEvictionsTotal_;
+}
+
+bool NaniteRuntimeBackend::ExtractCascadeWorldPlanes(const XMFLOAT4X4& m, const XMFLOAT3& posAdjust,
+                                                     bool clampedPancake, XMFLOAT4 (&outPlanes)[6]) {
+    // Only extract when w_clip is positive at the shadow origin (orthographic cascades have m._44 == 1).
+    if (!(m._44 > 1e-4f) || !std::isfinite(m._44))
+        return false;
+    auto makePlane = [&](float nx, float ny, float nz, float dRel, XMFLOAT4& dst) -> bool {
+        const float len = std::hypot(nx, ny, nz);
+        if (!(len > 1e-9f) || !std::isfinite(len) || !std::isfinite(dRel))
+            return false;
+        const float dWorld = dRel - (nx * posAdjust.x + ny * posAdjust.y + nz * posAdjust.z);
+        if (!std::isfinite(dWorld))
+            return false;
+        dst = {nx / len, ny / len, nz / len, dWorld / len};
+        return true;
+    };
+    // Match NiFrustumPlanes order: 0=Near, 1=Far, 2=Left, 3=Right, 4=Top, 5=Bottom.
+    if (clampedPancake) {
+        outPlanes[0] = {0.0f, 0.0f, 0.0f, 1.0f};
+    } else if (!makePlane(m._13, m._23, m._33, m._43, outPlanes[0])) {
+        return false;
+    }
+    return makePlane(m._14 - m._13, m._24 - m._23, m._34 - m._33, m._44 - m._43, outPlanes[1]) &&
+           makePlane(m._14 + m._11, m._24 + m._21, m._34 + m._31, m._44 + m._41, outPlanes[2]) &&
+           makePlane(m._14 - m._11, m._24 - m._21, m._34 - m._31, m._44 - m._41, outPlanes[3]) &&
+           makePlane(m._14 - m._12, m._24 - m._22, m._34 - m._32, m._44 - m._42, outPlanes[4]) &&
+           makePlane(m._14 + m._12, m._24 + m._22, m._34 + m._32, m._44 + m._42, outPlanes[5]);
+}
+
+void NaniteRuntimeBackend::OnRenderShadowCascade(const ShadowCascadeSnapshot& cascade) {
+    if (!shadowInitialized_ || !shadowReady_.load() || !cascade.shadowDSV)
+        return;
+    viewer::ShadowCascadeDesc desc;
+    desc.cascadeIndex = std::min(cascade.cascadeIndex, kMaxShadowCascades - 1u);
+    desc.viewProjRel = cascade.viewProjRel;
+    desc.posAdjust = cascade.posAdjust;
+    desc.hasClipPlanes = cascade.hasClipPlanes;
+    if (cascade.hasClipPlanes) {
+        std::copy_n(cascade.clipPlanes, 6, desc.clipPlanes);
+        // NiFrustumPlanes::Planes::kNear is index 0: exempt it on kShadowMapClamped cascades so casters behind
+        // the shadow near plane reach the VS pancake clamp (z = max(z, 0.0f)) instead of being frustum-culled.
+        if (cascade.clampedPancake)
+            desc.clipPlanes[0] = {0.0f, 0.0f, 0.0f, 1.0f};
+    } else {
+        // When Skyrim/ENB leaves desc.clipPlanes inactive, derive exact world-space frustum planes directly from
+        // the live cascade viewProjRel + posAdjust so CSShadowCull only emits casters inside this cascade's box.
+        desc.hasClipPlanes = ExtractCascadeWorldPlanes(cascade.viewProjRel, cascade.posAdjust, cascade.clampedPancake,
+                                                       desc.clipPlanes);
+    }
+    desc.viewport = cascade.viewport;
+    desc.scissorRect = cascade.scissorRect;
+    desc.shadowDSV = cascade.shadowDSV;
+    desc.liveCascadeRS = cascade.liveCascadeRS;
+    desc.liveCascadeDSS = cascade.liveCascadeDSS;
+    desc.stencilRef = cascade.stencilRef;
+    desc.clampedPancake = cascade.clampedPancake;
+    desc.isParabolic = cascade.isParabolic;
+    desc.parabolaParam = cascade.parabolaParam;
+    desc.activeInstanceIndices = cascade.suppressedInstanceIndices;
+    desc.sourceFrame = cascade.frameNumber;
+    desc.sourcePass = shadowPasses_[desc.cascadeIndex] + 1;
+
+    if (!shadowBatcher_.RenderCascade(desc))
+        return;
+    const auto ci = desc.cascadeIndex;
+    const auto passNum = ++shadowPasses_[ci];
+    shadowSuppressedTotal_[ci] += cascade.suppressedDrawsThisCascade;
+    if (passNum == 1 || passNum % 600 == 0) {
+        const auto st = shadowBatcher_.ReadbackLatestStats(ci);
+        const char* kind = ci < 4u ? "cascade" : (ci < 8u ? "frustum" : "parabolic");
+        spdlog::info("Shadow {} #{} pass #{} (frame {}): suppressed={} (unique={}, avg {:.1f}), indirectDraws={}, "
+                     "visible(op/ds/at)={}/{}/{}, chunks={}/{}/{}, gpu={:.3f} ms (valid={}), overflow=0x{:X}, "
+                     "evictions={}, viewport=({:.0f},{:.0f} {:.0f}x{:.0f}) scissor=({},{},{},{}) clamped={} pb={} "
+                     "sampleFrame={} samplePass={} sampleActive={}",
+                     kind, ci, passNum, cascade.frameNumber, cascade.suppressedDrawsThisCascade,
+                     cascade.suppressedInstanceIndices.size(),
+                     static_cast<double>(shadowSuppressedTotal_[ci]) / static_cast<double>(passNum),
+                     st.indirectDraws, st.visibleOpaqueInstances, st.visibleDoubleSidedInstances,
+                     st.visibleAlphaTestInstances, st.opaqueChunks, st.doubleSidedChunks, st.alphaTestChunks,
+                     st.gpuMs, st.valid, st.overflowFlags, shadowEvictionsTotal_,
+                     desc.viewport.TopLeftX, desc.viewport.TopLeftY, desc.viewport.Width, desc.viewport.Height,
+                     desc.scissorRect.left, desc.scissorRect.top, desc.scissorRect.right, desc.scissorRect.bottom,
+                     desc.clampedPancake, desc.isParabolic, st.sourceFrame, st.sourcePass, st.activeCount);
+    }
+}
+
+std::uint32_t NaniteRuntimeBackend::ResolveShadowDiffuseAtlasSlice(std::string_view diffusePath) const {
+    if (!uploadedWorld_ || uploadedWorld_ != requestedWorld_ || atlasSlices_.empty() || diffusePath.empty())
+        return 0;
+    std::string key(diffusePath);
+    for (char& ch : key) {
+        if (ch == '/')
+            ch = '\\';
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    if (const auto it = atlasSlices_.find(key); it != atlasSlices_.end())
+        return it->second;
+    if (!key.starts_with("textures\\")) {
+        if (const auto it = atlasSlices_.find("textures\\" + key); it != atlasSlices_.end())
+            return it->second;
+    }
+    return 0;
+}
+
+bool NaniteRuntimeBackend::IsShadowBatcherReady() const {
+    return shadowInitialized_ && shadowReady_.load() && shadowBatcher_.HasScene();
+}
+} // namespace snan::skse

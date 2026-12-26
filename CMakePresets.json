@@ -1,0 +1,67 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 24,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "default",
+      "displayName": "SkyrimNanite Unified (Stage 0 + Stage 1)",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/out/build/default",
+      "cacheVariables": {
+        "CMAKE_MSVC_RUNTIME_LIBRARY": "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL",
+        "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+        "VCPKG_TARGET_TRIPLET": "x64-windows-static-md",
+        "VCPKG_INSTALLED_DIR": "$env{TRP_DEPENDENCY_ROOT}/vcpkg_installed",
+        "VCPKG_MANIFEST_INSTALL": "OFF",
+        "SNAN_BUILD_STAGE0": "ON",
+        "SNAN_BUILD_STAGE1": "ON",
+        "SNAN_BUILD_TESTS": "ON",
+        "CMAKE_CXX_FLAGS": "/DWIN32 /D_WINDOWS /EHsc /MP"
+      }
+    },
+    {
+      "name": "stage0",
+      "displayName": "SkyrimNanite Stage 0 Isolated Build",
+      "inherits": "default",
+      "binaryDir": "${sourceDir}/out/build/stage0",
+      "cacheVariables": {
+        "SNAN_BUILD_STAGE0": "ON",
+        "SNAN_BUILD_STAGE1": "OFF",
+        "SNAN_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "stage1",
+      "displayName": "SkyrimNanite Stage 1 Isolated Build",
+      "inherits": "default",
+      "binaryDir": "${sourceDir}/out/build/stage1",
+      "cacheVariables": {
+        "SNAN_BUILD_STAGE0": "OFF",
+        "SNAN_BUILD_STAGE1": "ON",
+        "SNAN_BUILD_TESTS": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "release",
+      "configurePreset": "default",
+      "configuration": "Release"
+    },
+    {
+      "name": "stage0-release",
+      "configurePreset": "stage0",
+      "configuration": "Release"
+    },
+    {
+      "name": "stage1-release",
+      "configurePreset": "stage1",
+      "configuration": "Release"
+    }
+  ]
+}
