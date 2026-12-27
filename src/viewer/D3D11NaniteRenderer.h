@@ -1083,6 +1083,8 @@ namespace snan::viewer
         // Sticky until the exterior is invalidated. Several readbacks (including
         // reflections) can complete together and overwrite LatestStats().
         [[nodiscard]] const std::optional<GpuFrameStats>& RejectedMainFrame() const noexcept { return m_rejectedMain; }
+        // Acknowledge a handled overflow so a later pass does not see it again.
+        void ClearRejectedMainFrame() noexcept { m_rejectedMain.reset(); }
         [[nodiscard]] const GpuPassTimings& LatestTimings() const noexcept { return m_latestTimings; }
 
         [[nodiscard]] bool ReadbackColorRgba8(std::vector<std::uint32_t>& outPixels);
@@ -1100,6 +1102,7 @@ namespace snan::viewer
         [[nodiscard]] bool CompactWorkBuffers() const noexcept { return m_config.compactWorkBuffers; }
         [[nodiscard]] std::uint32_t IndexWindowCount() const noexcept { return CompactWorkBuffers() ? m_config.compactIndexWindows : 1u; }
         [[nodiscard]] std::uint32_t VisibleTriangleCapacity() const noexcept { return m_config.visibleTriangleCapacity; }
+        [[nodiscard]] std::uint32_t SurvivorCapacity() const noexcept { return m_config.survivorCapacity; }
         [[nodiscard]] const SceneGpuSummary& Summary() const noexcept { return m_summary; }
         [[nodiscard]] std::uint32_t Width() const noexcept { return m_width; }
         [[nodiscard]] std::uint32_t Height() const noexcept { return m_height; }

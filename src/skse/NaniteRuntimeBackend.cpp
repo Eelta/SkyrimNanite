@@ -289,7 +289,8 @@ bool NaniteRuntimeBackend::SetSeason(std::uint32_t id, std::string_view season) 
     return std::exchange(season_, next) != next;
 }
 
-viewer::ExternalRenderParams NaniteRuntimeBackend::MakeRenderParams(const SkyrimFrameSnapshot& f, bool reflection) {
+viewer::ExternalRenderParams NaniteRuntimeBackend::MakeRenderParams(const SkyrimFrameSnapshot& f, bool reflection,
+                                                                    float errorThresholdScale) {
     viewer::ExternalRenderParams p;
     p.mainRTV = f.mainRTV;
     p.normalRTV = f.normalRTV;
@@ -424,7 +425,8 @@ viewer::ExternalRenderParams NaniteRuntimeBackend::MakeRenderParams(const Skyrim
     p.softwareRaster = f.settings.softwareRaster;
     p.forceSm5Raster = f.settings.forceSm5Raster;
     p.enableBackfaceCone = true;
-    p.errorThresholdPx = f.settings.errorThresholdPx;
+    p.errorThresholdPx = f.settings.errorThresholdPx *
+        (std::isfinite(errorThresholdScale) && errorThresholdScale > 0.f ? errorThresholdScale : 1.f);
     p.distantRenderScale = f.settings.distantRenderScale;
     static_assert(Config::debugModeCount == unsigned(viewer::DebugMode::Triangles) + 1);
     p.debugMode = f.settings.debugMode < Config::debugModeCount
@@ -485,6 +487,8 @@ void NaniteRuntimeBackend::OnDeviceReady(ID3D11Device* device, ID3D11DeviceConte
     ready_.store(false);
     resumedReady_ = false;
     shadowReady_.store(false);
+    adaptiveThresholdScale_ = 1.0f;
+    adaptiveCleanFrames_ = 0;
     requestedWorld_ = uploadedWorld_ = 0;
     upload_.reset();
     parents_.reset();
@@ -570,6 +574,8 @@ void NaniteRuntimeBackend::OnWorldspaceChanged(std::uint32_t id, const std::stri
     imageTraceId_ = 0;
     ready_.store(false);
     resumedReady_ = false;
+    adaptiveThresholdScale_ = 1.0f;
+    adaptiveCleanFrames_ = 0;
     lastReflectionSucceeded_ = true;
     hasHiddenFormIds_ = false;
     lastHiddenFormIds_.clear();
@@ -1352,7 +1358,7 @@ void NaniteRuntimeBackend::Render(const SkyrimFrameSnapshot& frame, bool reflect
     // target. Only one validated main callback may advance private feedback.
     if (privatePass && (reflection || handoff_.warmed))
         return;
-    auto params = MakeRenderParams(frame, reflection);
+    auto params = MakeRenderParams(frame, reflection, adaptiveThresholdScale_);
     if (emittance_ && !emittance_->sources.empty() && frame.settings.debugMode == 0) {
         emittancePalette_.fill(DirectX::XMFLOAT4{0.0f, 0.0f, 0.0f, 0.0f});
         // Slot 0 stays black when world.semi is active (retail rule: External_Emittance with no XEMI stays unlit).
@@ -1476,9 +1482,12 @@ void NaniteRuntimeBackend::Render(const SkyrimFrameSnapshot& frame, bool reflect
             frameHitch.NoteStreaming(gs.cpuMsThisFrame, gs.cpuWaitMsThisFrame, gs.streamedInThisFrame,
                                      gs.pendingRequests, gs.poolBlockedThisFrame);
     }
-    // Readbacks are asynchronous. A completed main failure can surface in
-    // a later main or reflection callback. Revoke suppression for the next
-    // traversal and keep native LOD until a new exterior activation.
+    // Readbacks are asynchronous and a completed main failure can surface in a
+    // later main or reflection callback. A valid readback carrying overflow
+    // flags is a capacity miss, not a broken dataset: raise the effective
+    // error threshold and keep the exterior (and PBR/NativeLighting) active.
+    // Only unreadable stats, a lost device, an overflow in a private prewarm,
+    // or an overflow already at the maximum adaptive threshold still fall back.
     if (const auto& rejected = renderer_.RejectedMainFrame()) {
         // A lost device also makes the counters unreadable. Name it, so the
         // log does not read like a bad frame of ours.
@@ -1487,9 +1496,26 @@ void NaniteRuntimeBackend::Render(const SkyrimFrameSnapshot& frame, bool reflect
                                                  static_cast<unsigned>(lost), rejected->frameIndex));
         // A safety readback can combine overflow bits from several main
         // views. Only the final view contributes the triangle count.
-        throw std::runtime_error(std::format("main readback through frame {} rejected (valid={} overflow=0x{:X} lastRequestedTriangles={})",
-                                             rejected->frameIndex, rejected->valid, rejected->OverflowFlags(),
-                                             rejected->VisibleTriangles()));
+        if (rejected->valid && rejected->OverflowFlags() != 0 && !privatePass &&
+            adaptiveThresholdScale_ < kAdaptiveThresholdMaxScale) {
+            const float previous = adaptiveThresholdScale_;
+            adaptiveThresholdScale_ = std::min(kAdaptiveThresholdMaxScale,
+                                               adaptiveThresholdScale_ * kAdaptiveThresholdStep);
+            adaptiveCleanFrames_ = 0;
+            ++adaptiveOverflowCount_;
+            spdlog::warn("[Adaptive] main frame {} overflow=0x{:X} tris={} clusters={} caps={}/{}: "
+                         "ErrorThresholdPx {:.2f} -> {:.2f} (x{:.2f}); dataset kept, quality eases back when load drops",
+                         rejected->frameIndex, rejected->OverflowFlags(), rejected->VisibleTriangles(),
+                         rejected->DrawnClusters(), renderer_.VisibleTriangleCapacity(),
+                         renderer_.SurvivorCapacity(), frame.settings.errorThresholdPx * previous,
+                         frame.settings.errorThresholdPx * adaptiveThresholdScale_, adaptiveThresholdScale_);
+            renderer_.ClearRejectedMainFrame();
+        } else {
+            throw std::runtime_error(std::format(
+                "main readback through frame {} rejected (valid={} overflow=0x{:X} lastRequestedTriangles={} adaptiveScale={:.2f})",
+                rejected->frameIndex, rejected->valid, rejected->OverflowFlags(),
+                rejected->VisibleTriangles(), adaptiveThresholdScale_));
+        }
     }
     if (privatePass) {
         handoff_.warmed = true;
@@ -1607,10 +1633,35 @@ void NaniteRuntimeBackend::Render(const SkyrimFrameSnapshot& frame, bool reflect
                          gi.lastWindowUpdateMs, t.grassMs, gi.CardOrderName());
         }
     }
+    if (!reflection && !privatePass && adaptiveThresholdScale_ > 1.0f) {
+        const auto& main = renderer_.LatestMainStats();
+        if (main.valid && main.frameIndex >= firstPublicFrame_ && main.OverflowFlags() == 0) {
+            if (++adaptiveCleanFrames_ >= kAdaptiveRecoveryCleanFrames) {
+                adaptiveCleanFrames_ = 0;
+                const auto triCap = renderer_.VisibleTriangleCapacity();
+                const auto clusterCap = renderer_.SurvivorCapacity();
+                const bool headroom =
+                    std::uint64_t(main.VisibleTriangles()) * 100u < std::uint64_t(triCap) * 35u &&
+                    std::uint64_t(main.DrawnClusters()) * 100u < std::uint64_t(clusterCap) * 35u;
+                if (headroom) {
+                    const float previous = adaptiveThresholdScale_;
+                    adaptiveThresholdScale_ = std::max(1.0f, adaptiveThresholdScale_ * kAdaptiveRecoveryStep);
+                    if (adaptiveThresholdScale_ < 1.02f) adaptiveThresholdScale_ = 1.0f;
+                    spdlog::info("[Adaptive] clean load tris={}/{} clusters={}/{}: ErrorThresholdPx x{:.2f} -> x{:.2f}",
+                                 main.VisibleTriangles(), triCap, main.DrawnClusters(), clusterCap, previous,
+                                 adaptiveThresholdScale_);
+                }
+            }
+        } else {
+            adaptiveCleanFrames_ = 0;
+        }
+    }
 } catch (const std::exception& e) {
     ready_.store(false);
     resumedReady_ = false;
     lastReflectionSucceeded_ = false;
+    adaptiveThresholdScale_ = 1.0f;
+    adaptiveCleanFrames_ = 0;
     uploadedWorld_ = 0;
     parents_.reset();
     ReleaseExterior();
@@ -1628,7 +1679,7 @@ void NaniteRuntimeBackend::OnRenderDistantWorld(const SkyrimFrameSnapshot& frame
 }
 
 void NaniteRuntimeBackend::OnRenderOverlays(const SkyrimFrameSnapshot& frame) {
-    if (IsDatasetReady()) renderer_.RenderOverlays(MakeRenderParams(frame, false));
+    if (IsDatasetReady()) renderer_.RenderOverlays(MakeRenderParams(frame, false, adaptiveThresholdScale_));
 }
 
 bool NaniteRuntimeBackend::OnCaptureBeforeFog(ID3D11RenderTargetView* color, ID3D11ShaderResourceView* deferredColor) {
@@ -1664,6 +1715,8 @@ void NaniteRuntimeBackend::OnShutdown() {
     ready_.store(false);
     resumedReady_ = false;
     shadowReady_.store(false);
+    adaptiveThresholdScale_ = 1.0f;
+    adaptiveCleanFrames_ = 0;
     atlasSlices_.clear();
     shadowBatcher_.Shutdown();
     shadowInitialized_ = false;

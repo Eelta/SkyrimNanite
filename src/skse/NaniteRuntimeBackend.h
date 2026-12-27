@@ -117,6 +117,9 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
     }
     void DeferReadbacksForTests(bool defer) { renderer_.DeferReadbacksForTests(defer); }
     [[nodiscard]] std::uint64_t CompletedUploads() const noexcept { return completedUploads_; }
+    // Adaptive detail controller (see Render): 1.0 until a capacity overflow is read back.
+    [[nodiscard]] float AdaptiveErrorThresholdScale() const noexcept { return adaptiveThresholdScale_; }
+    [[nodiscard]] std::uint64_t AdaptiveOverflowCount() const noexcept { return adaptiveOverflowCount_; }
     [[nodiscard]] std::optional<std::uint64_t> VerifyCacheSources(std::uint32_t worldspaceFormId) const {
         return VerifyCacheSources(worldspaceFormId, WorldDirectory(worldspaceFormId));
     }
@@ -132,7 +135,8 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
         std::shared_ptr<const pipeline::ProfileSources>* outSources = nullptr) const;
     // Snapshot -> renderer parameters (pure; shared by the main and the water reflection pass).
     [[nodiscard]] static viewer::ExternalRenderParams MakeRenderParams(const SkyrimFrameSnapshot& frame,
-                                                                       bool reflection);
+                                                                       bool reflection,
+                                                                       float errorThresholdScale = 1.0f);
     // Extract normalized inward world-space frustum planes directly from a camera-relative row-vector ViewProj +
     // posAdjust (Gribb-Hartmann). Index 0 = Near (replaced with always-inside when clampedPancake is true),
     // 1 = Far, 2 = Left, 3 = Right, 4 = Top, 5 = Bottom.
@@ -221,6 +225,15 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
     float animTimeSeconds_{0.0f};
     std::chrono::steady_clock::time_point lastAnimClock_{};
     bool hasAnimClock_{false};
+    // Capacity overflow is not fatal: raise the effective error threshold, keep the
+    // dataset resident and ease back once the observed GPU load has ample headroom.
+    static constexpr float kAdaptiveThresholdStep = 1.6f;
+    static constexpr float kAdaptiveThresholdMaxScale = 16.0f;
+    static constexpr float kAdaptiveRecoveryStep = 0.9f;
+    static constexpr std::uint32_t kAdaptiveRecoveryCleanFrames = 180;
+    float adaptiveThresholdScale_{1.0f};
+    std::uint32_t adaptiveCleanFrames_{0};
+    std::uint64_t adaptiveOverflowCount_{0};
     mutable std::mutex pendingLock_;
     std::unique_ptr<Dataset> pending_;
     bool discardSuspended_{};
