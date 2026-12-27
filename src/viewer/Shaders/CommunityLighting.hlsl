@@ -150,6 +150,25 @@ OpaqueSurface Resolve(float4 position : SV_Position)
     float cosine = dot(n, SharedData::DirLightDirection.xyz);
     float direct = grass ? abs(cosine) : saturate(cosine);
     float3 radiance = albedo * (ambient + sun * direct) + NaniteEmission.Load(int3(position.xy, 0)).rgb;
+    // Restore the direct-sun highlight that the material shader already cooks into
+    // p.specular / p.vertexColor.a but the old resolve dropped (the whole surface
+    // was zero-initialized, so CS received no specular at all). Match Nanite's
+    // built-in SurfaceHighlight energy (0.04 dielectric F0) in the native CS
+    // working space. p.specular.x is normalised by gloss in NaniteDraw.hlsl, so
+    // multiplying by vertexColor.a recovers the authored strength (including the
+    // snow mask). CS's directional lighting already carries shadowing, PhysSky /
+    // height-fog extinction and the linear-lighting normalization.
+#if !defined(NANITE_ALPHA_TEST)
+    if (!grass && p.vertexColor.a > 0.0f && p.specular.x > 0.0f && p.specular.y > 0.0f)
+    {
+        const float3 eye = normalize(-p.rel);
+        const float3 halfVector = normalize(SharedData::DirLightDirection.xyz + eye);
+        const float ndh = saturate(dot(n, halfVector));
+        const float strength = p.specular.x * p.vertexColor.a;
+        const float shine = clamp(p.specular.y, 1.0f, 1024.0f);
+        radiance += sun * direct * (0.04f * strength * pow(ndh, shine));
+    }
+#endif
 #ifdef SNAN_PREEXPOSURE
     radiance = PreExposure::Encode(radiance);
 #endif
