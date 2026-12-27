@@ -135,7 +135,7 @@ struct Config {
         return ImageTraceMode::Off;
     }
 
-    static constexpr std::uint32_t debugModeCount = 6;
+    static constexpr std::uint32_t debugModeCount = 8;
     // Common renderer settings only. The observer role and run IDs are
     // validated separately, so a passive reference can match a candidate.
     std::uint64_t BenchmarkPreset() const noexcept;

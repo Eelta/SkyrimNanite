@@ -17,6 +17,8 @@
 #include "GrassHandoff.h"
 #include "ObjectHandoff.h"
 #include "SeasonTracker.h"
+#include "SessionDiagnostics.h"
+#include "ReadbackBudget.h"
 #include <RE/B/BSFadeNode.h>
 #include <RE/S/SceneGraph.h>
 #include "ImageFogHistory.h"
@@ -54,6 +56,9 @@
 namespace snan::skse {
 namespace {
 using Microsoft::WRL::ComPtr;
+using diagnostics::Phase;
+using diagnostics::Progress;
+using diagnostics::LockScope;
 using Renderer = RE::BSGraphics::Renderer;
 using Accumulator = RE::BSShaderAccumulator;
 using Mode = Accumulator::RENDER_MODE;
@@ -476,15 +481,15 @@ struct HandoffGeometry {
     std::vector<std::uint32_t> retained;
     unsigned missing{};
 
-    void Walk(RE::NiAVObject& object, bool allowSkinned) {
+    void Walk(RE::NiAVObject& object, bool allowSkinned, unsigned depth = 0) {
         // NifLoader also cooks controlled, non-skinned children such as windmill sails.
-        if (object.GetAppCulled()) return;
+        if (depth >= 128 || object.GetAppCulled()) return;
         auto* shape = object.AsTriShape();
         if (!shape) {
             // A switch or LOD can select a different child between handoff rebuilds.
             if (auto* node = object.AsNode())
                 for (auto& child : node->GetChildren())
-                    if (child) Walk(*child, allowSkinned);
+                    if (child) Walk(*child, allowSkinned, depth + 1);
             return;
         }
         using Type = RE::BSGeometry::Type;
@@ -562,6 +567,7 @@ struct HandoffSuppression {
         return current.shapes.contains(shape);
     }
     void Replace(HandoffGeometry next) {
+        const LockScope breadcrumb("handoff");
         const std::unique_lock lock(gate);
         current.shapes.swap(next.shapes);
         current.pins.swap(next.pins);
@@ -648,8 +654,12 @@ struct Runtime {
     std::array<bool, 9> keysDown{};
     bool menuKeyDown{}, toggleKeyDown{};
     photo::Session photoMode;
-    bool ribbonTracePending{};
-} runtime;
+    bool ribbonTracePending{}, summaryWritten{};
+};
+// SKSE hooks live until process exit. Normal shutdown explicitly releases the
+// renderer. If Skyrim exits without another frame, never join a worker or
+// release engine pins from a global destructor under the Windows loader lock.
+Runtime& runtime = *new Runtime{};
 // Cell notifications may run outside the render loop. Only renderer callbacks own the snapshot.
 std::atomic<bool> lateReady{}, resetPending{}, cellsDirty{true}, liveNativeRefsDirty{true};
 std::atomic<std::uint64_t> saveGeneration{};
@@ -660,6 +670,17 @@ std::atomic<bool> freezeHandoffOnLoad{};
 std::atomic<bool> parentLoadPending{};
 std::atomic<bool> shadowRegistryDirty{true};
 std::atomic<DWORD> renderThread{};
+DWORD startupThread{};
+std::atomic<bool> loadingMenuOpen{};
+bool FrameOwner() {
+    if (!lateReady.load()) return false;
+    const auto* main = RE::Main::GetSingleton();
+    return diagnostics::OwnsFrame(GetCurrentThreadId(), main ? main->threadID : 0, startupThread);
+}
+bool Transitioning() {
+    return parentLoadPending.load() || resetPending.load() || loadingMenuOpen.load();
+}
+
 std::atomic<unsigned> drawFilter{};
 std::atomic<std::uint64_t> filteredObjects{}, filteredTrees{}, filteredShadowDraws{}, filteredLocalShadowDraws{};
 constexpr unsigned objects = 1, trees = 2;
@@ -672,6 +693,7 @@ std::atomic<unsigned> loadingScreens{};
 // Set by the loader when the build does not match the loaded game.
 std::mutex staleLock;
 std::string staleBuild;
+std::atomic<const char*> staleNotice{};
 
 std::string ReadText(const char* file) {
     std::ifstream in(file, std::ios::binary);
@@ -682,10 +704,13 @@ unsigned CalendarMonth() {
     return calendar ? calendar->GetMonth() : 7u;
 }
 unsigned CurrentSeason() {
-    std::scoped_lock lock(seasonLock);
+    // Never call another plugin, the game or the filesystem while holding seasonLock.
     const auto month = CalendarMonth();
+    const auto forced = forcedSeason ? forcedSeason() : 0u;
+    const LockScope breadcrumb("season");
+    std::scoped_lock lock(seasonLock);
     seasons.Check(loadingScreens.load(), month);
-    if (forcedSeason) seasons.Force(forcedSeason());
+    if (forcedSeason) seasons.Force(forced);
     return seasons.Current(month);
 }
 
@@ -697,7 +722,20 @@ class CellEvents final : public RE::BSTEventSink<RE::TESCellFullyLoadedEvent>,
   public:
     RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent* event,
                                           RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override {
-        if (event && event->opening && event->menuName == RE::LoadingMenu::MENU_NAME) ++loadingScreens;
+        if (event && event->menuName == RE::LoadingMenu::MENU_NAME) {
+            loadingMenuOpen.store(event->opening);
+            if (event->opening) {
+                ++loadingScreens;
+                diagnostics::Loading(true);
+                drawFilter.store(0);
+                cellsDirty.store(true);
+                liveNativeRefsDirty.store(true);
+                shadowRegistryDirty.store(true);
+            }
+        }
+        // The next owner frame confirms the current pause state before rearming.
+        if (event && event->opening)
+            if (auto* ui = RE::UI::GetSingleton(); ui && ui->GameIsPaused()) diagnostics::Pause(true);
         return RE::BSEventNotifyControl::kContinue;
     }
     RE::BSEventNotifyControl ProcessEvent(const RE::TESActivateEvent* event,
@@ -705,8 +743,9 @@ class CellEvents final : public RE::BSTEventSink<RE::TESCellFullyLoadedEvent>,
         const auto* tes = RE::TES::GetSingleton();
         if (event && tes && tes->interiorCell && event->actionRef && event->actionRef->IsPlayerRef() &&
             event->objectActivated && event->objectActivated->extraList.HasType(RE::ExtraDataType::kTeleport)) {
+            const auto month = CalendarMonth();
             std::scoped_lock lock(seasonLock);
-            seasons.Check(loadingScreens.load(), CalendarMonth());
+            seasons.Check(loadingScreens.load(), month);
         }
         return RE::BSEventNotifyControl::kContinue;
     }
@@ -788,14 +827,17 @@ void SaveChoices(const SettingsPanel::Result& result) {
         else ini.SetValue(change.section, change.key, change.value.c_str());
     std::filesystem::create_directories(file.parent_path(), ec);
     if (ini.SaveFile(file.c_str()) < 0) {
-        spdlog::warn("[Panel] Cannot write {}", autocook::Utf8(file));
+        spdlog::warn("[Panel] Cannot write {}", autocook::Utf8(file.filename()));
         return;
     }
     for (const auto& change : result.changes) spdlog::info("[Panel] {} = {}", change.key, change.value);
     const bool enabled = runtime.settings.enabled;
+    const auto debugMode = runtime.settings.debugMode;
     ReadConfig();
-    // The switch in the panel is for comparing and lasts for this session.
+    // Preserve the session switches when saving unrelated choices.
     runtime.settings.enabled = enabled;
+    if (!result.reset) runtime.settings.debugMode = debugMode;
+    freezeHandoffOnLoad.store(photo::FreezeOnLoad(runtime.settings));
 }
 void DrawPanel() {
     if (!SettingsPanel::Open() || !runtime.haveDevice || runtime.stopped) return;
@@ -807,6 +849,7 @@ void DrawPanel() {
     {
         std::string stale;
         {
+            const LockScope breadcrumb("stale");
             const std::scoped_lock lock(staleLock);
             stale = staleBuild;
         }
@@ -814,10 +857,16 @@ void DrawPanel() {
         if (!guard) return;
         result = SettingsPanel::Draw(runtime.device.Get(), runtime.context.Get(), target,
                                      {runtime.settings, runtime.startup, runtime.backend->IsDatasetReady(), runtime.rebuildAsked,
-                                      runtime.groundNoise.Available(), runtime.groundShadowsAtStart, std::move(stale)});
+                                      runtime.groundNoise.Available(), runtime.groundShadowsAtStart, std::move(stale),
+                                      runtime.backend->MainRasterStatus()});
     }
     if (result.toggle) ToggleRenderer();
     if (result.reset || !result.changes.empty()) SaveChoices(result);
+    if (result.debugMode) {
+        runtime.settings.debugMode = *result.debugMode;
+        freezeHandoffOnLoad.store(photo::FreezeOnLoad(runtime.settings));
+        spdlog::info("[Panel] DebugMode = {}", *result.debugMode);
+    }
     try {
         if (result.rebuild) {
             autocook::RequestRebuild(runtime.startup.profile, "You asked for a new build");
@@ -961,7 +1010,7 @@ void UpdateCull(RE::TESWorldSpace* world, bool loadingMenu = false) {
     // callbacks cannot change the latch.
     const bool drewMain = std::exchange(runtime.mainPassReady, false);
     runtime.privateFrame = runtime.privateMain = false;
-    const bool eligible = runtime.haveDevice && runtime.settings.enabled && !runtime.stopped && world &&
+    const bool eligible = !Transitioning() && runtime.haveDevice && runtime.settings.enabled && !runtime.stopped && world &&
                           runtime.exteriorFrame && (!mgr || (!mgr->mapMode && MatchesTerrain(world, mgr))) &&
                           !RE::BSShaderManager::State::GetSingleton().interior;
     bool active;
@@ -1029,12 +1078,15 @@ void ClearHandoff() {
 }
 
 std::optional<std::pair<int, int>> GridCenter(RE::GridCellArray& grid) {
+    if (!grid.cells || !grid.length) return {};
     if (auto* cell = grid.GetCell(grid.length / 2, grid.length / 2)) {
+        const LockScope breadcrumb("cell");
         RE::BSSpinLockGuard lock(cell->GetRuntimeData().spinLock);
         if (auto* coords = cell->GetCoordinates()) return std::pair{coords->cellX, coords->cellY};
     }
     if (auto* player = RE::PlayerCharacter::GetSingleton()) {
         const auto pos = player->GetPosition();
+        if (!(std::abs(pos.x) < 32768.f * 4096.f && std::abs(pos.y) < 32768.f * 4096.f)) return {};
         return std::pair{static_cast<int>(std::floor(pos.x / 4096.f)), static_cast<int>(std::floor(pos.y / 4096.f))};
     }
     return {};
@@ -1049,6 +1101,22 @@ std::optional<photo::Cell> PhotoCenter(std::optional<photo::Cell> grid, std::uin
 
 RE::Setting* FindNativeSetting(const char* key);
 
+// TESForm::LookupByID drops the read lock before the caller can acquire a
+// reference. Pin in the protected lookup and release the guard before calling
+// any scene, cell or extra-data methods. Never retain these pins across frames.
+RE::NiPointer<RE::TESObjectREFR> PinReference(RE::FormID id, bool* present = nullptr) {
+    auto [map, lock] = RE::TESForm::GetAllForms();
+    const LockScope breadcrumb("forms.read");
+    return diagnostics::PinUnderLock<RE::BSReadLockGuard>(lock.get(), [&]() -> RE::TESForm* {
+        if (!map) return nullptr;
+        const auto found = map->find(id);
+        return found == map->end() ? nullptr : found->second;
+    }, [present](RE::TESForm* form) {
+        if (present) *present = form != nullptr;
+        return RE::NiPointer<RE::TESObjectREFR>(form ? form->As<RE::TESObjectREFR>() : nullptr);
+    });
+}
+
 bool HasLiveVisible3D(RE::TESObjectREFR& ref) {
     using Form = RE::FormType;
     if (!ref.Is(Form::Reference) || ref.IsActor() || ref.IsDynamicForm() ||
@@ -1061,11 +1129,12 @@ bool HasLiveVisible3D(RE::TESObjectREFR& ref) {
     RE::NiPointer<RE::NiAVObject> root(ref.Get3D());
     if (!root || root->GetAppCulled() || !root->parent)
         return false;
-    for (auto* p = root->parent; p; p = p->parent) {
+    auto* p = root->parent;
+    for (unsigned depth = 0; p && depth < 128; ++depth, p = p->parent) {
         if (p->GetAppCulled())
             return false;
     }
-    return true;
+    return p == nullptr;
 }
 
 bool StillFadingIn(RE::NiAVObject& model) {
@@ -1119,6 +1188,7 @@ void UpdateLiveNativeRefs(RE::TESWorldSpace* world, RE::GridCellArray& grid, con
     if (!dirty && !stale && !handoff)
         return;
 
+    Progress(Phase::LiveRefs);
     const HitchScope scan(FrameHitch::Part::Refs);
     auto& allLive = runtime.liveAllScratch;
     auto& handoffLive = runtime.liveHandoffScratch;
@@ -1157,13 +1227,9 @@ void UpdateLiveNativeRefs(RE::TESWorldSpace* world, RE::GridCellArray& grid, con
         pinned.clear();
         auto& skyData = skyCell->GetRuntimeData();
         {
+            const LockScope breadcrumb("cell");
             RE::BSSpinLockGuard cellLock(skyData.spinLock);
-            if (pinned.capacity() < skyData.references.size())
-                pinned.reserve(skyData.references.size());
-            for (const auto& ref : skyData.references) {
-                if (ref && !ref->IsDisabled() && !ref->IsDeleted() && !ref->IsMarkedForDeletion())
-                    pinned.push_back(ref);
-            }
+            pinned.assign(skyData.references.begin(), skyData.references.end());
         }
         for (const auto& ref : pinned)
             if (ref) record(*ref, skyHits);
@@ -1192,7 +1258,7 @@ void UpdateLiveNativeRefs(RE::TESWorldSpace* world, RE::GridCellArray& grid, con
                 for (std::uint32_t k = 1u; k <= count; ++k) {
                     const std::uint32_t fid = arr[k];
                     if (!fid) continue;
-                    if (auto* ref = RE::TESForm::LookupByID<RE::TESObjectREFR>(fid))
+                    if (auto ref = PinReference(fid))
                         record(*ref, largeRefHits);
                 }
             }
@@ -1209,7 +1275,7 @@ void UpdateLiveNativeRefs(RE::TESWorldSpace* world, RE::GridCellArray& grid, con
                          std::abs(static_cast<int>(cand.cellY) - curCenter->second)) > scanR + 1)
                 continue;
         }
-        if (auto* ref = RE::TESForm::LookupByID<RE::TESObjectREFR>(cand.formId))
+        if (auto ref = PinReference(cand.formId))
             record(*ref, persistentHits, cand.isFullLod != 0);
     }
 
@@ -1247,6 +1313,7 @@ void UpdateObjectHandoff(RE::TESWorldSpace* world, SkyrimFrameSnapshot& f) {
         runtime.lastEarly = runtime.lastHeld = 0;
         return;
     }
+    Progress(Phase::Handoff);
     const auto start = FrameHitch::Clock::now();
     const auto* scene = RE::BSShaderManager::State::GetSingleton().shadowSceneNode[0];
     const auto* root = RE::Main::WorldRootNode();
@@ -1256,7 +1323,7 @@ void UpdateObjectHandoff(RE::TESWorldSpace* world, SkyrimFrameSnapshot& f) {
     std::string native;
     auto check = [&](std::uint32_t form, std::uint32_t cell, Why& why) {
         using Form = RE::FormType;
-        RE::NiPointer<RE::TESObjectREFR> ref(RE::TESForm::LookupByID<RE::TESObjectREFR>(form));
+        auto ref = PinReference(form);
         // The data leaves out persistent references. The game sets further flags of its own on objects it shows
         // from afar, so its persistent and destroyed bits say nothing here.
         if (!ref || !ref->Is(Form::Reference) || ref->IsDynamicForm() || ref->IsDisabled() || ref->IsDeleted() ||
@@ -1276,6 +1343,8 @@ void UpdateObjectHandoff(RE::TESWorldSpace* world, SkyrimFrameSnapshot& f) {
             if (viewer::CellGridIndex(static_cast<int>(std::floor(at.x / 4096.f)),
                                       static_cast<int>(std::floor(at.y / 4096.f))) != cell) return State::Ignore;
         } else {
+            const LockScope breadcrumb("parent-cell");
+            RE::BSSpinLockGuard cellLock(parent->GetRuntimeData().spinLock);
             if (!parent->IsAttached() || parent->GetRuntimeData().worldSpace != world) return State::Ignore;
             const auto* xy = parent->GetCoordinates();
             if (!xy || viewer::CellGridIndex(xy->cellX, xy->cellY) != cell) return State::Ignore;
@@ -1288,7 +1357,8 @@ void UpdateObjectHandoff(RE::TESWorldSpace* world, SkyrimFrameSnapshot& f) {
         }
         // A buffered cell can have a complete but detached subtree. Only a
         // path to the exterior scene is positive attachment evidence.
-        for (auto* node = model.get(); node; node = node->parent) {
+        auto* node = model.get();
+        for (unsigned depth = 0; node && depth < 128; ++depth, node = node->parent) {
             if (node->GetAppCulled()) {
                 why = Culled;
                 return State::Ignore;
@@ -1312,7 +1382,7 @@ void UpdateObjectHandoff(RE::TESWorldSpace* world, SkyrimFrameSnapshot& f) {
         const auto state = check(form, cell, why);
         if (state == State::Ignore) ++ignored[why];
         if (std::ranges::binary_search(large, form) && ++listed <= 24) {
-            const auto* ref = RE::TESForm::LookupByID<RE::TESObjectREFR>(form);
+            const auto ref = PinReference(form);
             fmt::format_to(std::back_inserter(native), " {:08X}{}:{}{}/{:X}", form,
                            ref && ref->GetParentCell() == world->skyCell ? "s" : "",
                            state == State::Ignore ? "ignored" : state == State::Waiting ? "waiting"
@@ -1369,7 +1439,21 @@ void UpdateGrassHandoff(RE::TESWorldSpace* world) {
                          runtime.frameNumber, e.x, e.y, e.complete, e.native);
 }
 
+unsigned NativeGrassCount(RE::ExtraDataList& list) {
+    // As in CommonLib's ExtraDataList::GetLock (private). GetByType returns
+    // a borrowed pointer *after* dropping the lock. Read the count before
+    // unlocking instead. No cell spinlock is held here.
+    const LockScope breadcrumb("cell.extra");
+    auto& lock = REL::RelocateMemberIfNewer<RE::BSReadWriteLock>(SKSE::RUNTIME_SSE_1_6_629, &list, 0x10, 0x18);
+    RE::BSReadLockGuard guard(lock);
+    for (const auto& entry : list)
+        if (entry.GetType() == RE::ExtraCellGrassData::EXTRADATATYPE)
+            return static_cast<const RE::ExtraCellGrassData&>(entry).grassHandles.size();
+    return 0;
+}
+
 void UpdateCells(RE::TESWorldSpace* world) {
+    Progress(Phase::Cells);
     const HitchScope cells(FrameHitch::Part::Cells);
     runtime.partialCells.clear();
     runtime.attachedCells.clear();
@@ -1386,6 +1470,7 @@ void UpdateCells(RE::TESWorldSpace* world) {
                 mask.ExcludeGrid(center->first, center->second, grid->length);
             for (unsigned i = 0; i < grid->length * grid->length; ++i) {
                 if (auto* cell = grid->cells[i]) {
+                    const LockScope breadcrumb("cell");
                     RE::BSSpinLockGuard lock(cell->GetRuntimeData().spinLock);
                     if (auto* pos = cell->GetCoordinates()) mask.Exclude(pos->cellX, pos->cellY);
                 }
@@ -1424,7 +1509,9 @@ void UpdateCells(RE::TESWorldSpace* world) {
             if (!cell)
                 continue;
             auto& data = cell->GetRuntimeData();
+            const auto grassCount = runtime.settings.objectHandoff ? NativeGrassCount(cell->extraList) : 0u;
             {
+                const LockScope breadcrumb("cell");
                 RE::BSSpinLockGuard cellLock(data.spinLock);
                 if (!cell->IsAttached() || data.worldSpace != world || !data.loadedData)
                     continue;
@@ -1432,9 +1519,7 @@ void UpdateCells(RE::TESWorldSpace* world) {
                 if (!coords) continue;
                 const int cx = coords->cellX, cy = coords->cellY;
                 if (runtime.settings.objectHandoff) {
-                    // Only the length is read. The game fills the list while the cell is live.
-                    const auto* grass = cell->extraList.GetByType<RE::ExtraCellGrassData>();
-                    runtime.attachedCells.push_back({cx, cy, data.loadedData->refsFullyLoaded, grass ? grass->grassHandles.size() : 0u});
+                    runtime.attachedCells.push_back({cx, cy, data.loadedData->refsFullyLoaded, grassCount});
                 }
                 if (!data.loadedData->refsFullyLoaded) {
                     if (runtime.settings.objectHandoff) runtime.partialCells.push_back(viewer::CellGridIndex(cx, cy));
@@ -1467,49 +1552,34 @@ void UpdateCells(RE::TESWorldSpace* world) {
     collect();
     // Large references (uLargeRefLODGridSize / kIsFullLOD) live in world->skyCell,
     // and world-wide persistent references live in world->persistentCell (whose
-    // cellState stays 0/unattached). Pin only nearby references under each cell's
-    // lock, then inspect their scene graphs after release.
-    std::size_t skyMatched{}, persistentMatched{};
-    auto* skyCell = world->skyCell;
-    if (skyCell) {
-        auto& skyData = skyCell->GetRuntimeData();
+    // cellState stays 0/unattached). Never query a parent cell or call into a
+    // reference while holding another cell's lock.
+    auto collectNearby = [&](RE::TESObjectCELL* cell, bool persistent) {
+        if (!cell) return size_t{};
+        auto& data = cell->GetRuntimeData();
         {
-            RE::BSSpinLockGuard cellLock(skyData.spinLock);
-            for (const auto& ref : skyData.references) {
-                if (!ref || ref->IsDisabled() || ref->IsDeleted() || ref->IsMarkedForDeletion())
-                    continue;
-                const auto pos = ref->GetPosition();
-                if (photo::OverridePersistentRef(state.handoffMode, pos.x, pos.y, center->first, center->second,
-                                                 static_cast<int>(grid->length))) {
-                    refs.push_back(ref);
-                    ++skyMatched;
-                }
-            }
-        }
-        collect();
-    }
-    if (auto* persistent = world->persistentCell) {
-        auto& data = persistent->GetRuntimeData();
-        {
+            const LockScope breadcrumb("cell");
             RE::BSSpinLockGuard cellLock(data.spinLock);
-            if (data.worldSpace == world) {
-                for (const auto& ref : data.references) {
-                    if (!ref || ref->IsDisabled() || ref->IsDeleted() || ref->IsMarkedForDeletion())
-                        continue;
-                    auto* parent = ref->GetParentCell();
-                    if (!parent || (parent != persistent && parent != skyCell && parent->GetRuntimeData().worldSpace != world))
-                        continue;
-                    const auto pos = ref->GetPosition();
-                    if (photo::OverridePersistentRef(state.handoffMode, pos.x, pos.y, center->first, center->second,
-                                                     static_cast<int>(grid->length))) {
-                        refs.push_back(ref);
-                        ++persistentMatched;
-                    }
-                }
-            }
+            if (persistent && data.worldSpace != world) return size_t{};
+            refs.assign(data.references.begin(), data.references.end());
         }
+        std::erase_if(refs, [&](const auto& ref) {
+            if (!ref || ref->IsDisabled() || ref->IsDeleted() || ref->IsMarkedForDeletion()) return true;
+            if (persistent) {
+                auto* parent = ref->GetParentCell();
+                if (!parent || (parent != cell && parent != world->skyCell && parent->GetRuntimeData().worldSpace != world))
+                    return true;
+            }
+            const auto pos = ref->GetPosition();
+            return !photo::OverridePersistentRef(state.handoffMode, pos.x, pos.y, center->first, center->second,
+                                                  static_cast<int>(grid->length));
+        });
+        const auto matched = refs.size();
         collect();
-    }
+        return matched;
+    };
+    const auto skyMatched = collectNearby(world->skyCell, false);
+    const auto persistentMatched = collectNearby(world->persistentCell, true);
     state.overriddenCells = overridden;
     state.suppressedGeometries = static_cast<unsigned>(next->shapes.size());
     const bool modeChanged = runtime.handoffBuiltMode != state.handoffMode;
@@ -1538,6 +1608,7 @@ void ClearShadowScene() {
 }
 void AcquireDevice() {
     auto* rd = Renderer::GetRendererDataSingleton();
+    diagnostics::GameWindow(rd ? rd->renderWindows[0].hWnd : nullptr);
     auto* context = rd ? reinterpret_cast<ID3D11DeviceContext*>(rd->context) : nullptr;
     if (runtime.context.Get() == context)
         return;
@@ -1792,9 +1863,10 @@ struct RibbonCapture {
         const UINT header[]{0x314E4252u, x, y, w, h, static_cast<UINT>(colorFormat), colorBytes,
                             static_cast<UINT>(depthFormat), depthBytes, rows[0], rows[1]};
         out.write(reinterpret_cast<const char*>(header), sizeof(header));
+        ReadbackBudget budget;
         auto read = [&](ID3D11Texture2D* staging, UINT startX, UINT startY, UINT bytes, UINT height, bool trace) {
             D3D11_MAPPED_SUBRESOURCE mapped{};
-            if (FAILED(ctx->Map(staging, 0, D3D11_MAP_READ, 0, &mapped)))
+            if (!budget.Map(ctx.Get(), staging, mapped))
                 return false;
             struct Unmap {
                 ID3D11DeviceContext* context;
@@ -1912,7 +1984,7 @@ struct ParentSample {
 
     void Read() {
         auto* data = RE::TESDataHandler::GetSingleton();
-        if (!data || generation != saveGeneration.load() || resetPending.load() || parentLoadPending.load())
+        if (!data || generation != saveGeneration.load() || Transitioning())
             return;
         auto lookup = [&](std::string_view name, bool light) -> std::optional<std::uint32_t> {
             auto* file = light ? data->LookupLoadedLightModByName(name) : data->LookupLoadedModByName(name);
@@ -1920,7 +1992,7 @@ struct ParentSample {
             return LiveSlot(file);
         };
         auto read = [](std::uint32_t id, bool strict = false) -> ParentReading {
-            auto* ref = RE::TESForm::LookupByID<RE::TESObjectREFR>(id);
+            auto ref = PinReference(id);
             if (!ref || ref->GetFormID() != id)
                 return {};
             if (ref->IsDeleted() || !ref->IsPersistent())
@@ -1948,9 +2020,9 @@ struct ParentSample {
                     if (p.empty()) return false;
                     if (!p.starts_with("meshes\\")) p = "meshes\\" + p;
                     if (world::QuestPathHash(p, t.sourceHash) != t.pathHash) return false;
-                    auto* form = RE::TESForm::LookupByID(binding.reference);
-                    if (!form) return true; // The city is normally unloaded from the exterior.
-                    const auto* child = form->As<RE::TESObjectREFR>();
+                    bool present{};
+                    const auto child = PinReference(binding.reference, &present);
+                    if (!present) return true; // The city is normally unloaded from the exterior.
                     if (!child || child->IsDeleted() || child->GetBaseObject() != tree) return false;
                     const auto* space = child->GetWorldspace();
                     if (!space) return false;
@@ -1962,7 +2034,7 @@ struct ParentSample {
                         disabled);
                 });
         }
-        sampled = generation == saveGeneration.load() && !resetPending.load() && !parentLoadPending.load();
+        sampled = generation == saveGeneration.load() && !Transitioning();
     }
 };
 
@@ -2162,12 +2234,14 @@ void TraceWalk(std::uint32_t world) {
 }
 
 void PrepareFrame() {
+    Progress(Phase::Prepare);
     EndRibbonTrace();
     if (!lateReady.load() || runtime.stopped)
         return;
     renderThread.store(::GetCurrentThreadId(), std::memory_order_relaxed);
     if (auto* main = RE::Main::GetSingleton(); main && main->GetRuntimeData().quitGame) {
         runtime.stopped = true;
+        diagnostics::Stop();
         runtime.photoMode.Reset();
         ClearHandoff();
         parentTracking = {};
@@ -2191,7 +2265,9 @@ void PrepareFrame() {
     auto* tes = RE::TES::GetSingleton();
     auto* ui = RE::UI::GetSingleton();
     const bool mainMenu = ui && ui->IsMenuOpen(RE::MainMenu::MENU_NAME);
-    const bool loading = ui && ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME);
+    const bool loading = loadingMenuOpen.load() || (ui && ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME));
+    diagnostics::Pause(!ui || mainMenu || ui->GameIsPaused());
+    diagnostics::Loading(loading || parentLoadPending.load());
     TraceFrameBoundary(foreground, !mainMenu && !loading && !parentLoadPending.load() && !resetPending.load() &&
                                    tes && !tes->interiorCell);
     const HitchScope prepare(FrameHitch::Part::Prepare);
@@ -2215,6 +2291,9 @@ void PrepareFrame() {
     // kPreLoadGame can arrive while the previous save is still on screen.
     // Never start verification or submit draws for that old exterior.
     const bool inactive = mainMenu || parentLoadPending.load();
+    if (!inactive && !loading)
+        if (const auto* notice = staleNotice.exchange(nullptr))
+            RE::SendHUDMessage::ShowHUDMessage(notice);
     auto* world = inactive ? nullptr : Exterior();
     auto* interiorCell = (!inactive && !loading && tes) ? tes->interiorCell : nullptr;
     const auto gridId = world ? world->GetFormID() : 0;
@@ -2223,6 +2302,12 @@ void PrepareFrame() {
     const auto* dataset = child ? child->dataset : world;
     const auto id = dataset ? dataset->GetFormID() : 0;
     const auto cellId = interiorCell ? interiorCell->GetFormID() : 0;
+    if (!loading && !inactive) {
+        const auto* player = RE::PlayerCharacter::GetSingleton();
+        const auto pos = player ? player->GetPosition() : RE::NiPoint3{};
+        auto index = [](float p) { return std::abs(p) < 32768.f * 4096.f ? int(std::floor(p / 4096.f)) : 0; };
+        diagnostics::Location(gridId, index(pos.x), index(pos.y));
+    }
     const bool keepWarm =
         shadow::KeepExteriorWarm(runtime.worldId.value_or(0) != 0, world != nullptr, tes && tes->interiorCell, mainMenu,
                                  loading, runtime.nullExteriorFrames);
@@ -2233,12 +2318,14 @@ void PrepareFrame() {
     const auto screen = loadingScreens.load();
     if (id && (loading || runtime.worldId != id || runtime.seasonScreen != screen)) {
         runtime.seasonScreen = screen;
+        Progress(Phase::Season);
         const auto current = CurrentSeason();
         const auto season = runtime.settings.seasons ? current : 0u;
         if (season != runtime.season || runtime.worldId != id)
             seasonChanged = runtime.backend->SetSeason(id, SeasonTracker::Folder(season));
         runtime.season = season;
     }
+    Progress(Phase::Transition);
     // Limit DXGI queries to entry, exit and occasional checks indoors.
     const bool checkBudget = entering || (runtime.interiorReturn && (id || runtime.frameNumber % 120 == 0));
     const bool discard = inactive || !runtime.settings.enabled || (checkBudget && !runtime.perf.CanKeepExterior());
@@ -2304,12 +2391,14 @@ void PrepareFrame() {
     runtime.inInterior = interiorCell != nullptr;
     runtime.shadowFrame = !mainMenu && !loading && (world != nullptr || interiorCell != nullptr);
     if (runtime.haveDevice && !inactive && id && runtime.worldId == id && runtime.backend->HasPendingDataset()) {
+        Progress(Phase::Upload);
         D3D11StateGuard guard(runtime.pass);
         if (guard)
             runtime.backend->PollPendingDataset(runtime.settings);
     }
     const bool datasetReadyNow = runtime.backend->IsDatasetReady();
     {
+        Progress(Phase::Parents);
         const HitchScope parents(FrameHitch::Part::Parents);
         parentTracking.Update(datasetReadyNow || runtime.settings.UsesPrewarm(), id);
     }
@@ -2332,6 +2421,7 @@ void PrepareFrame() {
         ClearShadowScene();
         std::vector<ShadowMeshData> meshes;
         std::vector<ShadowInstanceData> instances;
+        Progress(Phase::Shadows);
         runtime.shadowRegistry.RebuildFromActiveScene(
             runtime.device.Get(), runtime.context.Get(), world, interiorCell, runtime.settings.shadowBatchIncludeTrees,
             runtime.settings.shadowBatchIncludeAlphaTest, meshes, instances, runtime.backend.get());
@@ -2351,6 +2441,7 @@ void PrepareFrame() {
                              filteredLocalShadowDraws.load(std::memory_order_relaxed), runtime.settings,
                              prevMainPassReady, prevPrivateMain, drawFilter.load(std::memory_order_relaxed), id,
                              prevExteriorWorldRendered);
+    Progress(Phase::Cull);
     UpdateCull(world, loading);
     if (runtime.haveDevice && runtime.exteriorFrame && runtime.frameNumber % 30 == 0) {
         const auto root = Manager::GetLODLandRoot();
@@ -2364,7 +2455,7 @@ void PrepareFrame() {
     const bool wasFull = session.state.full;
     const auto status = session.state.full && active ? runtime.backend->PhotoTextureStatus() : photo::TextureStatus{};
     const bool inExterior = runtime.exteriorFrame && !runtime.inInterior;
-    auto* grid = tes ? tes->gridCells : nullptr;
+    auto* grid = !inactive && !loading && tes ? tes->gridCells : nullptr;
     const auto loadedGrid = photo::NormalizeGridLength(grid ? grid->length : 5u);
     if (const auto* notice =
             session.Advance(requests, runtime.settings, active, batches, GetTickCount64(), status, inExterior, loadedGrid)) {
@@ -2386,10 +2477,13 @@ void PrepareFrame() {
     session.nativeDetail.Apply(session.state.nativeDetailBoost, FindNativeSetting);
     // Dispatch follows native traversal. Rebuild the pinned handoff geometry only
     // when the mode, active cells, grid size or center, or 60-frame async-3D refresh requires it.
-    if (runtime.child && runtime.exteriorFrame) {
+    if (!runtime.exteriorFrame || Transitioning()) {
         ClearHandoff();
+        cellsDirty.store(true);
+    } else if (runtime.child) {
+        ClearHandoff();
+        cellsDirty.exchange(false); // Preserve notifications that arrive during the scan.
         UpdateCells(world); // before the first shadow or reflection, even if main is late
-        cellsDirty.store(false);
     } else if (session.state.handoffMode && !runtime.child) {
         const auto gridCenter = (grid && grid->cells) ? GridCenter(*grid) : std::nullopt;
         const auto curCenter = PhotoCenter(gridCenter, loadedGrid);
@@ -2408,10 +2502,13 @@ void PrepareFrame() {
         cellsDirty.store(true);
     }
     photo::Publish(session.state);
+    Progress(Phase::Native);
 }
 
 thread_local unsigned frameDepth{};
 void Begin(Renderer* renderer, std::uint32_t window) {
+    const bool owner = FrameOwner();
+    if (owner && !window) Progress(Phase::Begin);
     {
         const HitchScope beginHook(FrameHitch::Part::BeginHook,
                                    lateReady.load() && window == 0 &&
@@ -2419,7 +2516,7 @@ void Begin(Renderer* renderer, std::uint32_t window) {
         if (auto original = origBegin.load())
             original(renderer, window);
     }
-    if (!lateReady.load())
+    if (!owner)
         return;
     if (runtime.endInstalled && frameDepth++ != 0)
         return;
@@ -2430,7 +2527,7 @@ void Begin(Renderer* renderer, std::uint32_t window) {
     }
 }
 bool CloseFrame() {
-    if (!lateReady.load() || (frameDepth && --frameDepth != 0))
+    if (!FrameOwner() || (frameDepth && --frameDepth != 0))
         return false;
     EndRibbonTrace();
     ++runtime.frameNumber;
@@ -2440,23 +2537,31 @@ bool CloseFrame() {
 }
 void End(Renderer* renderer) {
     const bool outerClosed = CloseFrame();
-    if (outerClosed) DrawPanel();
+    if (outerClosed) {
+        Progress(Phase::End);
+        DrawPanel();
+    }
     {
         const HitchScope end(FrameHitch::Part::End);
         if (auto original = origEnd.load())
             original(renderer);
     }
+    if (outerClosed) Progress(Phase::Between);
     if (outerClosed && frameHitch.Active())
         frameHitch.MarkBetween(FrameHitch::Clock::now());
 }
 std::uintptr_t Present(std::uint32_t arg) {
     const bool outerClosed = CloseFrame();
-    if (outerClosed) DrawPanel();
+    if (outerClosed) {
+        Progress(Phase::End);
+        DrawPanel();
+    }
     std::uintptr_t result{};
     {
         const HitchScope end(FrameHitch::Part::End);
         result = origPresent.load()(arg);
     }
+    if (outerClosed) Progress(Phase::Between);
     if (outerClosed && frameHitch.Active())
         frameHitch.MarkBetween(FrameHitch::Clock::now());
     return result;
@@ -2526,9 +2631,10 @@ void RenderShadowLight(RE::BSShadowLight* light, ShadowLightKind kind, std::uint
     ActiveShadowLightPass pass;
     const bool onRender = light && lateReady.load() && renderThread.load() == ::GetCurrentThreadId() &&
                           runtime.shadowFrame && !runtime.stopped;
-    const bool kindEnabled = kind == ShadowLightKind::Directional ? runtime.settings.enableShadowCascadeBatching
-                                                                  : runtime.settings.enablePointSpotShadowBatching;
-    const bool active = onRender && runtime.settings.enabled && kindEnabled && runtime.shadowScenePublished &&
+    const bool kindEnabled = onRender && (kind == ShadowLightKind::Directional
+                                             ? runtime.settings.enableShadowCascadeBatching
+                                             : runtime.settings.enablePointSpotShadowBatching);
+    const bool active = onRender && !Transitioning() && runtime.settings.enabled && kindEnabled && runtime.shadowScenePublished &&
                         !shadowRegistryDirty.load() && !resetPending.load() && runtime.backend->IsShadowBatcherReady();
     if (active) {
         pass.light = light;
@@ -2679,7 +2785,7 @@ bool CaptureCascade(CascadeDraw& draw) {
                         D3D11_BOX bx{0, 0, 0, 32, 1, 1};
                         ctx->CopySubresourceRegion(sb.Get(), 0, 0, 0, 0, vsCb0.Get(), 0, &bx);
                         D3D11_MAPPED_SUBRESOURCE mr{};
-                        if (SUCCEEDED(ctx->Map(sb.Get(), 0, D3D11_MAP_READ, 0, &mr))) {
+                        if (SUCCEEDED(ctx->Map(sb.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mr))) {
                             const auto* f = static_cast<const float*>(mr.pData);
                             cbX = f[4];
                             cbY = f[5];
@@ -3069,6 +3175,10 @@ void LogHandoffDraw(const RE::BSRenderPass& pass, std::uint32_t technique, Accum
 }
 
 void Draw(RE::BSRenderPass* pass, std::uint32_t technique, bool alphaTest, std::uint32_t flags) {
+    if (Transitioning()) {
+        if (auto original = origDraw.load()) original(pass, technique, alphaTest, flags);
+        return;
+    }
     if (runtime.handoffSuppressActive.load(std::memory_order_relaxed) && !currentCascade && !tlsShadow && pass &&
         pass->geometry && !resetPending.load(std::memory_order_relaxed) &&
         !parentLoadPending.load(std::memory_order_relaxed)) {
@@ -3402,37 +3512,46 @@ enum class ReflectionPrepResult : std::uint8_t {
 
 ReflectionPrepResult CapturePlane(SkyrimFrameSnapshot& f, Accumulator* acc, bool hasCubeMapRT) {
     auto* water = RE::TESWaterSystem::GetSingleton();
-    if (!water)
-        return hasCubeMapRT ? ReflectionPrepResult::Proceed : ReflectionPrepResult::Proceed;
-    RE::BSSpinLockGuard lock(water->lock);
-    for (auto& reflection : water->waterReflections) {
-        if (reflection && reflection->sorter.get() == acc) {
-            const auto& p = reflection->reflectPlane;
-            const auto flags = reflection->flags.underlying();
-            const auto cls = water::ClassifyReflection(flags, Vector(p.normal), p.constant, hasCubeMapRT);
-            if (cls.kind == water::ReflectionKind::Skip)
-                return ReflectionPrepResult::SkipClean;
-            if (cls.kind == water::ReflectionKind::Cubemap) {
-                f.hasWaterReflectPlane = false;
-                f.waterReflectPlane = {};
-                return ReflectionPrepResult::Proceed;
-            }
-            if (cls.invalidPlane) {
-                if (!runtime.reflectionLoggedInvalidPlane.exchange(true, std::memory_order_relaxed))
-                    spdlog::warn("[Reflection] frame {} invalid planar clip plane normal=({},{},{}) c={} flags=0x{:04X} face={}",
-                                 f.frameNumber, p.normal.x, p.normal.y, p.normal.z, p.constant, flags,
-                                 reflection->currentCubeMapFace);
-                return ReflectionPrepResult::RejectFailure;
-            }
-            f.waterReflectPlane = cls.clipPlane;
-            f.hasWaterReflectPlane = cls.hasClipPlane;
+    if (!water) return ReflectionPrepResult::Proceed;
+    std::optional<RE::NiPlane> plane;
+    std::uint16_t flags{};
+    unsigned count{}, face{};
+    {
+        const LockScope breadcrumb("water");
+        RE::BSSpinLockGuard lock(water->lock);
+        count = water->waterReflections.size();
+        for (const auto& reflection : water->waterReflections) {
+            if (!reflection || reflection->sorter.get() != acc) continue;
+            plane = reflection->reflectPlane;
+            flags = reflection->flags.underlying();
+            face = reflection->currentCubeMapFace;
+            break;
+        }
+    }
+    if (plane) {
+        const auto& p = *plane;
+        const auto cls = water::ClassifyReflection(flags, Vector(p.normal), p.constant, hasCubeMapRT);
+        if (cls.kind == water::ReflectionKind::Skip)
+            return ReflectionPrepResult::SkipClean;
+        if (cls.kind == water::ReflectionKind::Cubemap) {
+            f.hasWaterReflectPlane = false;
+            f.waterReflectPlane = {};
             return ReflectionPrepResult::Proceed;
         }
+        if (cls.invalidPlane) {
+            if (!runtime.reflectionLoggedInvalidPlane.exchange(true, std::memory_order_relaxed))
+                spdlog::warn("[Reflection] frame {} invalid planar clip plane normal=({},{},{}) c={} flags=0x{:04X} face={}",
+                             f.frameNumber, p.normal.x, p.normal.y, p.normal.z, p.constant, flags, face);
+            return ReflectionPrepResult::RejectFailure;
+        }
+        f.waterReflectPlane = cls.clipPlane;
+        f.hasWaterReflectPlane = cls.hasClipPlane;
+        return ReflectionPrepResult::Proceed;
     }
     if (!hasCubeMapRT && !runtime.reflectionLoggedNoMatch.exchange(true, std::memory_order_relaxed))
         spdlog::warn("[Reflection] frame {} kWaterReflectionPass had no matching TESWaterReflections entry (count={}); "
                      "rendering without planar clip plane",
-                     f.frameNumber, water->waterReflections.size());
+                     f.frameNumber, count);
     return ReflectionPrepResult::Proceed;
 }
 
@@ -3492,7 +3611,7 @@ struct EarlyPass {
     const ShadowCamera* camera{};
     bool drawn{};
 };
-EarlyPass* earlyPass{}; // render thread only
+thread_local EarlyPass* earlyPass{}; // points into the current Finish stack
 using BlendedDecalsFn = void (*)(Accumulator*, std::uint32_t);
 std::atomic<BlendedDecalsFn> origBlendedDecals{};
 
@@ -3520,16 +3639,45 @@ bool CaptureNativeLighting(viewer::NativeLightingInputs& in, Renderer& renderer,
     return in.constants[5] && in.constants[6] && in.constants[12] && in.textures[17];
 }
 
+void ReportSession(const RE::TESWorldSpace& world) {
+    if (std::exchange(runtime.summaryWritten, true)) return;
+    try {
+        diagnostics::Session session;
+        const auto version = REL::Module::get().version();
+        session.runtime = version.string(".") + (version.minor() == 5 ? " (SE)" : " (AE)");
+        session.raster = runtime.backend->RasterMode();
+        session.world = world.GetFormID();
+        session.dataset = runtime.worldId.value_or(0);
+        if (const auto* name = world.GetFormEditorID()) session.worldName = name;
+        if (const auto& build = runtime.startup.build)
+            session.recipe = std::format("{} key={:016X}", autocook::Name(build->detail), build->key);
+        else
+            session.recipe = "Data package";
+        ComPtr<IDXGIDevice> dxgi;
+        ComPtr<IDXGIAdapter> adapter;
+        DXGI_ADAPTER_DESC desc{};
+        if (SUCCEEDED(runtime.device.As(&dxgi)) && SUCCEEDED(dxgi->GetAdapter(&adapter)) &&
+            SUCCEEDED(adapter->GetDesc(&desc))) {
+            session.gpu = autocook::Utf8(desc.Description);
+            session.vramMiB = desc.DedicatedVideoMemory >> 20;
+        }
+        diagnostics::Summary(std::move(session));
+    } catch (...) {
+        spdlog::warn("[Session Summary] adapter or cache information unavailable");
+    }
+}
+
 void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observed,
               const ShadowCamera& preFinishShadow, MainStage stage = MainStage::Complete) {
     if (renderThread.load(std::memory_order_relaxed) != ::GetCurrentThreadId() || !runtime.haveDevice ||
-        runtime.stopped || resetPending.load() || parentLoadPending.load())
+        runtime.stopped || Transitioning())
         return;
     if (reflection && (!runtime.settings.enabled || !runtime.settings.enableWaterReflections))
         return;
     const bool observeTraversal = !reflection && (runtime.settings.traversalRun || runtime.perf.traversal.id);
     if (!runtime.settings.enabled && !observeTraversal)
         return;
+    Progress(reflection ? Phase::Reflection : Phase::Render);
     const HitchScope dispatch(reflection ? FrameHitch::Part::Reflection : FrameHitch::Part::Main);
     auto* world = Exterior();
     if (!world || !runtime.exteriorFrame || runtime.gridWorldId != world->GetFormID() ||
@@ -3791,6 +3939,7 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
     }
     if (!runtime.settings.enabled)
         return;
+    if (Transitioning()) return;
     if (!reflection && !runtime.photoMode.state.handoffMode && cellsDirty.exchange(false))
         UpdateCells(world);
     f.hiddenFormIds = (reflection || !runtime.handoffSuppressActive.load(std::memory_order_relaxed))
@@ -3958,7 +4107,11 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
             runtime.backend->OnRenderOverlays(f);
         } else {
             if (!observing) UpdateObjectHandoff(world, f);
+            Progress(Phase::Render);
             runtime.backend->OnRenderDistantWorld(f);
+            if (!runtime.summaryWritten && !observing && runtime.backend->IsDatasetReady() &&
+                (stage != MainStage::Surfaces || runtime.backend->NativeLightingResolved()))
+                ReportSession(*world);
         }
         if (stage == MainStage::Surfaces) {
             const bool drawn = runtime.backend->IsDatasetReady() && runtime.backend->NativeLightingResolved();
@@ -4036,7 +4189,7 @@ void ShadeNativeSun(const ShadowCamera& camera, bool ground = false);
 // The game's coarse ground is only known to ignore the shadow mask without Community Shaders.
 bool shadeCoarseGround{};
 void BlendedDecals(Accumulator* self, std::uint32_t flags) {
-    if (auto* pass = earlyPass; pass && pass->owner == self && shadeCoarseGround) ShadeNativeSun(*pass->camera, true);
+    if (auto* pass = earlyPass; pass && pass->owner == self && !Transitioning() && shadeCoarseGround) ShadeNativeSun(*pass->camera, true);
     // Before the original call: decals then also land on the new surfaces, and the
     // renderer lights and composites them together with its own.
     if (auto* pass = earlyPass; pass && pass->owner == self && !pass->drawn &&
@@ -4119,6 +4272,7 @@ void ShadeNativeSun(const ShadowCamera& camera, bool ground) {
             // This pass precedes UpdateCells. Take the same locked snapshot
             // here, independent of photo overrides and the grass handoff.
             auto& data = cell->GetRuntimeData();
+            const LockScope breadcrumb("cell");
             RE::BSSpinLockGuard lock(data.spinLock);
             if (!cell->IsAttached() || data.worldSpace != world || !data.loadedData) continue;
             if (const auto* at = cell->GetCoordinates())
@@ -4160,7 +4314,7 @@ void ShadowMasks(bool a_arg) {
     origShadowMasks.load()(a_arg);
     if (renderThread.load(std::memory_order_relaxed) != ::GetCurrentThreadId() ||
         !runtime.settings.enabled || !runtime.haveDevice || !runtime.context || runtime.stopped || runtime.inInterior ||
-        !runtime.worldId.value_or(0) || resetPending.load())
+        !runtime.worldId.value_or(0) || Transitioning())
         return;
     shadowMaskFrame = runtime.frameNumber;
     FadeGround();
@@ -4172,6 +4326,14 @@ void InstallShadowMaskHook() {
 }
 
 void Finish(Accumulator* self, std::uint32_t flags) {
+    // Workers may submit native passes. Do not let them inspect mutable frame
+    // state, capture targets, enter an owner's early pass, or touch its context.
+    if (renderThread.load(std::memory_order_relaxed) != GetCurrentThreadId() || Transitioning() || runtime.stopped) {
+        auto* previous = std::exchange(dispatching, self);
+        origFinish.load()(self, flags);
+        dispatching = previous;
+        return;
+    }
     const auto mode = self->GetRuntimeData().renderMode;
     const bool shadowModeMatch =
         tlsShadow && tlsShadow->light &&
@@ -4346,24 +4508,15 @@ void GuardedObjectBlockDetach(RE::BGSDistantObjectBlock* self) {
 
 void GuardedQueuedObjectFinish(void* taskPtr) {
     auto* task = static_cast<QueuedObjectInitialLoadLayout*>(taskPtr);
-    if (!task || !task->terrainNode) {
+    if (!guards::CanFinishQueuedObject(task)) {
         const auto n = guardedNullObjectBlockFinishes.fetch_add(1, std::memory_order_relaxed) + 1;
         if (n <= 8 || (n & (n - 1)) == 0) {
             spdlog::warn("[ObjectLOD] Prevented crash: BGSQueuedObjectInitialLoad::Finish with null {} (count={}).",
-                         task ? "terrainNode" : "task", n);
+                         !task ? "task" : !task->terrainNode ? "terrainNode" : "objectLayer", n);
         }
         return;
     }
     auto* node = task->terrainNode;
-    if (!task->objectLayer && !node->objects) {
-        const auto n = guardedNullObjectBlockFinishes.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (n <= 8 || (n & (n - 1)) == 0) {
-            spdlog::warn("[ObjectLOD] Prevented crash: BGSQueuedObjectInitialLoad::Finish null objectLayer "
-                         "(count={}, level={}, baseCell=({}, {})).",
-                         n, node->GetLODLevel(), node->baseCellX, node->baseCellY);
-        }
-        return;
-    }
     if (const auto orig = origQueuedObjectFinish.load(std::memory_order_acquire))
         orig(taskPtr);
     const auto* objLayer =
@@ -4592,13 +4745,13 @@ void ReportStaleBuild(const std::string& reason) {
     }
     spdlog::warn("[Cache] The build does not match the loaded game: {}. {}", reason,
                  again ? "It is built again at the next launch." : "The last build was made for the same reason, so it is left alone.");
-    if (auto* tasks = SKSE::GetTaskInterface())
-        tasks->AddTask([again] {
-            RE::SendHUDMessage::ShowHUDMessage(again ? "SkyrimNanite: your mods changed. The distance is rebuilt at the next launch."
-                                                     : "SkyrimNanite: the distance does not match your mods. See its settings.");
-        });
+    // The owner may be joining a cancelled load during device replacement.
+    // Never enter the game task queue from this worker.
+    staleNotice.store(again ? "SkyrimNanite: your mods changed. The distance is rebuilt at the next launch."
+                            : "SkyrimNanite: the distance does not match your mods. See its settings.");
 }
 void InstallEarlyHooks(Startup startup, std::unique_ptr<IRuntimeNaniteBackend> backend) {
+    startupThread = GetCurrentThreadId();
     runtime.startup = std::move(startup);
     if (!runtime.startup.cache.empty()) {
         // One texture for all worlds. Only there if the mods' own is too dark.
@@ -4857,37 +5010,44 @@ void InstallLateHooks() {
     }
     if (auto* ui = RE::UI::GetSingleton()) ui->AddEventSink<RE::MenuOpenCloseEvent>(&events);
     if (const auto mod = ::GetModuleHandleW(L"po3_SeasonsOfSkyrim.dll")) {
-        std::scoped_lock lock(seasonLock);
-        seasons.Settings(ReadText("Data/SKSE/Plugins/po3_SeasonsOfSkyrim.ini"));
+        const auto ini = ReadText("Data/SKSE/Plugins/po3_SeasonsOfSkyrim.ini");
+        {
+            std::scoped_lock lock(seasonLock);
+            seasons.Settings(ini);
+        }
         // Version 2 and later. Older versions only tell scripts about a forced season.
         forcedSeason = reinterpret_cast<ForcedSeasonFn>(::GetProcAddress(mod, "GetSeasonOverride"));
         spdlog::info("[Seasons] following Seasons of Skyrim, enabled={} forcedSeasonExport={}", runtime.settings.seasons,
                      forcedSeason != nullptr);
     }
-    AcquireDevice();
+    // Only the frame owner may initialize or replace the immediate context.
     RegisterPhotoMenu();
     runtime.inputInstalled = SettingsPanel::ListenToInput();
     spdlog::info("[Panel] {} opens the settings, input={} drawing={}", runtime.settings.menuKey.Text(), runtime.inputInstalled,
                  runtime.presentInstalled);
     InstallNativeLightingHook();
     InstallShadowMaskHook();
+    diagnostics::Start();
     lateReady.store(true);
     if (auto logger = spdlog::default_logger())
         logger->flush();
 }
 void SeasonLoadSave(std::string_view save) {
-    std::scoped_lock lock(seasonLock);
     if (save.empty()) return;
     if (save.ends_with(".ess")) save.remove_suffix(4);
     const auto list = ReadText("Data/Seasons/Serialization.ini");
-    seasons.LoadSave(SeasonTracker::Value(list, "Saves", save));
+    const auto entry = SeasonTracker::Value(list, "Saves", save);
+    std::scoped_lock lock(seasonLock);
+    seasons.LoadSave(entry);
 }
 void SeasonSaveGame() {
     if (!Exterior()) return;
+    const auto month = CalendarMonth();
     std::scoped_lock lock(seasonLock);
-    seasons.Save(CalendarMonth());
+    seasons.Save(month);
 }
 void InvalidateWorld(bool loadingSave) {
+    diagnostics::Loading(true);
     parentLoadPending.store(loadingSave);
     ++saveGeneration;
     drawFilter.store(0);

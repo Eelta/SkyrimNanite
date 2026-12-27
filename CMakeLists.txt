@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 
 project(
     SkyrimNanite
-    VERSION 0.2.2
+    VERSION 0.2.3
     LANGUAGES C CXX
 )
 
@@ -387,6 +387,7 @@ if(SNAN_BUILD_PLUGIN)
 
     add_library(SkyrimNanite SHARED
         src/skse/Plugin.cpp
+        src/skse/SessionDiagnostics.cpp
         src/skse/PhotoMenu.cpp
         src/skse/PhotoCapture.cpp
         src/skse/PhotoSourceSession.cpp

@@ -2,6 +2,7 @@
 #include "ActiveCellMask.h"
 #include "Config.h"
 #include "PhotoControls.h"
+#include "RasterStatus.h"
 #include "core/ShadowBatchFormat.h"
 #include "viewer/PersistentRefCandidate.h"
 #include "viewer/DistantSun.h"
@@ -234,9 +235,11 @@ class IRuntimeNaniteBackend {
     // owes the grass and effects that belong on top of the finished image.
     virtual bool NativeLightingLoaded() const { return false; }
     virtual bool NativeLightingResolved() const { return false; }
+    virtual const char* RasterMode() const { return "HW"; }
     virtual void OnRenderOverlays(const SkyrimFrameSnapshot&) {}
     // Render thread only, immediately after OnRenderWaterReflection.
     virtual bool LastReflectionSucceeded() const { return true; }
+    virtual RasterStatus MainRasterStatus() const { return {}; }
     // Render thread only, immediately after OnRenderDistantWorld. Nonzero
     // only when both companion captures succeeded in that call.
     virtual std::uint32_t ImageTraceId() const { return 0; }

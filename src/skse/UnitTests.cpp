@@ -9,6 +9,10 @@
 #include "GrassHandoff.h"
 #include "ObjectHandoff.h"
 #include "SeasonTracker.h"
+#include "SessionDiagnostics.h"
+#include "ReadbackBudget.h"
+#include "WorldLoader.h"
+#include <semaphore>
 #include "ImageFogHistory.h"
 #include "EnbExterior.h"
 #include <limits>
@@ -27,6 +31,205 @@
 
 using namespace snan::skse;
 using Microsoft::WRL::ComPtr;
+
+TEST_CASE("Session support block contains the selected renderer and excludes profile paths", "[stability]") {
+    diagnostics::Session session;
+    session.runtime = "1.6.1170.0 (AE)";
+    session.gpu = "RTX test";
+    session.vramMiB = 16384;
+    session.world = 60;
+    session.dataset = 60;
+    session.worldName = "Tamriel";
+    session.host = "CS 2.1.3.0";
+    session.lighting = "Linear Lighting=runtime ACEScg=true";
+    session.recipe = R"(C:\Users\private user\cache\High)";
+    session.bos = "3.4.1.1";
+    session.swaps = 18742;
+    for (const auto* mode : {"HW", "NVAPI", "SM5"}) {
+        session.raster = mode;
+        const auto message = session.Format();
+        CHECK(message.starts_with("[Session Summary]\n"));
+        CHECK(message.find("[Session Summary]", 1) == message.npos);
+        CHECK(message.contains("SkyrimNanite " + diagnostics::Version()));
+        CHECK(message.contains("Skyrim 1.6.1170.0 (AE)"));
+        CHECK(message.contains("GPU RTX test | VRAM 16384 MiB"));
+        CHECK(message.contains("CS 2.1.3.0 | Linear Lighting=runtime ACEScg=true"));
+        CHECK(message.contains(std::string("SoftwareRaster=") + mode));
+        CHECK(message.contains("High | World Tamriel (0000003C)"));
+        CHECK(message.contains("BOS 3.4.1.1 | Active swaps (registered rules)=18742"));
+        CHECK_FALSE(message.contains("private user"));
+        CHECK_FALSE(message.contains("C:"));
+    }
+    session.recipe = "C:/Users/Alice/build\nfake";
+    session.swaps.reset();
+    CHECK(session.Format().contains("build fake"));
+    CHECK_FALSE(session.Format().contains("Alice"));
+    CHECK(diagnostics::Label("C:/Users/Alice") == "<redacted>");
+    CHECK(session.Format().ends_with("=unknown"));
+    CHECK(diagnostics::RedactProfiles(R"(C:\Users\Test User\file and D:/USERS/Other/log)") ==
+          R"(C:\Users\<redacted>\file and D:/USERS/<redacted>/log)");
+    CHECK(diagnostics::RedactProfiles("Data/SKSE/Plugins") == "Data/SKSE/Plugins");
+    CHECK(diagnostics::RedactProfiles(R"(C:\\Users\\Private\\log)") == R"(C:\\Users\\<redacted>\\log)");
+}
+
+TEST_CASE("Community Shaders settings distinguish disabled, dynamic, and unavailable lighting", "[stability]") {
+    using diagnostics::HostLighting;
+    CHECK(HostLighting("") == "Linear Lighting=unknown ACEScg=unknown");
+    CHECK(HostLighting(R"({"General":{"Post Processing Mode":"PostProcessing"}})") ==
+          "Linear Lighting=runtime ACEScg=false (settings)");
+    CHECK(HostLighting(R"({"Linear Lighting":{"enableACEScg": true}})") ==
+          "Linear Lighting=runtime ACEScg=true (settings)");
+    CHECK(HostLighting(R"({"Disable at Boot":{"LinearLighting":1},"Linear Lighting":{"enableACEScg":true}})") ==
+          "Linear Lighting=disabled ACEScg=false (settings)");
+    CHECK(HostLighting(R"({"Disable at Boot":{"PostProcessing":true}})") ==
+          "Linear Lighting=disabled ACEScg=false (settings)");
+}
+
+TEST_CASE("BOS support counts resolved swaps only, and never invents a missing count", "[stability]") {
+    constexpr auto log = "[time] 777 swaps found\r\n[time] ************RESULT************\r\n"
+                         "[time] 507 form-form swaps\r\n[time] 509 conditional form swaps\r\n"
+                         "[time] 17726 ref-form swaps\r\n[time] 1065 ref property overrides\r\n"
+                         "[time] **********CONFLICTS***********\r\n[time] 88 swaps\r\n";
+    CHECK(diagnostics::RegisteredSwaps(log) == 18742);
+    CHECK_FALSE(diagnostics::RegisteredSwaps("10 swaps found"));
+    CHECK_FALSE(diagnostics::RegisteredSwaps("**RESULT**\n100 form-form swaps\n"));
+    CHECK_FALSE(diagnostics::RegisteredSwaps("**RESULT**\ninvalid swaps\n****END****"));
+    CHECK(diagnostics::RegisteredSwaps("**RESULT**\n0 ref-form swaps\n****END****") == 0);
+}
+
+TEST_CASE("The stall timer emits once after twelve seconds and rearms on progress", "[stability]") {
+    using namespace diagnostics;
+    StallDetector detector;
+    const auto stalled = StallDetector::Sample(2000, Phase::Cells);
+    CHECK_FALSE(detector.Poll(30000, 0, false));
+    CHECK_FALSE(detector.Poll(1999, stalled, false));
+    CHECK_FALSE(detector.Poll(14000, stalled, false));
+    CHECK(detector.Poll(14001, stalled, false));
+    CHECK_FALSE(detector.Poll(54000, stalled, false));
+    const auto menu = StallDetector::Sample(54000, Phase::Between);
+    CHECK_FALSE(detector.Poll(99000, menu, true));
+    const auto loading = StallDetector::Sample(99001, Phase::Transition);
+    CHECK_FALSE(detector.Poll(150000, loading, true));
+    const auto resumed = StallDetector::Sample(150000, Phase::Upload);
+    CHECK_FALSE(detector.Poll(150001, resumed, false));
+    CHECK(detector.Poll(162001, resumed, false));
+    CHECK_FALSE(detector.Poll(180000, resumed, false));
+}
+
+TEST_CASE("A background or minimized game gets a full stall timeout on return", "[stability]") {
+    using namespace diagnostics;
+    StallDetector detector;
+    const auto sample = StallDetector::Sample(1000, Phase::Between);
+    CHECK_FALSE(detector.Poll(2000, sample, false, true));
+    CHECK_FALSE(detector.Poll(3000, sample, false, false));
+    CHECK_FALSE(detector.Poll(60000, sample, false, false));
+    CHECK_FALSE(detector.Poll(61000, sample, false, true));
+    CHECK_FALSE(detector.Poll(73000, sample, false, true));
+    CHECK(detector.Poll(73001, sample, false, true));
+    CHECK_FALSE(detector.Poll(74000, sample, false, false));
+    CHECK_FALSE(detector.Poll(80000, sample, false, true));
+    CHECK_FALSE(detector.Poll(93000, sample, false, true));
+    CHECK(detector.Poll(106000, StallDetector::Sample(93500, Phase::Render), false, true));
+}
+
+TEST_CASE("Frame ownership and form-map lifetime are preserved across worker callbacks", "[stability]") {
+    CHECK(diagnostics::OwnsFrame(7, 7, 3));
+    CHECK_FALSE(diagnostics::OwnsFrame(3, 7, 3));
+    CHECK(diagnostics::OwnsFrame(3, 0, 3));
+    CHECK_FALSE(diagnostics::OwnsFrame(4, 0, 3));
+    struct Guard {
+        bool& held;
+        explicit Guard(bool& value) : held(value) { held = true; }
+        ~Guard() { held = false; }
+    };
+    bool held{};
+    auto owner = std::make_shared<int>(42);
+    const auto ref = diagnostics::PinUnderLock<Guard>(held, [&] {
+        CHECK(held);
+        return owner.get();
+    }, [&](int* raw) {
+        CHECK(held);
+        CHECK(raw == owner.get());
+        return owner;
+    });
+    owner.reset();
+    CHECK_FALSE(held);
+    CHECK(*ref == 42);
+}
+
+TEST_CASE("A blocked world load cannot accumulate workers or publish a superseded request", "[stability]") {
+    using namespace std::chrono_literals;
+    std::binary_semaphore entered(0), resume(0), done(0);
+    std::atomic<bool> cancelled{}, ranObsolete{};
+    WorldLoader loader;
+    loader.Submit([&](std::stop_token stop) {
+        entered.release();
+        (void)resume.try_acquire_for(5s);
+        cancelled = stop.stop_requested();
+    });
+    REQUIRE(entered.try_acquire_for(5s));
+    for (int i = 0; i < 32; ++i)
+        loader.Submit([&](std::stop_token) { ranObsolete = true; });
+    loader.Submit([&](std::stop_token stop) { if (!stop.stop_requested()) done.release(); });
+    resume.release();
+    REQUIRE(done.try_acquire_for(5s));
+    loader.Shutdown();
+    CHECK(cancelled.load());
+    CHECK_FALSE(ranObsolete.load());
+    loader.Submit([&](std::stop_token) { done.release(); });
+    REQUIRE(done.try_acquire_for(5s));
+    loader.Shutdown();
+}
+
+TEST_CASE("Queued object finish must never install null over an existing layer", "[stability]") {
+    int oldLayer{}, replacement{};
+    struct Node { int* objects; } node{&oldLayer};
+    struct Task { Node* terrainNode; int* objectLayer; } task{&node, nullptr};
+    CHECK_FALSE(guards::CanFinishQueuedObject<Task>(nullptr));
+    CHECK_FALSE(guards::CanFinishQueuedObject(&task));
+    node.objects = nullptr;
+    CHECK_FALSE(guards::CanFinishQueuedObject(&task));
+    task.objectLayer = &replacement;
+    CHECK(guards::CanFinishQueuedObject(&task));
+    node.objects = &oldLayer;
+    CHECK(guards::CanFinishQueuedObject(&task));
+    task.terrainNode = nullptr;
+    CHECK_FALSE(guards::CanFinishQueuedObject(&task));
+}
+
+TEST_CASE("A busy GPU query slot stays in flight in the plugin", "[stability]") {
+    snan::viewer::RendererConfig config;
+    CHECK(config.CanRecord(true));
+    config.nonblockingReadback = true;
+    CHECK(config.CanRecord(false));
+    CHECK_FALSE(config.CanRecord(true));
+}
+
+TEST_CASE("A stuck staging copy exhausts one budget across all optional readbacks", "[stability]") {
+    struct Context {
+        unsigned polls{}, flushes{};
+        HRESULT result{DXGI_ERROR_WAS_STILL_DRAWING};
+        HRESULT Map(ID3D11Resource*, UINT, D3D11_MAP, UINT flags, D3D11_MAPPED_SUBRESOURCE*) {
+            CHECK(flags == D3D11_MAP_FLAG_DO_NOT_WAIT);
+            ++polls;
+            return result;
+        }
+        void Flush() { ++flushes; }
+    } ctx;
+    ReadbackBudget budget;
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    std::chrono::steady_clock::time_point time{};
+    const auto now = [&] { return time += std::chrono::milliseconds(100); };
+    CHECK_FALSE(budget.Map(&ctx, nullptr, mapped, now));
+    CHECK(ctx.flushes == 1);
+    const auto polls = ctx.polls;
+    CHECK(polls == 5);
+    CHECK_FALSE(budget.Map(&ctx, nullptr, mapped, now));
+    CHECK(ctx.polls == polls);
+    ctx.result = S_OK;
+    CHECK(ReadbackBudget{}.Map(&ctx, nullptr, mapped, now));
+    CHECK(ctx.flushes == 1);
+}
 
 TEST_CASE("LOD follows only opted-in parent links and prefers an own cache", "[parentlod]") {
     struct Space {

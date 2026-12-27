@@ -16,6 +16,7 @@ enum class DistantFxKind : uint8_t {
     Fire = 3,
     Window = 4,
     Lamp = 5,
+    FireGlow = 6, // Only additive cards. The opaque draw owns the hearth and embers.
 };
 
 enum FxMaterialFlags : uint32_t {
@@ -34,7 +35,7 @@ enum FxMaterialFlags : uint32_t {
     kFxFlagOpaqueEmissive = 1u << 11u,// BSLightingShaderProperty self-emissive coals/embers
     kFxFlagGlowMap = 1u << 12u,       // greyscaleSlice stores a BSLSP glow map (_g.dds)
     kFxFlagBillboardZ = 1u << 13u,    // Cylindrical Z-axis billboard (for fire flame cards)
-    kFxFlagExternalWindow = 1u << 14u, // Untextured additive pane, lit by the placement's XEMI
+    kFxFlagExternalWindow = 1u << 14u, // Additive pane lit by the placement's XEMI
     kFxFlagLampGlow = 1u << 15u,     // Only the luminous part of an alpha-tested lamp
 };
 

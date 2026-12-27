@@ -2,11 +2,26 @@
 #include "NaniteRuntimeBackend.h"
 #include "SkyrimHookLayer.h"
 #include "Startup.h"
+#include "SessionDiagnostics.h"
 #include "TerrainNodeGuards.h"
+#include <spdlog/pattern_formatter.h>
 
 namespace {
 using namespace snan::skse;
 Startup startup;
+class SupportFormatter final : public spdlog::formatter {
+    spdlog::pattern_formatter standard;
+  public:
+    void format(const spdlog::details::log_msg& message, spdlog::memory_buf_t& destination) override {
+        const std::string_view text(message.payload.data(), message.payload.size());
+        if (text.find_first_of("/\\") == text.npos) return standard.format(message, destination);
+        auto safe = message;
+        const auto redacted = diagnostics::RedactProfiles(text);
+        safe.payload = spdlog::string_view_t(redacted.data(), redacted.size());
+        standard.format(safe, destination);
+    }
+    std::unique_ptr<spdlog::formatter> clone() const override { return std::make_unique<SupportFormatter>(); }
+};
 std::filesystem::path GameFolder() {
     std::wstring exe(32768, 0);
     exe.resize(::GetModuleFileNameW(nullptr, exe.data(), DWORD(exe.size())));
@@ -28,10 +43,10 @@ void Message(SKSE::MessagingInterface::Message* message) {
         break;
     case SKSE::MessagingInterface::kNewGame:
     case SKSE::MessagingInterface::kPreLoadGame:
+        InvalidateWorld(message->type == SKSE::MessagingInterface::kPreLoadGame);
         SeasonLoadSave(message->type == SKSE::MessagingInterface::kPreLoadGame && message->data
                            ? std::string_view(static_cast<const char*>(message->data), message->dataLen)
                            : std::string_view{});
-        InvalidateWorld(message->type == SKSE::MessagingInterface::kPreLoadGame);
         break;
     case SKSE::MessagingInterface::kSaveGame:
         SeasonSaveGame();
@@ -49,7 +64,7 @@ bool Supported(const REL::Version& runtime) {
 extern "C" __declspec(dllexport) constinit auto SKSEPlugin_Version = []() noexcept {
     SKSE::PluginVersionData version{};
     version.PluginName("SkyrimNanite");
-    version.PluginVersion(REL::Version{0, 2, 2});
+    version.PluginVersion(REL::Version{diagnostics::major, diagnostics::minor, diagnostics::patch});
     version.UsesAddressLibrary();
     version.UsesUpdatedStructs();
     return version;
@@ -69,13 +84,14 @@ extern "C" __declspec(dllexport) bool SKSEPlugin_Load(const SKSE::LoadInterface*
     if (auto dir = SKSE::log::log_directory()) {
         auto sink = std::make_shared<spdlog::sinks::basic_file_sink_mt>((*dir / "SkyrimNanite.log").string(), true);
         auto log = std::make_shared<spdlog::logger>("SkyrimNanite", sink);
+        log->set_formatter(std::make_unique<SupportFormatter>());
         // Avoid synchronous fflush() on every info log from the render thread; flush on warnings/errors
         // and explicitly at lifecycle/diagnostic checkpoints.
         log->flush_on(spdlog::level::warn);
         spdlog::set_default_logger(std::move(log));
     }
     SKSE::AllocTrampoline(128);
-    spdlog::info("SkyrimNanite loaded on {} (plugin 0.2.2)", skse->RuntimeVersion().string());
+    spdlog::info("SkyrimNanite loaded on {} (plugin {})", skse->RuntimeVersion().string(), diagnostics::Version());
     if (auto logger = spdlog::default_logger())
         logger->flush();
     const auto* bus = SKSE::GetMessagingInterface();

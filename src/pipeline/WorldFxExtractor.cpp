@@ -139,14 +139,17 @@ void extractShapeFx(NifFile& file,
     const auto* alpha = file.GetAlphaProperty(shape);
     const bool window = kind == world::DistantFxKind::Window;
     const bool lamp = kind == world::DistantFxKind::Lamp;
+    const bool glowOnly = kind == world::DistantFxKind::FireGlow;
+    const bool fire = kind == world::DistantFxKind::Fire || glowOnly;
+    if (glowOnly && (!effect || !(f1 & SLSF1_ZBUFFER_TEST) || (f2 & SLSF2_ZBUFFER_WRITE) ||
+                     !alpha || (alpha->flags & 0x1ffu) != 13u || (f1 & SLSF1_EXTERNAL_EMITTANCE)))
+        return;
     if (window) {
-        // Dragonsreach's split circles are actual additive triangles. They
-        // carry vertex colour/alpha and external emittance, but no texture.
-        // Never substitute white for a missing authored texture.
-        if (!effect || underBillboard || !(f1 & SLSF1_EXTERNAL_EMITTANCE) ||
+        // Require an actual SRC_ALPHA, ONE overlay, never the solid window
+        // underneath it. Riften uses both effect and lighting properties.
+        if (underBillboard || !(f1 & SLSF1_EXTERNAL_EMITTANCE) ||
             !(f1 & SLSF1_ZBUFFER_TEST) || (f2 & SLSF2_ZBUFFER_WRITE) ||
-            !alpha || (alpha->flags & 0x1ffu) != 13u || !effect->sourceTexture.get().empty() ||
-            !effect->greyscaleTexture.get().empty() || !shape->name.get().starts_with("WindowGlow"))
+            !alpha || (alpha->flags & 0x1ffu) != 13u || !shape->name.get().starts_with("WindowGlow"))
             return;
     }
     // Solid self-lit lanterns already go through NaniteDraw. Only add the
@@ -164,10 +167,35 @@ void extractShapeFx(NifFile& file,
     if (!std::isfinite(uvOffset.u)) uvOffset.u = 0.f;
     if (!std::isfinite(uvOffset.v)) uvOffset.v = 0.f;
 
-    if (effect) {
+    if (window && lighting) {
+        // Riften stores the additive mask in slot zero instead of the
+        // ordinary opaque material's slot two. Its colour comes from XEMI.
+        std::string mask;
+        file.GetTextureSlot(shape, mask, 0);
+        srcTex = normalizeTexturePath(mask);
+        if (lighting->GetShaderType() != BSLSP_GLOWMAP || !(f2 & SLSF2_GLOW_MAP) ||
+            !srcTex.ends_with("_g.dds") || world::IsDisallowedFxTexturePath(srcTex) ||
+            !std::isfinite(lighting->emissiveMultiple) || lighting->emissiveMultiple <= 0.f ||
+            !std::isfinite(lighting->alpha) || lighting->alpha <= 0.f)
+            return;
+        mat.flags = world::kFxFlagExternalWindow | world::kFxFlagAdditive;
+        if (f2 & SLSF2_DOUBLE_SIDED) mat.flags |= world::kFxFlagDoubleSided;
+        if ((f2 & SLSF2_VERTEX_COLORS) && shape->HasVertexColors()) mat.flags |= world::kFxFlagVertexColor;
+        if ((f1 & SLSF1_VERTEX_ALPHA) && shape->HasVertexColors()) mat.flags |= world::kFxFlagVertexAlpha;
+        mat.baseColor[3] = std::min(lighting->alpha, 1.f);
+        mat.baseColorScale = std::min(lighting->emissiveMultiple, 8.f);
+    } else if (effect) {
         srcTex = normalizeTexturePath(effect->sourceTexture.get());
         greyTex = normalizeTexturePath(effect->greyscaleTexture.get());
-        if (!window && world::IsDisallowedFxTexturePath(srcTex)) {
+        // The lighthouse's outer halo covers the whole tower at distance.
+        // Keep the core and inner glow, and skip the black light proxy.
+        if (glowOnly && (srcTex == "textures\\effects\\glowbig.dds" ||
+                         srcTex == "textures\\effects\\pp_black.dds"))
+            return;
+        if (window && (!effect->greyscaleTexture.get().empty() ||
+                       (!effect->sourceTexture.get().empty() && !srcTex.ends_with("_g.dds"))))
+            return;
+        if ((!window || !srcTex.empty()) && world::IsDisallowedFxTexturePath(srcTex)) {
             ++skippedCount;
             return;
         }
@@ -178,7 +206,7 @@ void extractShapeFx(NifFile& file,
             return;
         }
         // Reject billboard cards on waterfalls/rapids (spray puffs).
-        if (underBillboard && kind != world::DistantFxKind::Fire) {
+        if (underBillboard && !fire) {
             ++skippedCount;
             return;
         }
@@ -210,7 +238,7 @@ void extractShapeFx(NifFile& file,
         }
         if (kind == world::DistantFxKind::Waterfall || kind == world::DistantFxKind::Rapids ||
             (f2 & SLSF2_EFFECT_LIGHTING) != 0u) {
-            if (kind != world::DistantFxKind::Fire && !window)
+            if (!fire && !window)
                 mat.flags |= world::kFxFlagLit;
         }
         // textureClampMode: bit 1 = wrap S (U), bit 0 = wrap T (V)
@@ -559,7 +587,7 @@ world::FxCatalog ExtractWorldFxAssets(const world::ScannedWorldspace& world,
             const auto srcIt = texSliceMap.find(sm.sourceTexPath);
             if (srcIt != texSliceMap.end())
                 sm.material.sourceSlice = srcIt->second;
-            else if (!(sm.material.flags & world::kFxFlagExternalWindow))
+            else if (!sm.sourceTexPath.empty() || !(sm.material.flags & world::kFxFlagExternalWindow))
                 continue;
             if (!sm.greyscaleTexPath.empty()) {
                 if (const auto greyIt = texSliceMap.find(sm.greyscaleTexPath); greyIt != texSliceMap.end()) {
@@ -634,7 +662,7 @@ void BindWorldFxInstances(world::FxCatalog& catalog, const world::ScannedWorldsp
         const auto kind = static_cast<world::DistantFxKind>(catalog.assets[it->second].kind);
         if (kind == world::DistantFxKind::Waterfall) ++stats.waterfallInstances;
         else if (kind == world::DistantFxKind::Rapids) ++stats.rapidsInstances;
-        else if (kind == world::DistantFxKind::Fire) ++stats.fireInstances;
+        else if (kind == world::DistantFxKind::Fire || kind == world::DistantFxKind::FireGlow) ++stats.fireInstances;
         else if (kind == world::DistantFxKind::Window) ++stats.windowInstances;
         else if (kind == world::DistantFxKind::Lamp) ++stats.lampInstances;
     }

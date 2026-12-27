@@ -88,8 +88,8 @@ void Prepare(const fs::path& gameFolder, Startup& s) {
     s.automatic = true;
     s.profile = location(settings);
     const auto verdict = autocook::Inspect(game, plan, s.profile);
-    spdlog::info("[Cache] {} mod list {} in {}: {} (checked in {:.0f} ms)", mo2 ? "Mod Organizer" : "Data folder", id,
-                 autocook::Utf8(s.profile), verdict.Current() ? "up to date" : verdict.reason, ms());
+    spdlog::info("[Cache] {} mod list: {} (checked in {:.0f} ms)", mo2 ? "Mod Organizer" : "Data folder",
+                 verdict.Current() ? "up to date" : verdict.reason, ms());
     const auto use = [&] {
         s.build = autocook::LoadRecord(s.profile);
         if (!s.build) return;

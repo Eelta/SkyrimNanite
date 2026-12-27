@@ -227,6 +227,10 @@ VSOut VSMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
     {
         const int source = int(inst.pivot.x);
         o.color.rgb *= source < 0 ? WindowGlow.rgb : EmittanceColors[source & 255].rgb;
+        // The textured overlay is for night only. Some XEMI regions have
+        // non-black daytime colours for the glass beneath it.
+        if (mat.sourceSlice != 0u)
+            o.color.rgb *= saturate(WindowGlow.r);
         const uint owner = asuint(inst.pivot.y);
         [branch] if (owner < InstanceCount)
         {

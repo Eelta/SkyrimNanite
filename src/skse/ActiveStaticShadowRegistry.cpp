@@ -1,6 +1,8 @@
 #include "PCH.h"
 #include "ActiveStaticShadowRegistry.h"
+#include "ReadbackBudget.h"
 #include "RuntimeBackend.h"
+#include "SessionDiagnostics.h"
 #include <bit>
 #include <chrono>
 #include <numeric>
@@ -134,6 +136,7 @@ class Readback {
     ID3D11Device* device_;
     ID3D11DeviceContext* context_;
     ComPtr<ID3D11Buffer> staging_;
+    ReadbackBudget budget_;
     UINT capacity_{};
 
   public:
@@ -161,7 +164,7 @@ class Readback {
         D3D11_BOX range{0, 0, 0, bytes, 1, 1};
         context_->CopySubresourceRegion(staging_.Get(), 0, 0, 0, 0, src, 0, &range);
         D3D11_MAPPED_SUBRESOURCE mapped{};
-        if (FAILED(context_->Map(staging_.Get(), 0, D3D11_MAP_READ, 0, &mapped)))
+        if (!budget_.Map(context_, staging_.Get(), mapped))
             return false;
         const bool valid = decode(static_cast<const std::byte*>(mapped.pData));
         context_->Unmap(staging_.Get(), 0);
@@ -287,8 +290,8 @@ struct MeshCache {
     }
 };
 
-template <class Visit> void Walk(RE::NiAVObject& object, Visit& visit, RebuildStats& stats) {
-    if (!shadow::AllowsBranch(object.GetAppCulled(), object.GetControllers() != nullptr,
+template <class Visit> void Walk(RE::NiAVObject& object, Visit& visit, RebuildStats& stats, unsigned depth = 0) {
+    if (depth >= 128 || !shadow::AllowsBranch(object.GetAppCulled(), object.GetControllers() != nullptr,
                               object.AsSwitchNode() != nullptr, CollisionOf(object))) {
         ++stats.branchRejected;
         return;
@@ -299,7 +302,7 @@ template <class Visit> void Walk(RE::NiAVObject& object, Visit& visit, RebuildSt
     } else if (auto* node = object.AsNode())
         for (auto& child : node->GetChildren())
             if (child)
-                Walk(*child, visit, stats);
+                Walk(*child, visit, stats, depth + 1);
 }
 } // namespace
 
@@ -357,6 +360,7 @@ void ActiveStaticShadowRegistry::RebuildFromActiveScene(ID3D11Device* device, ID
         std::vector<RE::NiPointer<RE::TESObjectREFR>> refs;
         {
             auto& cd = cell->GetRuntimeData();
+            const diagnostics::LockScope breadcrumb("shadow-cell");
             RE::BSSpinLockGuard lock(cd.spinLock);
             if (!cell->IsAttached() || !cd.loadedData || !cd.loadedData->refsFullyLoaded)
                 continue;

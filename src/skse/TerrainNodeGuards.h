@@ -80,6 +80,13 @@ inline std::optional<BytePatchPlan> PlanUniqueBytePatch(std::span<const std::uin
     return BytePatchPlan{*match + patchOffsetInExpected, expected[patchOffsetInExpected], replacementByte};
 }
 
+// Finish installs the incoming layer over node->objects before dereferencing
+// its block at +0x28. Even a valid existing layer cannot rescue a null input.
+template<class Task>
+bool CanFinishQueuedObject(const Task* task) noexcept {
+    return task && task->terrainNode && task->objectLayer;
+}
+
 // Address Library IDs for the 7 BGSTerrainNode / BGSQueuedObjectInitialLoad null-block guards.
 inline constexpr std::uint64_t kSeQueuedFinishId = 31100u;
 inline constexpr std::uint64_t kAeQueuedFinishId = 31908u;

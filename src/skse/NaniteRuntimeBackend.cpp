@@ -425,7 +425,9 @@ viewer::ExternalRenderParams NaniteRuntimeBackend::MakeRenderParams(const Skyrim
     p.enableBackfaceCone = true;
     p.errorThresholdPx = f.settings.errorThresholdPx;
     p.distantRenderScale = f.settings.distantRenderScale;
-    p.debugMode = static_cast<viewer::DebugMode>(std::min<std::uint32_t>(f.settings.debugMode, 5));
+    static_assert(Config::debugModeCount == unsigned(viewer::DebugMode::Triangles) + 1);
+    p.debugMode = f.settings.debugMode < Config::debugModeCount
+        ? static_cast<viewer::DebugMode>(f.settings.debugMode) : viewer::DebugMode::Wireframe;
     p.enableGrass = f.settings.enableDistantGrass && !reflection;
     p.enableDistantFx = f.settings.enableDistantFx;
     p.fullGeometry = !reflection && f.fullGeometry;
@@ -439,6 +441,7 @@ void NaniteRuntimeBackend::OnDeviceReady(ID3D11Device* device, ID3D11DeviceConte
     if (settings.doubleTriangleCapacity) cfg.visibleTriangleCapacity *= 2u;
     cfg.reuseGrass = settings.reuseDistantGrass;
     cfg.collectGrassStats = false; // the plugin only consumes asynchronous timings and CPU window metadata
+    cfg.nonblockingReadback = true;
     cfg.width = 1920; // resized to Skyrim's kMAIN on the first pass
     cfg.height = 1080;
     std::string error;
@@ -570,20 +573,16 @@ void NaniteRuntimeBackend::OnWorldspaceChanged(std::uint32_t id, const std::stri
 void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
                                      std::shared_ptr<const ExteriorUpload> suspended) {
     const auto generation = ++generation_;
+    // Cancellation, staged D3D resource release and disk worker teardown must
+    // never run under pendingLock_. Only transfer ownership while locked.
+    loader_.Cancel();
+    std::unique_ptr<Dataset> abandoned;
     {
         std::scoped_lock lock(pendingLock_);
-        pending_.reset();
+        abandoned = std::move(pending_);
         discardSuspended_ = false;
     }
-    // Repeated doorways must not leak a handle per verification. Never
-    // join a running loader on the immediate-context thread.
-    std::erase_if(retired_, [](std::jthread& t) {
-        return !t.joinable() || WaitForSingleObject(t.native_handle(), 0) == WAIT_OBJECT_0;
-    });
-    if (loader_.joinable()) {
-        loader_.request_stop();
-        retired_.push_back(std::move(loader_));
-    }
+    abandoned.reset();
     if (!id || !initialized_)
         return;
     const auto dir = SeasonDirectory(id);
@@ -596,7 +595,7 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
         if (!std::filesystem::is_regular_file(dir / "world.swld", ec) ||
             !std::filesystem::is_regular_file(dir / "world.sman", ec) ||
             !std::filesystem::is_regular_file(dir / "diffuse.satl", ec)) {
-            spdlog::info("No SkyrimNanite cache in {} - vanilla LOD stays active", dir.string());
+            spdlog::info("No SkyrimNanite cache in {} - vanilla LOD stays active", dir.filename().string());
             return {};
         }
         auto dataset = std::make_unique<Dataset>(settings);
@@ -715,7 +714,7 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
                 spdlog::info("[Terrain] {:08X} {}x{} samples", id, dataset->terrain.width, dataset->terrain.height);
             } catch (const std::exception& e) {
                 complete = false;
-                spdlog::warn("Ignoring optional terrain {}: {}", terrainFile.string(), e.what());
+                spdlog::warn("Ignoring optional terrain {}: {}", terrainFile.filename().string(), e.what());
             }
         }
         const auto mountainFile = dir / "mountains.sthf";
@@ -725,7 +724,7 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
                 spdlog::info("[Terrain] {:08X} using verified mountain casters", id);
             } catch (const std::exception& e) {
                 complete = false;
-                spdlog::warn("Ignoring optional mountain casters {}: {}", mountainFile.string(), e.what());
+                spdlog::warn("Ignoring optional mountain casters {}: {}", mountainFile.filename().string(), e.what());
             }
         }
         const auto normalFile = dir / "normal.satl";
@@ -736,7 +735,7 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
                 normalSource = std::move(normals);
             } catch (const std::exception& e) {
                 complete = false;
-                spdlog::warn("Ignoring optional normal atlas {}: {}", normalFile.string(), e.what());
+                spdlog::warn("Ignoring optional normal atlas {}: {}", normalFile.filename().string(), e.what());
             }
         }
         if (ok && !viewer::HasCompleteLandscapeNormals(dataset->scene, normalSource)) {
@@ -759,18 +758,18 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
                         dataset->grassLod = pipeline::LoadGrassLod(lodFile, dataset->grass, diffuseSource, dataset->grassSlices);
                     } catch (const std::exception& e) {
                         complete = false;
-                        spdlog::warn("Ignoring optional grass LOD {}: {}", lodFile.string(), e.what());
+                        spdlog::warn("Ignoring optional grass LOD {}: {}", lodFile.filename().string(), e.what());
                     }
                 }
             } else {
                 complete = false;
-                spdlog::warn("Distant grass {} not loaded: {}", grassFile.string(), grassError);
+                spdlog::warn("Distant grass {} not loaded: {}", grassFile.filename().string(), grassError);
             }
         }
         if (stop.stop_requested() || generation != generation_.load())
             return {};
         if (!ok) {
-            spdlog::error("Loading {} failed: {}", dir.string(), error);
+            spdlog::error("Loading {} failed: {}", dir.filename().string(), error);
             return {};
         }
         if (settings.staticLights) {
@@ -949,9 +948,8 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
     // Keep very large custom budgets on the partial UpdateSubresource path.
     auto target = !resuming && settings.backgroundUpload && settings.geometryPoolMB <= 512
                       ? renderer_.NewUploadTarget() : nullptr;
-    loader_ = std::jthread([this, load = std::move(load), id, generation, resuming, dir,
+    loader_.Submit([this, load = std::move(load), id, generation, resuming, dir,
                             target = std::move(target)](std::stop_token stop) mutable {
-        std::scoped_lock serial(loadLock_);
         if (stop.stop_requested() || generation != generation_.load()) return;
         std::unique_ptr<Dataset> dataset;
         try {
@@ -989,15 +987,8 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
 
 void NaniteRuntimeBackend::StopLoaders() {
     ++generation_;
-    if (loader_.joinable()) {
-        loader_.request_stop();
-        loader_.join();
-    }
-    for (auto& t : retired_)
-        if (t.joinable())
-            t.join();
-    retired_.clear();
-    std::scoped_lock lock(pendingLock_);
+    loader_.Shutdown();
+    // Shutdown has joined the only writer.
     pending_.reset();
     discardSuspended_ = false;
 }
@@ -1406,7 +1397,7 @@ void NaniteRuntimeBackend::Render(const SkyrimFrameSnapshot& frame, bool reflect
         hasHiddenFormIds_ = true;
     }
     const bool tracing = !reflection && frameHitch.Active();
-    const auto before = privatePass || tracing ? renderer_.NextFrameIndex() : 0;
+    const auto before = renderer_.NextFrameIndex();
     const auto grassBefore = tracing ? renderer_.GrassInfo().windowUpdates : 0;
     const float det = DirectX::XMVectorGetX(DirectX::XMMatrixDeterminant(DirectX::XMLoadFloat4x4(&frame.viewProjMat)));
     if ((!reflection && !frame.mainDSV) || !std::isfinite(det) || det == 0.0f ||
@@ -1448,7 +1439,9 @@ void NaniteRuntimeBackend::Render(const SkyrimFrameSnapshot& frame, bool reflect
         if (const HRESULT lost = frame.device ? frame.device->GetDeviceRemovedReason() : S_OK; FAILED(lost))
             throw std::runtime_error(std::format("the graphics device was lost (0x{:08X}) by main frame {}",
                                                  static_cast<unsigned>(lost), rejected->frameIndex));
-        throw std::runtime_error(std::format("main frame {} rejected (valid={} overflow=0x{:X} requestedTriangles={})",
+        // A safety readback can combine overflow bits from several main
+        // views. Only the final view contributes the triangle count.
+        throw std::runtime_error(std::format("main readback through frame {} rejected (valid={} overflow=0x{:X} lastRequestedTriangles={})",
                                              rejected->frameIndex, rejected->valid, rejected->OverflowFlags(),
                                              rejected->VisibleTriangles()));
     }
@@ -1637,6 +1630,16 @@ void NaniteRuntimeBackend::OnShutdown() {
     spdlog::info("Nanite renderer shutdown");
     if (auto logger = spdlog::default_logger())
         logger->flush();
+}
+
+RasterStatus NaniteRuntimeBackend::MainRasterStatus() const {
+    // A reflection can finish in the same poll. The main query owns both
+    // its counters and its raster mode, even if later submissions were skipped.
+    const auto& st = renderer_.LatestMainStats();
+    if (!IsDatasetReady() || !st.valid || st.frameIndex < firstPublicFrame_) return {};
+    const auto sw = st.raw[viewer::kStatSoftwareTriangles];
+    using Mode = RasterStatus::Mode;
+    return {st.nvapi ? Mode::Nvapi : sw ? Mode::Sm5 : Mode::Hardware, sw, st.VisibleTriangles() - sw};
 }
 
 bool NaniteRuntimeBackend::IsDatasetReady() const {

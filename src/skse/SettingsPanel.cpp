@@ -245,6 +245,24 @@ void Contents(const SettingsPanel::View& v, SettingsPanel::Result& r) {
         if (s.groundShadows && !v.groundShadows) Note("Shadows on distant ground start with the next launch.");
     }
 
+    ImGui::SeparatorText("Rasterizer");
+    toggle("SoftwareRaster", s.softwareRaster, "SoftwareRaster",
+           "Experimental. Draw small opaque clusters in compute. Large objects and foliage stay on hardware.");
+    using Mode = RasterStatus::Mode;
+    if (!enabled || !v.ready) ImGui::TextDisabled("Inactive");
+    else if (v.raster.mode == Mode::Waiting) ImGui::TextDisabled("Waiting for main view");
+    else if (v.raster.mode == Mode::Hardware) ImGui::TextUnformatted("HW");
+    else ImGui::Text("Hybrid (%s)   SW %u   HW %u", v.raster.mode == Mode::Nvapi ? "NVAPI 64-bit" : "SM5",
+                     v.raster.software, v.raster.hardware);
+    Hint("Triangles in the last completed main view. Excludes grass and terrain.");
+    static constexpr const char* views[]{"Lit", "Clusters", "LOD level", "Normals", "Overdraw", "Wireframe",
+                                         "Heatmap (SW/HW)", "Triangles"};
+    static_assert(std::size(views) == Config::debugModeCount);
+    int mode = int(s.debugMode);
+    ImGui::SetNextItemWidth(ImGui::CalcTextSize("Heatmap (SW/HW)").x + ImGui::GetFrameHeight() * 2);
+    if (ImGui::Combo("Debug view", &mode, views, int(std::size(views)))) r.debugMode = unsigned(mode);
+    Hint("Session only. Heatmap shows software in orange and hardware in blue. LOD, normals, overdraw and wireframe use hardware.");
+
     ImGui::SeparatorText("Build");
     ImGui::PushTextWrapPos(0);
     ImGui::TextUnformatted(v.startup.status.c_str());

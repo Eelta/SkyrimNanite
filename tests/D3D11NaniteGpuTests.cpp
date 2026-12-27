@@ -3467,6 +3467,18 @@ TEST_CASE("Hybrid D32 coverage, HW cutouts and phase-two software disocclusion",
     const auto occluded = RenderAndRead(*renderer, camera, settings, 3);
     CHECK(occluded.raw[kStatSoftwareClusters] == 1);
     compare();
+    // A live switch keeps the same device, scene and two-phase Hi-Z history.
+    // The first frame after each switch must use the new path, even on replay.
+    const bool nvapi = renderer->UsingNvapiRaster();
+    for (bool hybrid : {false, true, false, true}) {
+        settings.softwareRaster = hybrid;
+        const auto toggled = RenderAndRead(*renderer, camera, settings);
+        CHECK(renderer->UsingNvapiRaster() == (hybrid && nvapi));
+        CHECK(toggled.raw[kStatSoftwareTriangles] == (hybrid ? occluded.raw[kStatSoftwareTriangles] : 0u));
+        CHECK(toggled.VisibleTriangles() == occluded.VisibleTriangles());
+        CHECK(toggled.OverflowFlags() == 0);
+        compare();
+    }
     // Force previous-frame offscreen deferrals. All visible SW fragments
     // now come from phase two and must still participate in the same resolve.
     RenderAndRead(*renderer, MakeCamera({0, -1000, 0}, {0, -1, 0}), settings);
@@ -6302,6 +6314,39 @@ TEST_CASE("Stage1: Own-emissive opaque coals and distant FX overlay render, UV-s
         REQUIRE(r->ReadbackColorRgba8(image));
         CHECK(countOrange(image, 100, 182) > 80u);
         CHECK(countOrange(image, 10, 92) == 0u);
+        // Textured additive panes use the same XEMI/owner lookup, but
+        // even a bright daytime region must not light the night overlay.
+        std::ranges::fill(panes.textures[1].rgba, 255u);
+        panes.materials[1].sourceSlice = 2;
+        REQUIRE(r->UploadFxCatalog(&panes, nullptr, &err, &links));
+        REQUIRE(RenderAndRead(*r, cam, s, 1).valid);
+        REQUIRE(r->ReadbackColorRgba8(image));
+        CHECK(countOrange(image, 100, 182) == 0u);
+        s.windowGlowColor = {1.9f, 1.1f, .38f};
+        REQUIRE(RenderAndRead(*r, cam, s, 1).valid);
+        REQUIRE(r->ReadbackColorRgba8(image));
+        CHECK(countOrange(image, 100, 182) > 80u);
+        CHECK(countOrange(image, 10, 92) == 0u);
+        // No matching solid owner in this scene. A native LargeRef must
+        // still suppress the textured overlay through the form mask.
+        const std::array<std::uint32_t, 1> nativeWindow{0xBEEFu};
+        r->SetHiddenFormIds(nativeWindow);
+        REQUIRE(RenderAndRead(*r, cam, s, 1).valid);
+        CHECK(r->FxDrawnInstancesLastFrame() == 0u);
+        REQUIRE(r->ReadbackColorRgba8(image));
+        CHECK(countOrange(image, 100, 182) == 0u);
+        r->SetHiddenFormIds({});
+        std::ranges::fill(panes.textures[1].rgba, 0u);
+        for (std::size_t i = 3; i < panes.textures[1].rgba.size(); i += 4)
+            panes.textures[1].rgba[i] = 255u;
+        REQUIRE(r->UploadFxCatalog(&panes, nullptr, &err, &links));
+        REQUIRE(RenderAndRead(*r, cam, s, 1).valid);
+        CHECK(r->FxDrawnInstancesLastFrame() == 1u);
+        REQUIRE(r->ReadbackColorRgba8(image));
+        CHECK(countOrange(image, 100, 182) == 0u);
+        s.windowGlowColor = {};
+        panes.materials[1].sourceSlice = 0;
+        REQUIRE(r->UploadFxCatalog(&panes, nullptr, &err, &links));
         colors[2] = {};
         REQUIRE(RenderAndRead(*r, cam, s, 1).valid);
         REQUIRE(r->ReadbackColorRgba8(image));

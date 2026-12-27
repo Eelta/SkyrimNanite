@@ -585,6 +585,11 @@ TEST_CASE("Backend cache layout and snapshot conversion") {
     CHECK(p.zFar >= 1000000.0f);
     CHECK(p.zNear == 15.0f);
     CHECK(p.debugMode == snan::viewer::DebugMode::Wireframe);
+    for (auto mode : {snan::viewer::DebugMode::Raster, snan::viewer::DebugMode::Triangles}) {
+        auto debug = f;
+        debug.settings.debugMode = unsigned(mode);
+        CHECK(NaniteRuntimeBackend::MakeRenderParams(debug, false).debugMode == mode);
+    }
     CHECK(p.errorThresholdPx == 2.5f);
     CHECK(p.terrainShadows);
     CHECK_FALSE(p.isWaterReflection);
@@ -1464,10 +1469,72 @@ TEST_CASE("Only a verified interior round trip can reactivate the same exterior 
         CHECK(backend.Renderer().NextFrameIndex() == index);
         REQUIRE(backend.Renderer().Summary().instanceCount == 1);
     };
-    bool photoRun = false, sourceRun = false;
+    bool photoRun = false, sourceRun = false, rasterRun = false;
+    unsigned overflowPass = 0;
     SECTION("Record both static cuts and leave the reflection and regular pass alone") { photoRun = true; }
     SECTION("The source worker serves the held view and releases it on camera change") { sourceRun = true; }
     SECTION("Disk streaming and retained upload") {}
+    SECTION("A fifth submission cannot displace main raster metadata in a saturated ring") { rasterRun = true; }
+    SECTION("The fifth main pass overflows a saturated ring") { overflowPass = 5; }
+    SECTION("The sixth main pass overflows before a clean seventh pass") { overflowPass = 6; }
+    if (rasterRun) {
+        change(60, WorldChange::Replace);
+        active(1);
+        const auto& renderer = backend.Renderer();
+        backend.DeferReadbacksForTests(true);
+        backend.OnGridWorldChanged();
+        const auto start = renderer.NextFrameIndex();
+        draw();
+        auto reflection = frame;
+        reflection.isWaterReflectionPass = true;
+        reflection.passRTV = rtv.Get();
+        reflection.passDSV = dsv.Get();
+        reflection.settings.errorThresholdPx = 4.f; // reflection-only overflow
+        for (unsigned i = 0; i < viewer::kQueryRingSize; ++i) {
+            reflection.frameNumber = ++frame.frameNumber;
+            backend.OnRenderWaterReflection(reflection);
+        }
+        REQUIRE(renderer.NextFrameIndex() == start + 5);
+        CHECK(backend.MainRasterStatus().mode == RasterStatus::Mode::Waiting);
+        context->Flush();
+        backend.DeferReadbacksForTests(false);
+        CHECK(renderer.LatestStats().frameIndex == start + 3);
+        CHECK(renderer.LatestMainStats().frameIndex == start);
+        CHECK_FALSE(renderer.RejectedMainFrame());
+        const auto raster = backend.MainRasterStatus();
+        CHECK(raster.mode == RasterStatus::Mode::Hardware);
+        CHECK(raster.software == 0);
+        CHECK(raster.hardware > 0);
+        CHECK(raster.hardware == renderer.LatestMainStats().VisibleTriangles());
+        backend.OnShutdown();
+        CheckBackendDebugMessages(device.Get());
+        return;
+    }
+    if (overflowPass) {
+        change(60, WorldChange::Replace);
+        active(1);
+        const auto& renderer = backend.Renderer();
+        backend.DeferReadbacksForTests(true);
+        const auto start = renderer.NextFrameIndex();
+        for (unsigned i = 1; i < overflowPass; ++i) draw();
+        frame.settings.errorThresholdPx = 0.1f;
+        draw();
+        frame.settings.errorThresholdPx = 2.f;
+        draw(); // clear the stats UAV before any CPU readback
+        REQUIRE(backend.IsDatasetReady());
+        backend.DeferReadbacksForTests(false);
+        CHECK(renderer.LatestStats().frameIndex == start + 3);
+        CHECK(renderer.LatestStats().OverflowFlags() == 0);
+        REQUIRE(renderer.RejectedMainFrame());
+        CHECK(renderer.RejectedMainFrame()->OverflowFlags() == 0x10u);
+        draw();
+        CHECK_FALSE(backend.IsDatasetReady());
+        CHECK_FALSE(backend.GetParentCatalog());
+        CHECK(renderer.Summary().instanceCount == 0);
+        backend.OnShutdown();
+        CheckBackendDebugMessages(device.Get());
+        return;
+    }
     if (sourceRun) {
         using photo::TextureState;
         frame.settings.geometryPoolMB = 0;

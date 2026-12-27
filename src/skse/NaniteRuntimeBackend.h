@@ -10,6 +10,7 @@
 // With DiskBackedStreaming (default) only the metadata and root DAG groups of every .snan are loaded; the renderer's
 // background DiskPageLoader streams every finer group straight from meshes/*.snan.
 #include "RuntimeBackend.h"
+#include "WorldLoader.h"
 #include "DistantHandoff.h"
 #include "PhotoSourceSession.h"
 #include "pipeline/DistantTextureAtlas.h"
@@ -62,6 +63,7 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
     void OnRenderDistantWorld(const SkyrimFrameSnapshot& frame) override;
     bool NativeLightingLoaded() const override { return renderer_.NativeLightingLoaded(); }
     bool NativeLightingResolved() const override { return renderer_.NativeLightingResolved(); }
+    const char* RasterMode() const override { return renderer_.ActiveRasterMode(); }
     void OnRenderOverlays(const SkyrimFrameSnapshot& frame) override;
     std::uint32_t ImageTraceId() const override { return imageTraceId_; }
     bool OnCaptureBeforeFog(ID3D11RenderTargetView* color, ID3D11ShaderResourceView* deferredColor) override;
@@ -70,6 +72,7 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
                               const viewer::NativeFogInput* fog = nullptr) override;
     void OnRenderWaterReflection(const SkyrimFrameSnapshot& frame) override;
     bool LastReflectionSucceeded() const override { return lastReflectionSucceeded_; }
+    RasterStatus MainRasterStatus() const override;
     void OnShutdown() override;
     bool IsDatasetReady() const override;
     void PollPendingDataset(const Config& settings) override;
@@ -112,6 +115,7 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
     [[nodiscard]] const viewer::D3D11NaniteRenderer& Renderer() const noexcept {
         return renderer_;
     }
+    void DeferReadbacksForTests(bool defer) { renderer_.DeferReadbacksForTests(defer); }
     [[nodiscard]] std::uint64_t CompletedUploads() const noexcept { return completedUploads_; }
     [[nodiscard]] std::optional<std::uint64_t> VerifyCacheSources(std::uint32_t worldspaceFormId) const {
         return VerifyCacheSources(worldspaceFormId, WorldDirectory(worldspaceFormId));
@@ -217,12 +221,10 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
     float animTimeSeconds_{0.0f};
     std::chrono::steady_clock::time_point lastAnimClock_{};
     bool hasAnimClock_{false};
-    std::mutex loadLock_; // loaders only, bound the number of simultaneous world allocations
     mutable std::mutex pendingLock_;
     std::unique_ptr<Dataset> pending_;
     bool discardSuspended_{};
-    std::jthread loader_;
-    std::vector<std::jthread> retired_; // superseded loaders, joined at shutdown (never on the render thread)
+    WorldLoader loader_;
     std::uint64_t mainPasses_{}, reflectionPasses_{}, failedPasses_{}, completedUploads_{};
     DistantHandoff handoff_;
     std::uint64_t firstPublicFrame_{}, privateStart_{}, privatePasses_{};

@@ -297,14 +297,22 @@ namespace snan::viewer
 
         ~DiskPageLoader()
         {
-            for (auto& w : m_workers) {
-                w.request_stop();
-            }
+            Stop();
             for (auto& w : m_workers) {
                 if (w.joinable()) {
                     w.join();
                 }
             }
+        }
+
+        // A page reader owns its backing store and never references the
+        // renderer or context. A slow filesystem must not hold up cell travel.
+        static void Retire(std::unique_ptr<DiskPageLoader> loader)
+        {
+            loader->Stop();
+            auto* raw = loader.release();
+            if (!TrySubmitThreadpoolCallback(Destroy, raw, nullptr))
+                delete raw; // Resource exhaustion: preserve ownership and join.
         }
 
         DiskPageLoader(const DiskPageLoader&) = delete;
@@ -337,6 +345,17 @@ namespace snan::viewer
         [[nodiscard]] std::uint32_t OpenHandles() const noexcept { return m_openHandles.load(std::memory_order_relaxed); }
 
     private:
+        static void CALLBACK Destroy(PTP_CALLBACK_INSTANCE, void* raw) noexcept
+        {
+            delete static_cast<DiskPageLoader*>(raw);
+        }
+
+        void Stop()
+        {
+            for (auto& w : m_workers)
+                if (w.request_stop()) CancelSynchronousIo(w.native_handle());
+        }
+
         struct OpenFile
         {
             HANDLE handle = INVALID_HANDLE_VALUE;
@@ -356,14 +375,22 @@ namespace snan::viewer
                 Request req;
                 {
                     std::unique_lock lock(m_mutex);
-                    if (!m_cv.wait(lock, stop, [&] { return !m_queue.empty(); })) {
+                    if (!m_cv.wait(lock, stop, [&] { return !m_queue.empty(); }) || stop.stop_requested()) {
                         break;   // stop requested
                     }
                     req = std::move(m_queue.front());
                     m_queue.pop_front();
                     ++m_busy;
                 }
-                Result res = Execute(req, cache);
+                Result res;
+                try {
+                    res = Execute(req, cache);
+                } catch (const std::exception& error) {
+                    res.group = req.group;
+                    res.bytes = std::uint64_t(req.ref.vertexCount) * sizeof(SnanGpuVertex) +
+                                std::uint64_t(req.ref.triangleCount) * 4u;
+                    res.error = error.what();
+                }
                 {
                     std::scoped_lock lock(m_mutex);
                     m_ready.push_back(std::move(res));
@@ -599,6 +626,9 @@ namespace snan::viewer
         for (auto& slot : m_querySlots) {
             slot = QuerySlot{};
         }
+        m_skippedMain = {};
+        m_deferReadbacks = false;
+        m_latestMainStats = {};
         ClearGrass();
         ReleaseSceneBuffers();
         for (GpuBuffer* b : { &m_workState, &m_stats, &m_candidates, &m_clusterScratch,
@@ -1375,6 +1405,8 @@ namespace snan::viewer
                     return false;
                 }
             }
+        }
+        auto createStaging = [&](QuerySlot& slot) {
             D3D11_BUFFER_DESC sd{};
             sd.ByteWidth = kStatCount * 4u;
             sd.Usage = D3D11_USAGE_STAGING;
@@ -1383,6 +1415,13 @@ namespace snan::viewer
                 SetError(outError, "Failed to create stats staging buffer.");
                 return false;
             }
+            return true;
+        };
+        for (auto& slot : m_querySlots)
+            if (!createStaging(slot)) return false;
+        for (auto& slot : m_skippedMain) {
+            slot.externalMain = slot.safetyOnly = true;
+            if (!createStaging(slot)) return false;
         }
         return true;
     }
@@ -1834,7 +1873,12 @@ namespace snan::viewer
         // without stalling the transition or publishing old measurements.
         for (auto& slot : m_querySlots)
             slot.retired = true;
+        // These staging copies have no timestamp queries to drain. New
+        // copies are ordered after them on the same immediate context.
+        for (auto& slot : m_skippedMain)
+            slot.pending = false;
         m_rejectedMain.reset();
+        m_latestMainStats = {};
         m_latestStats = {};
         m_latestTimings = {};
     }
@@ -3827,7 +3871,13 @@ namespace snan::viewer
         CollectQueryResults(false);
         const std::uint32_t slotIndex = static_cast<std::uint32_t>(m_frameIndex % kQueryRingSize);
         QuerySlot& slot = m_querySlots[slotIndex];
-        if (slot.pending) {
+        // Several passes can share a single Present. If a query is still in
+        // flight when the ring wraps, skip telemetry only. Waiting here
+        // could depend on a later submission by Skyrim.
+        const bool record = m_config.CanRecord(slot.pending);
+        const bool externalMain = m_external && updateHistory;
+        const bool safetyOnly = !record && externalMain;
+        if (record && slot.pending) {
             ResolveSlot(slot, true);
         }
 
@@ -3856,7 +3906,7 @@ namespace snan::viewer
         const bool refreshSun = PrepareDistantSun(targets.composite);
         FinalizeFrameConstants(cullSettings, targets.reverseZ, useHiZ, sceneSeed);
         m_lastFrontCCW = targets.frontCCW;
-        const bool timestamps = m_config.enableTimestamps;
+        const bool timestamps = record && m_config.enableTimestamps;
         auto stamp = [&](std::size_t i) {
             if (timestamps) {
                 m_context->End(slot.stamps[i].Get());
@@ -3880,7 +3930,18 @@ namespace snan::viewer
 
         const UINT zeros[4] = { 0, 0, 0, 0 };
         m_context->ClearUnorderedAccessViewUint(m_workState.uav.Get(), zeros);
-        m_context->ClearUnorderedAccessViewUint(m_stats.uav.Get(), zeros);
+        auto clearStats = [&] {
+            m_context->ClearUnorderedAccessViewUint(m_stats.uav.Get(), zeros);
+            if (safetyOnly && m_skippedMain[1].pending) {
+                // Cull writes this word exclusively with InterlockedOr. Seed
+                // it with the unresolved tail before folding in another view.
+                constexpr UINT offset = kStatOverflowFlags * 4u;
+                const D3D11_BOX flags{offset, 0, 0, offset + 4u, 1, 1};
+                m_context->CopySubresourceRegion(m_stats.buffer.Get(), 0, offset, 0, 0,
+                                                 m_skippedMain[1].statsStaging.Get(), 0, &flags);
+            }
+        };
+        clearStats();
         m_context->ClearUnorderedAccessViewUint(m_indirectArgs.uav.Get(), zeros);
 
         if (UsingNvapiRaster()) {
@@ -3907,7 +3968,7 @@ namespace snan::viewer
                     m_context->ClearUnorderedAccessViewUint(m_workState.uav.Get(), zeros);
                     m_context->ClearUnorderedAccessViewUint(m_indirectArgs.uav.Get(), zeros);
                 }
-                m_context->ClearUnorderedAccessViewUint(m_stats.uav.Get(), zeros);
+                clearStats();
             }
             // Only the indirect work queues are batch-local. Keep statistics,
             // color, normals and depth for the whole frame. Composite and do
@@ -4019,7 +4080,21 @@ namespace snan::viewer
             m_context->End(slot.disjoint.Get());
         }
         const D3D11_BOX statsBox{ 0u, 0u, 0u, kStatCount * 4u, 1u, 1u };
-        m_context->CopySubresourceRegion(slot.statsStaging.Get(), 0, 0, 0, 0, m_stats.buffer.Get(), 0, &statsBox);
+        if (record || safetyOnly) {
+            auto& dest = record ? slot : m_skippedMain[m_skippedMain[0].pending ? 1 : 0];
+            m_context->CopySubresourceRegion(dest.statsStaging.Get(), 0, 0, 0, 0, m_stats.buffer.Get(), 0, &statsBox);
+            dest.pending = true;
+            dest.retired = false;
+            dest.externalMain = externalMain;
+            dest.hasTimestamps = timestamps;
+            dest.statsResolved = false;
+            dest.timingsResolved = false;
+            dest.frameIndex = m_frameIndex;
+            if (record) {
+                dest.nvapi = UsingNvapiRaster();
+                m_lastSlot = slotIndex;
+            }
+        }
         // The very first private draw has no conservative depth yet. Use it
         // to build the pyramid. Starting reads from its unfiltered requests
         // would queue hidden objects ahead of the next draw's actual needs.
@@ -4032,26 +4107,20 @@ namespace snan::viewer
             if (rb.pending) {
                 ++m_streamStats.feedbackDropped;
             }
-            rb.predictionEpoch = (m_frame.geometryOptions & 2u) ? m_stream.predictionEpoch : 0;
-            const UINT bytes = m_stream.groupWords * (rb.predictionEpoch ? 16u : 8u);
-            const D3D11_BOX feedbackBox{ kStreamFeedbackBaseBytes, 0u, 0u, kStreamFeedbackBaseBytes + bytes, 1u, 1u };
-            m_context->CopySubresourceRegion(rb.staging.Get(), 0, 0, 0, 0, m_stats.buffer.Get(), 0, &feedbackBox);
-            rb.pending = true;
-            rb.frameIndex = m_frameIndex;
+            if (m_config.CanRecord(rb.pending)) {
+                rb.predictionEpoch = (m_frame.geometryOptions & 2u) ? m_stream.predictionEpoch : 0;
+                const UINT bytes = m_stream.groupWords * (rb.predictionEpoch ? 16u : 8u);
+                const D3D11_BOX feedbackBox{ kStreamFeedbackBaseBytes, 0u, 0u, kStreamFeedbackBaseBytes + bytes, 1u, 1u };
+                m_context->CopySubresourceRegion(rb.staging.Get(), 0, 0, 0, 0, m_stats.buffer.Get(), 0, &feedbackBox);
+                rb.pending = true;
+                rb.frameIndex = m_frameIndex;
+            }
         }
-        slot.pending = true;
-        slot.retired = false;
-        slot.externalMain = m_external && updateHistory;
-        slot.hasTimestamps = timestamps;
-        slot.statsResolved = false;
-        slot.timingsResolved = false;
-        slot.frameIndex = m_frameIndex;
 
         if (updateHistory) {
             m_prevViewProj = m_frame.viewProj;
             m_prevHiZValid = useHiZ;
         }
-        m_lastSlot = slotIndex;
         ++m_frameIndex;
     }
 
@@ -5155,6 +5224,7 @@ namespace snan::viewer
             }
             GpuFrameStats st{};
             st.frameIndex = slot.frameIndex;
+            st.nvapi = slot.nvapi;
             if (SUCCEEDED(hr)) {
                 std::memcpy(st.raw.data(), mapped.pData, sizeof(std::uint32_t) * kStatCount);
                 m_context->Unmap(slot.statsStaging.Get(), 0);
@@ -5170,8 +5240,10 @@ namespace snan::viewer
         }
 
         slot.pending = false;
-        if (slot.retired)
+        if (slot.retired || slot.safetyOnly)
             return true;
+        if (slot.externalMain && slot.stats.valid && slot.frameIndex >= m_latestMainStats.frameIndex)
+            m_latestMainStats = slot.stats;
         if (slot.stats.valid && (!m_latestStats.valid || slot.frameIndex >= m_latestStats.frameIndex)) {
             m_latestStats = slot.stats;
         }
@@ -5183,6 +5255,14 @@ namespace snan::viewer
 
     void D3D11NaniteRenderer::CollectQueryResults(bool blocking)
     {
+        if (m_deferReadbacks && !blocking) return;
+        // Poll independently, even on reflections and when a timestamp is
+        // still busy. Never write to the head while it awaits CPU readback.
+        auto& [head, tail] = m_skippedMain;
+        if (head.pending && ResolveSlot(head, blocking) && tail.pending) {
+            std::swap(head, tail);
+            ResolveSlot(head, blocking);
+        }
         // Oldest first so "latest" ends up as the newest resolved frame.
         std::array<QuerySlot*, kQueryRingSize> order{};
         for (std::size_t i = 0; i < kQueryRingSize; ++i) {
@@ -5311,7 +5391,10 @@ namespace snan::viewer
         if (m_context && m_stream.mappedCmds) {
             m_context->Unmap(m_streamUploadCmds.buffer.Get(), 0);
         }
-        m_diskLoader.reset();   // joins the worker (at most one in-flight read), drops queued / finished payloads
+        if (m_diskLoader && m_config.nonblockingReadback)
+            DiskPageLoader::Retire(std::move(m_diskLoader));
+        else
+            m_diskLoader.reset();
         const std::uint64_t pool = m_stream.poolBytesSetting;
         const std::uint64_t budget = m_stream.budgetBytesSetting;
         m_stream = StreamingState{};
@@ -5818,7 +5901,7 @@ namespace snan::viewer
             StreamReadbackSlot& rb = *order[i];
             // The oldest slot only waits when the whole ring is in flight (GPU >= 4 frames behind the CPU, e.g. an
             // unthrottled headless loop); with Present-throttled frame latency (<= 3) this never stalls.
-            const bool wait = blocking || (!m_prewarm.active && i == 0 && n == kQueryRingSize);
+            const bool wait = blocking || (!m_config.nonblockingReadback && !m_prewarm.active && i == 0 && n == kQueryRingSize);
             D3D11_MAPPED_SUBRESOURCE mapped{};
             const auto w0 = std::chrono::steady_clock::now();
             const HRESULT hr = m_context->Map(rb.staging.Get(), 0, D3D11_MAP_READ, wait ? 0u : D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);

@@ -435,6 +435,11 @@ namespace snan::viewer
         bool compactWorkBuffers = false;
         std::uint32_t compactIndexWindows = 2;
         bool reuseGrass = false; // Compile the culling that ExternalRenderParams::reuseGrass needs.
+        // A game hook must not wait for a GPU query to recycle a telemetry slot.
+        bool nonblockingReadback = false;
+        [[nodiscard]] constexpr bool CanRecord(bool pending) const noexcept {
+            return !pending || !nonblockingReadback;
+        }
         void ApplyIndexBudget(std::uint64_t dedicatedBytes) noexcept {
             if (!indexedObjects || !dedicatedBytes || dedicatedBytes > (8ull << 30) ||
                 visibleTriangleCapacity <= (16u << 20)) return;
@@ -607,6 +612,7 @@ namespace snan::viewer
         bool valid = false;
         std::uint64_t frameIndex = 0;
         std::array<std::uint32_t, kStatCount> raw{};
+        bool nvapi = false;
 
         [[nodiscard]] std::uint32_t VisibleInstances() const noexcept { return raw[kStatVisibleInstances]; }
         [[nodiscard]] std::uint32_t DagSelectedClusters() const noexcept { return raw[kStatDagSelectedClusters]; }
@@ -1057,6 +1063,9 @@ namespace snan::viewer
         [[nodiscard]] GpuPassTimings ReadbackLastFrameTimings();
         // Non-stalling: latest results that the 4-frame query ring has already resolved.
         [[nodiscard]] const GpuFrameStats& LatestStats() const noexcept { return m_latestStats; }
+        [[nodiscard]] const GpuFrameStats& LatestMainStats() const noexcept { return m_latestMainStats; }
+        // Delimit a burst of submissions with no intervening GPU polling.
+        void DeferReadbacksForTests(bool defer) { CollectQueryResults(true); m_deferReadbacks = defer; }
         // Sticky until the exterior is invalidated. Several readbacks (including
         // reflections) can complete together and overwrite LatestStats().
         [[nodiscard]] const std::optional<GpuFrameStats>& RejectedMainFrame() const noexcept { return m_rejectedMain; }
@@ -1069,6 +1078,9 @@ namespace snan::viewer
         // --- Introspection ---------------------------------------------------------------------
         [[nodiscard]] std::uint32_t IndirectDrawCallsLastFrame() const noexcept { return m_drawCallsLastFrame; }
         [[nodiscard]] bool UsingNvapiRaster() const noexcept { return m_softwareRaster && m_packedRaster; }
+        [[nodiscard]] const char* ActiveRasterMode() const noexcept {
+            return UsingNvapiRaster() ? "NVAPI" : m_softwareRaster ? "SM5" : "HW";
+        }
         [[nodiscard]] std::uint32_t ComputeDispatchesLastFrame() const noexcept { return m_dispatchesLastFrame; }
         [[nodiscard]] bool IndexedObjects() const noexcept { return m_config.indexedObjects; }
         [[nodiscard]] bool CompactWorkBuffers() const noexcept { return m_config.compactWorkBuffers; }
@@ -1164,6 +1176,8 @@ namespace snan::viewer
             bool pending = false;
             bool retired = false;
             bool externalMain = false;
+            bool nvapi = false;
+            bool safetyOnly = false;
             bool hasTimestamps = false;
             bool statsResolved = false;
             bool timingsResolved = false;
@@ -1820,8 +1834,13 @@ namespace snan::viewer
         std::uint32_t m_dispatchesLastFrame = 0;
 
         std::array<QuerySlot, kQueryRingSize> m_querySlots{};
+        // The head can finish even while subsequent skipped main passes
+        // accumulate overflow in the tail. Neither slot publishes telemetry.
+        std::array<QuerySlot, 2> m_skippedMain{};
+        bool m_deferReadbacks = false;
         std::uint32_t m_lastSlot = 0;
         GpuFrameStats m_latestStats{};
+        GpuFrameStats m_latestMainStats{};
         std::optional<GpuFrameStats> m_rejectedMain;
         GpuPassTimings m_latestTimings{};
     };

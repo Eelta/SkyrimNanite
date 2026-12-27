@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(SkyrimNanitePlugin VERSION 0.2.2 LANGUAGES C CXX)
+project(SkyrimNanitePlugin VERSION 0.2.3 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -20,9 +20,9 @@ target_include_directories(SkyrimNaniteRuntime SYSTEM PRIVATE "${SIMPLEINI_INCLU
 target_include_directories(SkyrimNaniteRuntime PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
 target_link_libraries(SkyrimNaniteRuntime PUBLIC d3d11 dxgi)
 target_compile_definitions(SkyrimNaniteRuntime PUBLIC UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
-add_library(SkyrimNanite SHARED Plugin.cpp SkyrimHookLayer.cpp)
+add_library(SkyrimNanite SHARED Plugin.cpp SkyrimHookLayer.cpp SessionDiagnostics.cpp)
 target_precompile_headers(SkyrimNanite PRIVATE PCH.h)
-target_link_libraries(SkyrimNanite PRIVATE SkyrimNaniteRuntime CommonLibSSE::CommonLibSSE SNANDetours spdlog::spdlog)
+target_link_libraries(SkyrimNanite PRIVATE SkyrimNaniteRuntime CommonLibSSE::CommonLibSSE SNANDetours spdlog::spdlog version)
 set(stage_dir "${CMAKE_BINARY_DIR}/stage/$<CONFIG>/SKSE/Plugins")
 set_target_properties(SkyrimNanite PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${stage_dir}")
 add_custom_target(SkyrimNaniteConfig

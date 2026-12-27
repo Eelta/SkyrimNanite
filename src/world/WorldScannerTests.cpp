@@ -3431,6 +3431,16 @@ TEST_CASE("Distant FX allowlist rejects atmospheric clutter and FxCatalog round-
     CHECK(ClassifyDistantFxPath("meshes\\effects\\fxfirewithembers01.nif") == DistantFxKind::Fire);
     CHECK(ClassifyDistantFxPath("meshes\\clutter\\common\\campfire01burning.nif") == DistantFxKind::Fire);
     CHECK(ClassifyDistantFxPath("meshes\\effects\\bonfire01.nif") == DistantFxKind::Fire);
+    CHECK(ClassifyDistantFxPath("Meshes/Architecture/Solitude/Clutter/SLighthouseFire.NIF") == DistantFxKind::FireGlow);
+    CHECK(ClassifyDistantFxPath("meshes\\effects\\fxsolitudelighthouseglow.nif") == DistantFxKind::FireGlow);
+    CHECK(ClassifyDistantFxPath("meshes\\effects\\mgmagicfirepillarsmall.nif") == DistantFxKind::FireGlow);
+    CHECK(ClassifyDistantFxPath("meshes\\clutter\\giant\\giantcampfire01burningnoland.nif") == DistantFxKind::FireGlow);
+    CHECK(ClassifyDistantFxPath("meshes\\architecture\\riften\\rtwarehouse01.nif") == DistantFxKind::Window);
+    CHECK(ClassifyDistantFxPath("meshes\\water\\tundrastreamtransition01.nif") == DistantFxKind::Rapids);
+    CHECK(ClassifyDistantFxPath("meshes\\effects\\fxwaterfallskirtslopenomist.nif") == DistantFxKind::Waterfall);
+    CHECK_FALSE(IsEligibleDistantFxPath("meshes\\architecture\\riften\\rtwarehouse01_lod.nif"));
+    CHECK_FALSE(IsEligibleDistantFxPath("meshes\\effects\\fxsolitudelighthousebeam.nif"));
+    CHECK_FALSE(IsEligibleDistantFxPath("meshes\\effects\\fxwaterfallskirtslopemist.nif"));
 
     // Strict denylist: fog, mist, smoke, spray, snow, clouds, birds, fish, beams, markers, windowglow rejected.
     for (std::string_view deny : {

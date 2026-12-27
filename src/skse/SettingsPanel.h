@@ -1,5 +1,6 @@
 #pragma once
 #include "Startup.h"
+#include "RasterStatus.h"
 #include <d3d11.h>
 #include <string>
 #include <vector>
@@ -17,6 +18,7 @@ class SettingsPanel {
     struct Result {
         std::vector<Change> changes;
         bool toggle{}, rebuild{}, keepBuild{}, reset{};
+        std::optional<std::uint32_t> debugMode;
     };
     struct View {
         const Config& settings;
@@ -26,6 +28,7 @@ class SettingsPanel {
         bool noiseFound{};  // There is an evened out noise to switch
         bool groundShadows{}; // As the game was started
         std::string stale;  // The build does not match the loaded game
+        RasterStatus raster;
     };
     // Once, before other mods read input. False if the game has no input devices yet.
     static bool ListenToInput();

@@ -656,6 +656,86 @@ TEST_CASE("Untextured WindowGlow panes follow the final city placement", "[synth
     CHECK(world::LoadFxCatalog(temp.path / "world.sfx", 0, 0) == fx);
 }
 
+TEST_CASE("Riften additive panes keep authored masks and landmark fires omit solid geometry", "[synthetic][fx]")
+{
+    Scratch temp;
+    world::ScannedWorldspace w;
+    w.meshes.push_back({"meshes\\architecture\\riften\\rtwarehouse01.nif"});
+    w.meshes.push_back({"meshes\\effects\\fxsolitudelighthouseglow.nif"});
+    w.instances.push_back({42});
+    w.instances.push_back({43, 0, 1});
+    w.instances.back().enableParentFormId = 123;
+    fs::create_directories(temp.path / "textures");
+    writeDds(temp.path / "textures/window_g.dds", false);
+    fs::create_directories(temp.path / "textures/effects");
+    writeDds(temp.path / "textures/effects/glowbig.dds", false);
+    writeDds(temp.path / "textures/effects/pp_black.dds", false);
+    nifly::NifFile file;
+    file.Create(nifly::NiVersion::getSSE());
+    const std::vector<nifly::Vector3> xyz{{0, 0, 0}, {4, 0, 0}, {0, 4, 0}};
+    const std::vector<nifly::Vector2> uv{{0, 0}, {1, 0}, {0, 1}};
+    const std::vector<nifly::Triangle> tris{{0, 1, 2}};
+    auto add = [&](const char *name, bool lighting, bool external, uint16_t blend, std::string texture) {
+        auto *shape = file.CreateShapeFromData(name, &xyz, &tris, &uv);
+        REQUIRE(shape);
+        const uint32_t flags = nifly::SLSF1_ZBUFFER_TEST | (external ? nifly::SLSF1_EXTERNAL_EMITTANCE : 0u);
+        if (lighting) {
+            auto *shader = dynamic_cast<nifly::BSLightingShaderProperty *>(file.GetShader(shape));
+            REQUIRE(shader);
+            shader->SetShaderType(nifly::BSLSP_GLOWMAP);
+            shader->shaderFlags1 = flags;
+            shader->shaderFlags2 = nifly::SLSF2_GLOW_MAP;
+            shader->emissiveMultiple = 2.5f;
+            file.SetTextureSlot(shape, texture, 0);
+        } else {
+            auto shader = std::make_unique<nifly::BSEffectShaderProperty>();
+            shader->shaderFlags1 = flags;
+            shader->shaderFlags2 = 0;
+            shader->sourceTexture = texture;
+            shader->baseColor = {1, 1, 1, 1};
+            shader->baseColorScale = 1.5f;
+            auto id = shape->ShaderPropertyRef()->index;
+            REQUIRE(file.GetHeader().ReplaceBlock(id, std::move(shader)) == id);
+        }
+        auto alpha = std::make_unique<nifly::NiAlphaProperty>();
+        alpha->flags = blend;
+        file.AssignAlphaProperty(shape, std::move(alpha));
+    };
+    add("WindowGlow01", false, true, 4109, "textures\\window_g.dds");
+    add("WindowGlow02", true, true, 4109, "textures\\window_g.dds");
+    add("WindowGlow03", true, true, 4109, "textures\\missing_g.dds");
+    add("WindowGlow04", false, true, 4109, "textures\\missing_g.dds");
+    add("WindowGlow05", true, true, 0, "textures\\window_g.dds");
+    add("BigGlow", false, false, 4109, "textures\\window_g.dds");
+    add("OuterHalo", false, false, 4109, "textures\\effects\\glowbig.dds");
+    add("LightProxy", false, false, 4109, "textures\\effects\\pp_black.dds");
+    add("Cloud", false, false, 4333, "textures\\window_g.dds");
+    for (const auto& mesh : w.meshes) {
+        const auto path = temp.path / mesh.path;
+        fs::create_directories(path.parent_path());
+        REQUIRE(file.Save(path, {.optimize = false, .sortBlocks = false}) == 0);
+    }
+    world::VirtualFileSystem vfs;
+    vfs.MountLooseRoot(temp.path);
+    auto fx = ExtractWorldFxAssets(w, vfs, 2);
+    REQUIRE(fx.assets.size() == 2);
+    REQUIRE(fx.assets[0].submeshCount == 2);
+    REQUIRE(fx.assets[1].submeshCount == 1);
+    REQUIRE(fx.textures.size() == 1);
+    REQUIRE(fx.materials.size() == 3);
+    for (size_t i = 0; i < fx.materials.size(); ++i) {
+        CHECK(fx.materials[i].sourceSlice == 1);
+        CHECK((fx.materials[i].flags & world::kFxFlagAdditive) != 0);
+        CHECK(bool(fx.materials[i].flags & world::kFxFlagExternalWindow) == (i < 2));
+    }
+    WorldFxExtractStats stats;
+    BindWorldFxInstances(fx, w, stats);
+    CHECK(stats.windowInstances == 1);
+    CHECK(stats.fireInstances == 1);
+    REQUIRE(fx.instances.size() == 2);
+    CHECK(fx.instances[1].enableParentFormId == 123);
+}
+
 TEST_CASE("Only self-lit cutout lamp wicks with a readable glow mask are added", "[synthetic][fx]")
 {
     Scratch temp;
