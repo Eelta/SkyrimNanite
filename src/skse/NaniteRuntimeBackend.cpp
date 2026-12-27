@@ -162,9 +162,10 @@ struct NaniteRuntimeBackend::ExteriorUpload {
     static constexpr std::array kRequiredTopFiles{"world.ssrc", "world.swld", "world.sman", "diffuse.satl"};
     static constexpr std::array kOptionalTopFiles{"build.json", "world.spar", "world.smtl", "normal.satl",
                                                   "grass.sgrs", "grass.slod", "terrain.sthf", "mountains.sthf",
-                                                  "world.semi", "world.sani", "world.sfx", "world.land", "land.satl", "world.slit"};
+                                                  "world.semi", "world.sani", "world.sfx", "world.land", "land.satl", "world.slit",
+                                                  "pbr.satl"};
     // A season folder takes most of its texture slices from the world's own files.
-    static constexpr std::array kSharedTopFiles{"diffuse.satl", "normal.satl"};
+    static constexpr std::array kSharedTopFiles{"diffuse.satl", "normal.satl", "pbr.satl"};
     static constexpr std::size_t kTopFileCount =
         kRequiredTopFiles.size() + kOptionalTopFiles.size() + kSharedTopFiles.size();
 
@@ -535,6 +536,7 @@ void NaniteRuntimeBackend::ReleaseExterior() {
     shadowBatcher_.SetDiffuseAtlas(nullptr);
     renderer_.SetDiffuseAtlas(nullptr);
     renderer_.SetNormalAtlas(nullptr);
+    renderer_.SetRmaosAtlas(nullptr);
     renderer_.SetGlowAtlas(nullptr);
     renderer_.ClearFxCatalog();
     renderer_.ClearGrass();
@@ -610,7 +612,7 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
         dataset->worldspaceFormId = id;
         dataset->generation = generation;
         std::error_code exists;
-        pipeline::SnanTextureAtlas diffuseSource, normalSource;
+        pipeline::SnanTextureAtlas diffuseSource, normalSource, pbrSource;
         std::string error;
         bool ok = false;
         viewer::RealTamrielLoadOptions options;
@@ -754,6 +756,21 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
             error = "Quest tree normal materials do not match the cache";
             ok = false;
         }
+        const auto pbrFile = dir / "pbr.satl";
+        if (ok && std::filesystem::exists(pbrFile, exists)) {
+            try {
+                auto rmaos = pipeline::SnanTextureAtlas::Load(pbrFile);
+                viewer::ResolveRmaosAtlas(dataset->scene, rmaos);
+                pbrSource = std::move(rmaos);
+                spdlog::info("[PBR] {:08X} {} mask slices, {} PBR materials", id, pbrSource.paths.size(),
+                             dataset->scene.pbrMaterials);
+            } catch (const std::exception& e) {
+                viewer::ClearRmaosAtlas(dataset->scene);
+                spdlog::warn("Ignoring optional PBR mask atlas {}: {} (legacy shading)", pbrFile.filename().string(), e.what());
+            }
+        } else if (ok) {
+            viewer::ClearRmaosAtlas(dataset->scene);
+        }
         const auto grassFile = dir / "grass.sgrs";
         if (ok && settings.enableDistantGrass && std::filesystem::exists(grassFile, exists)) {
             std::string grassError;
@@ -799,6 +816,7 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
             }
         }
         dataset->normals = pipeline::AtlasUpload(std::move(normalSource));
+        dataset->pbr = pipeline::AtlasUpload(std::move(pbrSource));
         if (stop.stop_requested()) return {};
         dataset->atlas = viewer::PrepareDiffuseUpload(std::move(diffuseSource), dataset->scene, dataset->grassSlices, dataset->grassLod);
         if (stop.stop_requested()) return {};
@@ -1051,6 +1069,16 @@ bool NaniteRuntimeBackend::Dataset::Prepare(viewer::D3D11NaniteRenderer& target,
     }
     normals = {};
     const auto normalsDone = std::chrono::steady_clock::now();
+    if (!pbr.Paths().empty()) {
+        try {
+            pbrViews = pbr.Upload(target.Device(), half);
+        } catch (const std::exception& e) {
+            viewer::ClearRmaosAtlas(scene);
+            pbrViews = {};
+            spdlog::warn("PBR mask atlas upload failed ({}), using legacy shading", e.what());
+        }
+    }
+    pbr = {};
     if (stop.stop_requested()) return false;
     if (!atlas.Paths().empty()) {
         try {
@@ -1177,6 +1205,7 @@ void NaniteRuntimeBackend::UploadPendingDataset(const Config& settings) {
         return;
     }
     renderer_.SetNormalAtlas(dataset->normalViews[0].Get(), dataset->normalViews[1].Get());
+    renderer_.SetRmaosAtlas(dataset->pbrViews[0].Get(), dataset->pbrViews[1].Get());
     renderer_.SetSurfaceLighting(dataset->lampView.Get(), dataset->maskViews[0].Get(), dataset->maskViews[1].Get());
     renderer_.SetLandSurface(std::move(dataset->land));
     renderer_.SetDiffuseAtlas(dataset->diffuseViews[0].Get(), dataset->diffuseViews[1].Get());

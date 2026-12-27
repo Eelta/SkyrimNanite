@@ -60,9 +60,11 @@ void collectPaths(WorldCookManifest &manifest)
             continue;
         manifest.diffusePaths.append_range(m.diffusePaths);
         manifest.normalPaths.append_range(m.normalPaths);
+        manifest.pbrPaths.append_range(m.pbrPaths);
     }
     unique(manifest.diffusePaths);
     unique(manifest.normalPaths);
+    unique(manifest.pbrPaths);
 }
 void writePaths(io::Writer &w, const std::vector<std::string> &paths)
 {
@@ -81,7 +83,7 @@ void save(const fs::path &path, const WorldCookManifest &manifest)
 {
     io::Writer w(path);
     w.number(magic);
-    w.number(1u);
+    w.number(2u); // SMAN v2 adds the optional PBR mask path table
     w.number(uint32_t(manifest.meshes.size()));
     for (auto &m : manifest.meshes)
     {
@@ -96,6 +98,7 @@ void save(const fs::path &path, const WorldCookManifest &manifest)
         w.string(m.error);
         writePaths(w, m.diffusePaths);
         writePaths(w, m.normalPaths);
+        writePaths(w, m.pbrPaths);
     }
     w.finish();
 }
@@ -110,11 +113,12 @@ bool allowsSkinned(const world::WorldMesh &mesh)
 }
 uint64_t recipeHash(const DagBuildConfig &cfg, bool allowSkinned, uint64_t pbrKey)
 {
-    // v10 folds the active PBR rule key into the recipe. A cache built with
+    // v11 folds the active PBR rule key and SNAN v2 PBR material record into
+    // the recipe. A cache built with a different format/rule state is rebuilt.
     // different PBRNifPatcher configs must not be reused under the new paths.
     const uint32_t pbrLow = static_cast<uint32_t>(pbrKey);
     const uint32_t pbrHigh = static_cast<uint32_t>(pbrKey >> 32u);
-    std::array<uint32_t, 11> fields{10, allowSkinned,
+    std::array<uint32_t, 11> fields{11, allowSkinned,
                                    cfg.maxVertices,
                                    cfg.maxTriangles,
                                    cfg.partitionSize,
@@ -327,7 +331,11 @@ bool reuseMaterials(std::istream &in, const CookedMesh &previous, CookedMesh &re
     candidate.diffuseTests.clear();
     candidate.foliageUses.clear();
     candidate.opaqueUses.clear();
+    candidate.pbrPaths.clear();
     diffuseUses(candidate, materials);
+    for (const auto &m : materials)
+        texture(candidate.pbrPaths, m.pbrMaskPath);
+    unique(candidate.pbrPaths);
     if (candidate.diffusePaths != previous.diffusePaths) return false;
     candidate.status = CookStatus::CacheHit;
     result = std::move(candidate);
@@ -510,6 +518,9 @@ CookedMesh cook(const world::WorldMesh &mesh, const Input &input, const fs::path
     for (const auto &material : asset.materials)
         texture(result.normalPaths, material.normalPath);
     unique(result.normalPaths);
+    for (const auto &material : asset.materials)
+        texture(result.pbrPaths, material.pbrMaskPath);
+    unique(result.pbrPaths);
     if (remember) models->Store(*remember, std::move(subs), std::move(asset));
     return result;
 }
@@ -658,7 +669,11 @@ fs::path WorldCookManifest::MeshFile(const CookedMesh &mesh) const
 WorldCookManifest LoadWorldCookManifest(const fs::path &path)
 {
     io::Reader r(path);
-    r.header(magic);
+    if (r.number<uint32_t>() != magic)
+        throw std::runtime_error("Invalid SMAN magic");
+    const uint32_t version = r.number<uint32_t>();
+    if (version != 1u && version != 2u)
+        throw std::runtime_error("Unsupported SMAN version");
     WorldCookManifest manifest;
     for (uint32_t n = r.count(UINT32_MAX); n; --n)
     {
@@ -676,6 +691,8 @@ WorldCookManifest LoadWorldCookManifest(const fs::path &path)
         m.error = r.string();
         m.diffusePaths = readPaths(r);
         m.normalPaths = readPaths(r);
+        if (version >= 2u)
+            m.pbrPaths = readPaths(r);
         if (ready(m.status) && m.snanRelPath != relativePath(m.sourceHash) &&
             m.snanRelPath != relativePath(m.sourceHash, true))
             throw std::runtime_error("Invalid SMAN asset path");

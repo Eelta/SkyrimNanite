@@ -189,6 +189,7 @@ struct Entry
     std::optional<std::string> cubemap;
     bool coatNormal = false, fuzzTexture = false, subsurface = false;
     std::array<std::optional<std::string>, 8> slot; // slot1..slot8
+    std::optional<float> roughnessScale, specularLevel; // TruePBR scalar material inputs
 };
 } // namespace
 
@@ -470,6 +471,18 @@ void parseRules(PbrMaterialRules::Impl &impl, std::string *outError)
             if (auto it = e.find("fuzz"); it != e.end() && it->is_object())
                 x.fuzzTexture = isTrue(*it, "texture");
             x.subsurface = isTrue(e, "subsurface_foliage") || isTrue(e, "subsurface") || isTrue(e, "coat_diffuse");
+            if (auto it = e.find("roughness_scale"); it != e.end() && it->is_number())
+            {
+                const float v = it->get<float>();
+                if (std::isfinite(v) && v > 0.0f && v <= 16.0f)
+                    x.roughnessScale = v;
+            }
+            if (auto it = e.find("specular_level"); it != e.end() && it->is_number())
+            {
+                const float v = it->get<float>();
+                if (std::isfinite(v) && v >= 0.0f && v <= 1.0f)
+                    x.specularLevel = v;
+            }
             for (int i = 0; i < 8; ++i)
                 if (auto it = e.find("slot" + std::to_string(i + 1)); it != e.end() && it->is_string())
                 {
@@ -791,7 +804,20 @@ std::size_t PbrMaterialRules::Apply(std::string_view meshPath, std::span<RawSubm
             r.skippedDeleteEntry.fetch_add(1);
             return;
         }
-        if (bestSlots == old)
+        float roughnessScale = 1.0f, specularLevel = 0.04f;
+        for (uint32_t id : *best)
+        {
+            const Entry &e = r.entries[id];
+            if (e.roughnessScale)
+                roughnessScale = *e.roughnessScale;
+            if (e.specularLevel)
+                specularLevel = *e.specularLevel;
+        }
+        const auto &pbrMaskPath = bestSlots[5];
+        const bool pbrChanged = material.pbrMaskPath != pbrMaskPath ||
+                                material.pbrRoughnessScale != roughnessScale ||
+                                material.pbrSpecularLevel != specularLevel;
+        if (bestSlots == old && !pbrChanged)
             return;
         const bool diffuseChanged = bestSlots[0] != old[0];
         const bool normalChanged = bestSlots[1] != old[1];
@@ -803,6 +829,9 @@ std::size_t PbrMaterialRules::Apply(std::string_view meshPath, std::span<RawSubm
         // mask / _rmaos slot and is kept in textureSlots, never conflated
         // with envMapPath.
         material.envMapPath = bestSlots[4];
+        material.pbrMaskPath = pbrMaskPath;
+        material.pbrRoughnessScale = roughnessScale;
+        material.pbrSpecularLevel = specularLevel;
         r.shapesPatched.fetch_add(1);
         ++patched;
         if (diffuseChanged)

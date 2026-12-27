@@ -54,6 +54,11 @@ StructuredBuffer<InstanceBounds> Bounds      : register(t8);
 Texture2DArray<float4> GlowAtlas : register(t9);
 Texture2DArray<float4> NormalAtlas : register(t12);
 Texture2DArray<float4> NormalOverflow : register(t13);
+// Optional PBR _rmaos atlas (R roughness, G metallic, B AO, A specular).
+// t98/t99 are outside the photo-source banking range (t16..t96) and are only
+// sampled in the material pass, which reads private PBR render targets.
+Texture2DArray<float4> RmaosAtlas : register(t98);
+Texture2DArray<float4> RmaosOverflow : register(t99);
 // PS only. The vertex stage uses t5/t6 for geometry metadata.
 Texture2DArray<float> SurfaceMask0 : register(t5);
 Texture2DArray<float> SurfaceMask1 : register(t6);
@@ -101,6 +106,8 @@ struct VSOut
     nointerpolation float4 ownEmit : TEXCOORD9; // rgb = self-emissive color * scale, w = optional glow atlas slice
     nointerpolation uint surfaceGloss : TEXCOORD10;
 #endif
+    nointerpolation uint pbrMeta : TEXCOORD11;       // PBR bit + _rmaos slice
+    nointerpolation float2 pbrScales : TEXCOORD12;  // roughness_scale, specular_level
 #if !NANITE_LIT_MAIN
     float  clipDist : SV_ClipDistance0;
 #endif
@@ -263,6 +270,8 @@ VSOut VSMain(uint vertexId : SV_VertexID)
         ? 0u : ((GeometryOptions & 16u) && !(MaterialFlags(material) & MATERIAL_FLAG_ALPHA_BLEND)
                 ? asuint(material.alphaThreshold) : material.specGlossHalf);
 #endif
+    o.pbrMeta = material.pbrMeta;
+    o.pbrScales = float2(material.pbrRoughnessScale, material.pbrSpecularLevel);
     const float3 t = DecodeOctahedralSnorm16(v.octTangent);
 #if NANITE_INDEXED && NANITE_ALPHA_TEST
     // Pass the endpoints through unused high bits. No extra interpolator.
@@ -436,7 +445,10 @@ struct PSOut
     float4 emission : SV_Target2;
     float4 vertex   : SV_Target3; // vertex tint, gloss
     float2 specular : SV_Target4; // colour scale, shininess
+    float4 pbr      : SV_Target5; // roughness, metallic, AO, 2 + specular (alpha > 1.5 marks PBR)
 };
+
+// The PBR resolve reads this private target through NativeSurface.hlsli (t6).
 #else
 struct PSOut
 {
@@ -603,6 +615,25 @@ PSOut PSMain(VSOut input, bool frontFace : SV_IsFrontFace)
     }
 #endif
     const float4 tex = slice > 0 ? texel : float4(1.0f, 1.0f, 1.0f, 1.0f);
+#if NANITE_MATERIAL && !NANITE_ALPHA_TEST
+    float4 materialPbr = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const uint pbrSlice = input.pbrMeta & 0xFFFFu;
+    const bool pbrEnabled = (MaterialOptions & 32u) != 0u && pbrSlice != 0u &&
+                            (input.pbrMeta & 0x10000u) != 0u && !treeLeaf;
+    [branch] if (pbrEnabled)
+    {
+        float4 rmaos;
+        if (pbrSlice >= 2048u)
+            rmaos = RmaosOverflow.SampleGrad(LinearWrap, float3(input.uv, pbrSlice - 2048u), dx, dy);
+        else
+            rmaos = RmaosAtlas.SampleGrad(LinearWrap, float3(input.uv, pbrSlice), dx, dy);
+        const float rough = saturate(rmaos.r * input.pbrScales.x);
+        const float metal = saturate(rmaos.g);
+        const float ao = saturate(rmaos.b);
+        const float spec = saturate(rmaos.a * input.pbrScales.y);
+        materialPbr = float4(rough, metal, ao, 2.0f + spec);
+    }
+#endif
 #if NANITE_ALPHA_TEST
     float4 albedo = input.albedo * tex;
 #else
@@ -743,6 +774,10 @@ PSOut PSMain(VSOut input, bool frontFace : SV_IsFrontFace)
     material.emission = float4(windowEmission, 0.0f);
     material.vertex = float4(saturate(input.albedo.rgb), gloss);
     material.specular = float2(spec.x / max(gloss, 1e-4f), spec.y);
+    material.pbr = float4(0.0f, 0.0f, 0.0f, 0.0f);
+#if NANITE_MATERIAL && !NANITE_ALPHA_TEST
+    material.pbr = materialPbr;
+#endif
     return material;
 #else
 #if NANITE_LIT_MAIN

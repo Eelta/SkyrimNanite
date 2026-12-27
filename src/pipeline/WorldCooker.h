@@ -65,7 +65,7 @@ struct CookedMesh
     uint64_t sourceHash{}, totalTris{}, diskBytes{}, recipe{};
     uint32_t submeshCount{}, clusterCount{};
     CookStatus status = CookStatus::Failed;
-    std::vector<std::string> diffusePaths, normalPaths;
+    std::vector<std::string> diffusePaths, normalPaths, pbrPaths;
     // Transient only. Recover these from SNAN on a hit, including pre-existing SMAN packages.
     std::vector<std::pair<std::string, float>> diffuseTests;
     std::vector<std::string> foliageUses;
@@ -77,7 +77,7 @@ struct CookedMesh
 struct WorldCookManifest
 {
     std::vector<CookedMesh> meshes; // SWLD mesh-index order
-    std::vector<std::string> diffusePaths, normalPaths;
+    std::vector<std::string> diffusePaths, normalPaths, pbrPaths;
     std::filesystem::path geometryRoot; // Integrated cook only. Never serialized to SMAN.
     std::filesystem::path sharedRoot; // Holds what a CookMemo left out of geometryRoot.
     std::filesystem::path MeshFile(const CookedMesh &mesh) const;

@@ -22,6 +22,9 @@ Texture2D<float4> NaniteEmission : register(t2);
 Texture2D<float4> NaniteVertex   : register(t3); // vertex colour, gloss
 Texture2D<float2> NaniteSpecular : register(t4); // specular colour scale, shininess
 Texture2D<float>  NaniteDepth    : register(t5);
+// Private PBR target from NaniteDraw's material pass:
+// x = roughness, y = metallic, z = AO, w = 2 + specular (w > 1.5 = PBR enabled).
+Texture2D<float4> NanitePbr      : register(t6);
 
 float3 NaniteUnpackNormal(float2 e)
 {
@@ -33,7 +36,7 @@ float3 NaniteUnpackNormal(float2 e)
 
 struct NaniteSurface
 {
-    float4 albedo, vertexColor, clip;
+    float4 albedo, vertexColor, clip, pbr;
     float2 specular;
     float3 rel, shading, surface;
 };
@@ -58,6 +61,7 @@ NaniteSurface NaniteLoadSurface(float4 position)
     const float4 packedNormals = NaniteNormals.Load(texel);
     pixel.vertexColor = NaniteVertex.Load(texel);
     pixel.specular = NaniteSpecular.Load(texel);
+    pixel.pbr = NanitePbr.Load(texel);
     pixel.shading = NaniteUnpackNormal(packedNormals.xy);
     pixel.surface = NaniteUnpackNormal(packedNormals.zw);
     return pixel;

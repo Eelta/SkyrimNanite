@@ -160,7 +160,7 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
         viewer::Scene scene;
         world::TerrainHeightfield terrain, mountainCasters;
         std::unique_ptr<viewer::LandPass> land;
-        pipeline::AtlasUpload atlas, normals;
+        pipeline::AtlasUpload atlas, normals, pbr;
         std::vector<std::vector<std::uint8_t>> glowBlobs;
         std::size_t glowMappedMaterials{};
         SgrsGrassCache grass;
@@ -168,7 +168,7 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
         std::vector<std::uint32_t> grassSlices;
         std::shared_ptr<const ExteriorUpload> upload;
         std::unique_ptr<viewer::D3D11NaniteRenderer> staged;
-        pipeline::AtlasViews diffuseViews, normalViews, maskViews;
+        pipeline::AtlasViews diffuseViews, normalViews, pbrViews, maskViews;
         std::unique_ptr<viewer::SurfaceMasks> masks;
         std::unique_ptr<viewer::LightGrid> lamps;
         Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> lampView;

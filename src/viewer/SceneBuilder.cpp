@@ -2218,8 +2218,9 @@ namespace snan::viewer
 
     namespace
     {
-        // Mirror of the private on-disk material record of SnanFormat.cpp (68 bytes, string table slices).
-        struct DiskMaterialMirror
+        // Mirror of the private on-disk material records of SnanFormat.cpp.
+        // v1 is 68 bytes (legacy, no PBR); v2 appends pbr mask path and scalars (84 bytes).
+        struct DiskMaterialMirrorV1
         {
             std::uint32_t flags;
             float alphaThreshold;
@@ -2229,7 +2230,20 @@ namespace snan::viewer
             float emissiveMultiple;
             std::uint32_t diffuseOffset, diffuseLength, normalOffset, normalLength, maskOffset, maskLength, envOffset, envLength;
         };
-        static_assert(sizeof(DiskMaterialMirror) == 68);
+        static_assert(sizeof(DiskMaterialMirrorV1) == 68);
+        struct DiskMaterialMirror
+        {
+            std::uint32_t flags;
+            float alphaThreshold;
+            float baseColor[4];
+            float specularStrength;
+            float glossiness;
+            float emissiveMultiple;
+            std::uint32_t diffuseOffset, diffuseLength, normalOffset, normalLength, maskOffset, maskLength, envOffset, envLength;
+            std::uint32_t pbrOffset, pbrLength;
+            float pbrRoughnessScale, pbrSpecularLevel;
+        };
+        static_assert(sizeof(DiskMaterialMirror) == 84);
 
         struct Win32File
         {
@@ -2323,12 +2337,14 @@ namespace snan::viewer
         if (!f.ReadAt(0, &hdr, sizeof(hdr), stats.bytesRead)) {
             return fail("truncated header");
         }
-        if (hdr.magic != kSnanMagic || hdr.version != kSnanVersion) {
+        if (hdr.magic != kSnanMagic || (hdr.version != 1u && hdr.version != kSnanVersion)) {
             return fail("invalid magic / version");
         }
+        const bool legacyV1 = hdr.version == 1u;
         const std::uint64_t metaBegin = sizeof(SnanFileHeader);
         const std::uint64_t submeshBytes = static_cast<std::uint64_t>(hdr.submeshCount) * sizeof(SnanSubmeshRecord);
-        const std::uint64_t materialBytes = static_cast<std::uint64_t>(hdr.materialCount) * sizeof(DiskMaterialMirror);
+        const std::uint64_t materialBytes = static_cast<std::uint64_t>(hdr.materialCount) *
+            (legacyV1 ? sizeof(DiskMaterialMirrorV1) : sizeof(DiskMaterialMirror));
         const std::uint64_t groupBytes = static_cast<std::uint64_t>(hdr.groupCount) * sizeof(SnanGpuGroup);
         const std::uint64_t clusterBytes = static_cast<std::uint64_t>(hdr.clusterCount) * sizeof(SnanGpuCluster);
         const std::uint64_t bvhBytes = static_cast<std::uint64_t>(hdr.bvhNodeCount) * sizeof(SnanGpuBvhNode);
@@ -2364,8 +2380,29 @@ namespace snan::viewer
         std::memcpy(a.aabbMax, hdr.aabbMax, sizeof(a.aabbMax));
         std::memcpy(a.boundingSphere, hdr.boundingSphere, sizeof(a.boundingSphere));
         std::vector<DiskMaterialMirror> diskMaterials;
+        std::vector<DiskMaterialMirrorV1> diskMaterialsV1;
         take(a.submeshes, hdr.submeshCount);
-        take(diskMaterials, hdr.materialCount);
+        if (legacyV1)
+        {
+            take(diskMaterialsV1, hdr.materialCount);
+            diskMaterials.reserve(diskMaterialsV1.size());
+            for (const auto& old : diskMaterialsV1)
+            {
+                DiskMaterialMirror dm{};
+                dm.flags = old.flags; dm.alphaThreshold = old.alphaThreshold;
+                std::memcpy(dm.baseColor, old.baseColor, sizeof(dm.baseColor));
+                dm.specularStrength = old.specularStrength; dm.glossiness = old.glossiness;
+                dm.emissiveMultiple = old.emissiveMultiple;
+                dm.diffuseOffset = old.diffuseOffset; dm.diffuseLength = old.diffuseLength;
+                dm.normalOffset = old.normalOffset; dm.normalLength = old.normalLength;
+                dm.maskOffset = old.maskOffset; dm.maskLength = old.maskLength;
+                dm.envOffset = old.envOffset; dm.envLength = old.envLength;
+                dm.pbrRoughnessScale = 1.0f; dm.pbrSpecularLevel = 0.04f;
+                diskMaterials.push_back(dm);
+            }
+        }
+        else
+            take(diskMaterials, hdr.materialCount);
         take(a.groups, hdr.groupCount);
         take(a.clusters, hdr.clusterCount);
         take(a.bvhNodes, hdr.bvhNodeCount);
@@ -2385,9 +2422,14 @@ namespace snan::viewer
             m.specularStrength = dm.specularStrength;
             m.glossiness = dm.glossiness;
             m.emissiveMultiple = dm.emissiveMultiple;
+            m.pbrRoughnessScale = dm.pbrRoughnessScale;
+            m.pbrSpecularLevel = dm.pbrSpecularLevel;
             if (!str(dm.diffuseOffset, dm.diffuseLength, m.diffusePath) || !str(dm.normalOffset, dm.normalLength, m.normalPath) ||
                 !str(dm.maskOffset, dm.maskLength, m.maskOrGlowPath) || !str(dm.envOffset, dm.envLength, m.envMapPath)) {
                 return fail("invalid string table slice");
+            }
+            if (dm.pbrLength && !str(dm.pbrOffset, dm.pbrLength, m.pbrMaskPath)) {
+                return fail("invalid PBR string table slice");
             }
             a.materials.push_back(std::move(m));
         }
@@ -2583,6 +2625,39 @@ namespace snan::viewer
                 slices.push_back(slice);
                 m.normalMaskMean = NormalMaskMean(atlas, slice);
                 scene.normalMaterials += slice != 0u;
+            }
+        }
+    }
+
+    void ClearRmaosAtlas(Scene& scene)
+    {
+        scene.assetRmaosSlices.clear();
+        scene.pbrMaterials = 0;
+    }
+
+    void ResolveRmaosAtlas(Scene& scene, const pipeline::SnanTextureAtlas& atlas)
+    {
+        ClearRmaosAtlas(scene);
+        if (atlas.kind != pipeline::AtlasKind::PbrMask)
+            return;
+        for (auto& asset : scene.assets) {
+            auto& slices = scene.assetRmaosSlices.emplace_back();
+            slices.reserve(asset.materials.size());
+            for (const auto& m : asset.materials) {
+                std::uint32_t slice = 0;
+                // Alpha-tested cards (leaves, cutout fences), blended effects and
+                // special emissive shaders keep the legacy path. Opaque bark
+                // and trunks marked Foliage only are safe for PBR shading.
+                const bool opaque = (m.flags & (kMaterialFlagAlphaTest | kMaterialFlagAlphaBlend |
+                                                kMaterialFlagExternalGlow | kMaterialFlagOwnEmit)) == 0u;
+                const auto path = world::NormalizeVirtualPath(m.pbrMaskPath);
+                if (opaque && !path.empty()) {
+                    const auto found = atlas.FindSlice(path.starts_with("textures\\") ? path : "textures\\" + path);
+                    if (found)
+                        slice = found;
+                }
+                slices.push_back(slice);
+                scene.pbrMaterials += slice != 0u ? 1u : 0u;
             }
         }
     }
@@ -3266,9 +3341,10 @@ namespace snan::viewer
         for (std::size_t i = 0; i < scene.assets.size(); ++i) {
             const std::span<const std::uint32_t> slices = i < scene.assetDiffuseSlices.size() ? std::span<const std::uint32_t>(scene.assetDiffuseSlices[i])
                                                                                                 : std::span<const std::uint32_t>{};
-            renderer.AddAsset(scene.assets[i], slices, i < scene.assetDiskSources.size() ? scene.assetDiskSources[i] : SnanDiskSource{},
-                i < scene.assetNormalSlices.size() ? std::span<const std::uint32_t>(scene.assetNormalSlices[i]) : std::span<const std::uint32_t>{},
-                i < scene.assetGlowSlices.size() ? std::span<const std::uint32_t>(scene.assetGlowSlices[i]) : std::span<const std::uint32_t>{});
+        renderer.AddAsset(scene.assets[i], slices, i < scene.assetDiskSources.size() ? scene.assetDiskSources[i] : SnanDiskSource{},
+            i < scene.assetNormalSlices.size() ? std::span<const std::uint32_t>(scene.assetNormalSlices[i]) : std::span<const std::uint32_t>{},
+            i < scene.assetGlowSlices.size() ? std::span<const std::uint32_t>(scene.assetGlowSlices[i]) : std::span<const std::uint32_t>{},
+            i < scene.assetRmaosSlices.size() ? std::span<const std::uint32_t>(scene.assetRmaosSlices[i]) : std::span<const std::uint32_t>{});
         }
         for (const auto& inst : scene.instances) {
             renderer.AddInstance(inst.assetIndex, inst.world, inst.cellIndex, inst.snow, inst.condition,
@@ -3291,9 +3367,10 @@ namespace snan::viewer
         for (std::size_t i = 0; i < scene.assets.size(); ++i) {
             const std::span<const std::uint32_t> slices = i < scene.assetDiffuseSlices.size() ? std::span<const std::uint32_t>(scene.assetDiffuseSlices[i])
                                                                                                 : std::span<const std::uint32_t>{};
-            renderer.AddAsset(std::move(scene.assets[i]), slices, i < scene.assetDiskSources.size() ? scene.assetDiskSources[i] : SnanDiskSource{},
-                i < scene.assetNormalSlices.size() ? std::span<const std::uint32_t>(scene.assetNormalSlices[i]) : std::span<const std::uint32_t>{},
-                i < scene.assetGlowSlices.size() ? std::span<const std::uint32_t>(scene.assetGlowSlices[i]) : std::span<const std::uint32_t>{});
+        renderer.AddAsset(std::move(scene.assets[i]), slices, i < scene.assetDiskSources.size() ? scene.assetDiskSources[i] : SnanDiskSource{},
+            i < scene.assetNormalSlices.size() ? std::span<const std::uint32_t>(scene.assetNormalSlices[i]) : std::span<const std::uint32_t>{},
+            i < scene.assetGlowSlices.size() ? std::span<const std::uint32_t>(scene.assetGlowSlices[i]) : std::span<const std::uint32_t>{},
+            i < scene.assetRmaosSlices.size() ? std::span<const std::uint32_t>(scene.assetRmaosSlices[i]) : std::span<const std::uint32_t>{});
         }
         std::vector<SnanAsset>().swap(scene.assets);
         for (const auto& inst : scene.instances) {

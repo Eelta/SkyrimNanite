@@ -667,6 +667,7 @@ namespace snan::viewer
         m_diffuseAtlasSrv.Reset();
         m_overflowAtlasSrv.Reset();
         SetNormalAtlas(nullptr);
+        SetRmaosAtlas(nullptr);
         SetGlowAtlas(nullptr);
         ClearFxCatalog();
         SetTerrain({});
@@ -1889,18 +1890,21 @@ namespace snan::viewer
     }
 
     std::uint32_t D3D11NaniteRenderer::AddAsset(const SnanAsset& asset, std::span<const std::uint32_t> materialDiffuseSlices,
-        const SnanDiskSource& disk, std::span<const std::uint32_t> normalSlices, std::span<const std::uint32_t> glowSlices)
+        const SnanDiskSource& disk, std::span<const std::uint32_t> normalSlices, std::span<const std::uint32_t> glowSlices,
+        std::span<const std::uint32_t> rmaosSlices)
     {
-        return AddAsset(SnanAsset(asset), materialDiffuseSlices, disk, normalSlices, glowSlices);
+        return AddAsset(SnanAsset(asset), materialDiffuseSlices, disk, normalSlices, glowSlices, rmaosSlices);
     }
 
     std::uint32_t D3D11NaniteRenderer::AddAsset(SnanAsset&& asset, std::span<const std::uint32_t> materialDiffuseSlices,
-        const SnanDiskSource& disk, std::span<const std::uint32_t> normalSlices, std::span<const std::uint32_t> glowSlices)
+        const SnanDiskSource& disk, std::span<const std::uint32_t> normalSlices, std::span<const std::uint32_t> glowSlices,
+        std::span<const std::uint32_t> rmaosSlices)
     {
         m_pendingAssets.push_back(PendingAsset{ std::move(asset),
             std::vector<std::uint32_t>(materialDiffuseSlices.begin(), materialDiffuseSlices.end()),
             std::vector<std::uint32_t>(normalSlices.begin(), normalSlices.end()),
-            std::vector<std::uint32_t>(glowSlices.begin(), glowSlices.end()), disk });
+            std::vector<std::uint32_t>(glowSlices.begin(), glowSlices.end()),
+            std::vector<std::uint32_t>(rmaosSlices.begin(), rmaosSlices.end()), disk });
         m_sceneCommitted = false;
         return static_cast<std::uint32_t>(m_pendingAssets.size() - 1);
     }
@@ -2076,6 +2080,16 @@ namespace snan::viewer
                 std::memcpy(gm.baseColor, m.baseColor, sizeof(gm.baseColor));
                 const std::uint32_t slice = mi < slices.size() ? std::min(slices[mi], kMaxDiffuseSlice) : 0u;
                 gm.flags = (m.flags & 0xFFFFu) | (slice << kMaterialSliceShift);
+                const bool pbrEligible = (m.flags & (kMaterialFlagAlphaTest | kMaterialFlagAlphaBlend |
+                                                     kMaterialFlagExternalGlow | kMaterialFlagOwnEmit)) == 0u;
+                const auto& rmaos = m_pendingAssets[ai].rmaosSlices;
+                const std::uint32_t pbrSlice = pbrEligible && mi < rmaos.size()
+                    ? std::min(rmaos[mi], 65535u) : 0u;
+                gm.pbrRoughnessScale = std::clamp(m.pbrRoughnessScale, 0.01f, 16.0f);
+                gm.pbrSpecularLevel = std::clamp(m.pbrSpecularLevel, 0.0f, 1.0f);
+                gm.pbrMeta = pbrSlice | (pbrSlice ? (1u << 16u) : 0u);
+                gm.pbrPad = 0u;
+                if (pbrSlice) gm.flags |= kMaterialFlagPbr;
                 gm.alphaThreshold = std::clamp(m.alphaThreshold, 0.0f, 1.0f);
                 const auto& glows = m_pendingAssets[ai].glowSlices;
                 const bool isOpaqueMat = (m.flags & (kMaterialFlagAlphaTest | kMaterialFlagAlphaBlend)) == 0u;
@@ -2657,6 +2671,12 @@ namespace snan::viewer
     {
         m_normalAtlasSrv = primary;
         m_normalOverflowSrv = overflow;
+    }
+
+    void D3D11NaniteRenderer::SetRmaosAtlas(ID3D11ShaderResourceView* primary, ID3D11ShaderResourceView* overflow)
+    {
+        m_rmaosAtlasSrv = primary;
+        m_rmaosOverflowSrv = overflow;
     }
 
     void D3D11NaniteRenderer::SetDiffuseAtlas(ID3D11ShaderResourceView* atlasSrv, ID3D11ShaderResourceView* overflowSrv)
@@ -3613,6 +3633,11 @@ namespace snan::viewer
             m_terrainBinding.current, m_terrainBinding.previous
         };
         m_context->PSSetShaderResources(9, 7, atlas);
+        ID3D11ShaderResourceView* pbrAtlas[2] = {
+            m_rmaosAtlasSrv ? m_rmaosAtlasSrv.Get() : m_fallbackAtlasSrv.Get(),
+            m_rmaosOverflowSrv ? m_rmaosOverflowSrv.Get() : m_fallbackAtlasSrv.Get()
+        };
+        m_context->PSSetShaderResources(98, 2, pbrAtlas);
         ID3D11SamplerState* leaves = m_opaqueSamplers[0] ? m_opaqueSamplers[0].Get() : m_samplerLinearWrap.Get();
         m_context->PSSetSamplers(2, 1, &leaves);
         ID3D11SamplerState* detailed = m_opaqueDetail ? m_opaqueSamplers[m_opaqueDetail - 1].Get() : nullptr;
@@ -3723,7 +3748,8 @@ namespace snan::viewer
                         m_enableNormals && m_normalAtlasSrv ? (m_normalOverflowSrv ? 2u : 1u) : 0u,
                         (m_enableSnow ? 1u | m_snowColor : 0u) | (detailed ? 2u : 0u) |
                         (t.composite && t.composite->finerNeedles ? 8u : 0u) |
-                        (t.composite && t.composite->smoothCellHandoff ? 16u : 0u),
+                        (t.composite && t.composite->smoothCellHandoff ? 16u : 0u) |
+                        (m_rmaosAtlasSrv ? 32u : 0u),
                         m_snowStrength, m_invCanopyFadeDistance };
                     std::memcpy(mapped.pData, &data, sizeof(data));
                     m_context->Unmap(m_drawCb.Get(), 0);
@@ -3744,6 +3770,8 @@ namespace snan::viewer
             m_context->IASetIndexBuffer(nullptr, DXGI_FORMAT_R32_UINT, 0);
         m_context->VSSetShaderResources(0, 9, nullSrvs);
         m_context->PSSetShaderResources(9, 7, nullSrvs);
+        ID3D11ShaderResourceView* nullPbr[2]{};
+        m_context->PSSetShaderResources(98, 2, nullPbr);
         m_context->OMSetRenderTargets(0, nullptr, nullptr);
     }
 
@@ -3828,6 +3856,8 @@ namespace snan::viewer
         ID3D11ShaderResourceView* none[13]{};
         m_context->PSSetShaderResources(0, 5, none);
         m_context->PSSetShaderResources(9, 13, none);
+        ID3D11ShaderResourceView* nonePbr[2]{};
+        m_context->PSSetShaderResources(98, 2, nonePbr);
         m_context->OMSetRenderTargets(0, nullptr, nullptr);
     }
 

@@ -10,7 +10,7 @@ namespace snan
 {
     namespace
     {
-        struct DiskMaterialEntry
+        struct DiskMaterialEntryV1
         {
             std::uint32_t flags = 0u;
             float alphaThreshold = 0.5f;
@@ -27,6 +27,50 @@ namespace snan
             std::uint32_t envOffset = 0u;
             std::uint32_t envLength = 0u;
         };
+        static_assert(sizeof(DiskMaterialEntryV1) == 68);
+
+        struct DiskMaterialEntry
+        {
+            std::uint32_t flags = 0u;
+            float alphaThreshold = 0.5f;
+            float baseColor[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+            float specularStrength = 1.0f;
+            float glossiness = 32.0f;
+            float emissiveMultiple = 0.0f;
+            std::uint32_t diffuseOffset = 0u;
+            std::uint32_t diffuseLength = 0u;
+            std::uint32_t normalOffset = 0u;
+            std::uint32_t normalLength = 0u;
+            std::uint32_t maskOffset = 0u;
+            std::uint32_t maskLength = 0u;
+            std::uint32_t envOffset = 0u;
+            std::uint32_t envLength = 0u;
+            std::uint32_t pbrOffset = 0u;
+            std::uint32_t pbrLength = 0u;
+            float pbrRoughnessScale = 1.0f;
+            float pbrSpecularLevel = 0.04f;
+        };
+        static_assert(sizeof(DiskMaterialEntry) == 84);
+
+        DiskMaterialEntry upgradeMaterial(const DiskMaterialEntryV1& v1)
+        {
+            DiskMaterialEntry dm{};
+            dm.flags = v1.flags;
+            dm.alphaThreshold = v1.alphaThreshold;
+            std::memcpy(dm.baseColor, v1.baseColor, sizeof(dm.baseColor));
+            dm.specularStrength = v1.specularStrength;
+            dm.glossiness = v1.glossiness;
+            dm.emissiveMultiple = v1.emissiveMultiple;
+            dm.diffuseOffset = v1.diffuseOffset;
+            dm.diffuseLength = v1.diffuseLength;
+            dm.normalOffset = v1.normalOffset;
+            dm.normalLength = v1.normalLength;
+            dm.maskOffset = v1.maskOffset;
+            dm.maskLength = v1.maskLength;
+            dm.envOffset = v1.envOffset;
+            dm.envLength = v1.envLength;
+            return dm;
+        }
 
         template <typename T>
         bool WriteVec(std::ostream& out, const std::vector<T>& v)
@@ -194,10 +238,13 @@ namespace snan
             dm.specularStrength = m.specularStrength;
             dm.glossiness = m.glossiness;
             dm.emissiveMultiple = m.emissiveMultiple;
+            dm.pbrRoughnessScale = m.pbrRoughnessScale;
+            dm.pbrSpecularLevel = m.pbrSpecularLevel;
             appendStr(m.diffusePath, dm.diffuseOffset, dm.diffuseLength);
             appendStr(m.normalPath, dm.normalOffset, dm.normalLength);
             appendStr(m.maskOrGlowPath, dm.maskOffset, dm.maskLength);
             appendStr(m.envMapPath, dm.envOffset, dm.envLength);
+            appendStr(m.pbrMaskPath, dm.pbrOffset, dm.pbrLength);
             diskMaterials.push_back(dm);
         }
 
@@ -269,19 +316,37 @@ namespace snan
     {
         SnanFileHeader h{};
         if (!in.read(reinterpret_cast<char*>(&h), sizeof(h)) || h.magic != kSnanMagic ||
-            h.version != kSnanVersion || h.sourceHash != sourceHash || !h.materialCount ||
+            (h.version != 1u && h.version != kSnanVersion) || h.sourceHash != sourceHash || !h.materialCount ||
             h.materialCount > 65536 || h.stringTableBytes > (16u << 20)) return false;
         // Use the serializer's own record layout and check every offset before allocating.
         const std::uint64_t begin = sizeof(h) + std::uint64_t(h.submeshCount) * sizeof(SnanSubmeshRecord);
-        const std::uint64_t table = begin + h.materialCount * sizeof(DiskMaterialEntry) +
+        const std::size_t recordSize = h.version == 1u ? sizeof(DiskMaterialEntryV1) : sizeof(DiskMaterialEntry);
+        const std::uint64_t table = begin + h.materialCount * recordSize +
             h.groupCount * sizeof(SnanGpuGroup) + h.clusterCount * sizeof(SnanGpuCluster) +
             h.bvhNodeCount * sizeof(SnanGpuBvhNode) + h.vertexCount * sizeof(SnanGpuVertex) +
             h.triangleCount * sizeof(std::uint32_t);
         if (table + h.stringTableBytes != bytes) return false;
         std::vector<DiskMaterialEntry> records(h.materialCount);
+        if (!in.seekg(begin))
+            return false;
+        bool recordsOk = false;
+        if (h.version == 1u)
+        {
+            std::vector<DiskMaterialEntryV1> old(h.materialCount);
+            if (in.read(reinterpret_cast<char*>(old.data()), std::streamsize(old.size() * sizeof(DiskMaterialEntryV1))))
+            {
+                for (size_t i = 0; i < old.size(); ++i)
+                    records[i] = upgradeMaterial(old[i]);
+                recordsOk = true;
+            }
+        }
+        else
+        {
+            recordsOk = bool(in.read(reinterpret_cast<char*>(records.data()),
+                                     std::streamsize(records.size() * sizeof(DiskMaterialEntry))));
+        }
         std::string strings(h.stringTableBytes, '\0');
-        if (!in.seekg(begin) || !in.read(reinterpret_cast<char*>(records.data()),
-                                        std::streamsize(records.size() * sizeof(DiskMaterialEntry))) ||
+        if (!recordsOk ||
             !in.seekg(table) || !in.read(strings.data(), std::streamsize(strings.size()))) return false;
         std::vector<SnanMaterialRecord> out;
         std::size_t available = strings.size();
@@ -295,6 +360,12 @@ namespace snan
             m.alphaThreshold = r.alphaThreshold;
             m.baseColor[3] = r.baseColor[3];
             m.diffusePath.assign(strings.data() + r.diffuseOffset, r.diffuseLength);
+            if (r.pbrLength && std::uint64_t(r.pbrOffset) + r.pbrLength > strings.size())
+                return false;
+            if (r.pbrLength)
+                m.pbrMaskPath.assign(strings.data() + r.pbrOffset, r.pbrLength);
+            m.pbrRoughnessScale = r.pbrRoughnessScale;
+            m.pbrSpecularLevel = r.pbrSpecularLevel;
         }
         materials = std::move(out);
         if (header) *header = h;
@@ -320,7 +391,7 @@ namespace snan
             SetError(outError, "Invalid .snan magic.");
             return false;
         }
-        if (hdr.version != kSnanVersion) {
+        if (hdr.version != 1u && hdr.version != kSnanVersion) {
             SetError(outError, "Unsupported .snan version.");
             return false;
         }
@@ -332,8 +403,10 @@ namespace snan
         std::memcpy(outAsset.boundingSphere, hdr.boundingSphere, sizeof(hdr.boundingSphere));
 
         std::vector<DiskMaterialEntry> diskMaterials;
+        std::vector<DiskMaterialEntryV1> diskMaterialsV1;
         if (!ReadVec(in, outAsset.submeshes, hdr.submeshCount) ||
-            !ReadVec(in, diskMaterials, hdr.materialCount) ||
+            !(hdr.version == 1u ? ReadVec(in, diskMaterialsV1, hdr.materialCount)
+                                : ReadVec(in, diskMaterials, hdr.materialCount)) ||
             !ReadVec(in, outAsset.groups, hdr.groupCount) ||
             !ReadVec(in, outAsset.clusters, hdr.clusterCount) ||
             !ReadVec(in, outAsset.bvhNodes, hdr.bvhNodeCount) ||
@@ -341,6 +414,12 @@ namespace snan
             !ReadVec(in, outAsset.packedTriangles, hdr.triangleCount)) {
             SetError(outError, "Truncated .snan binary sections.");
             return false;
+        }
+        if (hdr.version == 1u)
+        {
+            diskMaterials.reserve(diskMaterialsV1.size());
+            for (const auto& old : diskMaterialsV1)
+                diskMaterials.push_back(upgradeMaterial(old));
         }
 
         std::string stringTable;
@@ -370,11 +449,17 @@ namespace snan
             m.specularStrength = dm.specularStrength;
             m.glossiness = dm.glossiness;
             m.emissiveMultiple = dm.emissiveMultiple;
+            m.pbrRoughnessScale = dm.pbrRoughnessScale;
+            m.pbrSpecularLevel = dm.pbrSpecularLevel;
             if (!extractStr(dm.diffuseOffset, dm.diffuseLength, m.diffusePath) ||
                 !extractStr(dm.normalOffset, dm.normalLength, m.normalPath) ||
                 !extractStr(dm.maskOffset, dm.maskLength, m.maskOrGlowPath) ||
                 !extractStr(dm.envOffset, dm.envLength, m.envMapPath)) {
                 SetError(outError, "Invalid string table slice in .snan material.");
+                return false;
+            }
+            if (dm.pbrLength && !extractStr(dm.pbrOffset, dm.pbrLength, m.pbrMaskPath)) {
+                SetError(outError, "Invalid PBR string table slice in .snan material.");
                 return false;
             }
             outAsset.materials.push_back(std::move(m));

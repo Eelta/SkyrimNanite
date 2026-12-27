@@ -382,7 +382,7 @@ BakeResult Bake(const BakeRequest& request, const std::function<void(const BakeP
                 throw std::runtime_error(problem);
             }
             // Second names of files that the builder kit still knows.
-            for (const auto* alias : {L"tamriel.sman", L"tamriel_diffuse.satl", L"tamriel_normal.satl"}) removeAll(cooked / alias);
+            for (const auto* alias : {L"tamriel.sman", L"tamriel_diffuse.satl", L"tamriel_normal.satl", L"tamriel_pbr.satl"}) removeAll(cooked / alias);
             const auto addGrass = [&](const fs::path& folder) {
                 // Fall back to the separate process if the optional in-process bake failed.
                 if (request.plan.detail == Detail::High || !present(folder / L"grass.sgrs") || present(folder / L"grass.slod")) return;

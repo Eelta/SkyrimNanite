@@ -17,7 +17,8 @@ using AtlasViews = std::array<ComPtr<ID3D11ShaderResourceView>, 2>;
 enum class AtlasKind : uint32_t
 {
     Diffuse,
-    Normal
+    Normal,
+    PbrMask // linear _rmaos: R=roughness, G=metallic, B=AO, A=specular scale
 };
 enum class AtlasFormat : uint32_t
 {

@@ -3,8 +3,11 @@
 // installed; this executable lets the isolated cache verify the same features
 // with only the project's existing dependencies.
 #include "pipeline/PbrMaterials.h"
+#include "pipeline/DistantTextureAtlas.h"
 #include "pipeline/WorldCooker.h"
 #include "core/NifLoader.h"
+#include "core/SnanFormat.h"
+#include "viewer/SceneBuilder.h"
 #include "world/BsaReader.h"
 
 #pragma warning(push, 0)
@@ -13,10 +16,13 @@
 
 #include <array>
 #include <cstdio>
+#include <cstring>
+#include <d3dcompiler.h>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
 #include <random>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -106,6 +112,9 @@ void testBasic()
     CHECK(rock.material.textureSlots[3] == "textures\\pbr\\landscape\\rock_p.dds");
     CHECK(rock.material.textureSlots[5] == "textures\\pbr\\landscape\\rock_rmaos.dds");
     CHECK(rules->stats().diffuseChanged == 1 && rules->stats().normalChanged == 1);
+    CHECK(rock.material.pbrMaskPath == "textures\\pbr\\landscape\\rock_rmaos.dds");
+    CHECK(rock.material.pbrRoughnessScale == 1.0f);
+    CHECK(rock.material.pbrSpecularLevel == 0.04f);
     auto blocked = shape("textures\\landscape\\rock.dds", "textures\\landscape\\rock_n.dds");
     CHECK(rules->Apply("meshes\\lod\\rock_lod.nif", std::span(&blocked, 1)) == 0);
     CHECK(blocked.material.diffusePath == "textures\\landscape\\rock.dds");
@@ -203,7 +212,8 @@ void testCookWorld()
                 "textures/pbr/landscape/rock.dds", "textures/pbr/landscape/rock_n.dds",
                 "textures/pbr/landscape/rock_rmaos.dds", "textures/landscape/rock.dds",
                 "textures/landscape/rock_n.dds"});
-    writeFile(mod / "PBRNifPatcher/landscape/rock.json", R"([{"texture":"landscape\\rock","emissive":false}])");
+    writeFile(mod / "PBRNifPatcher/landscape/rock.json",
+              R"([{"texture":"landscape\\rock","emissive":false,"roughness_scale":1.25,"specular_level":0.06}])");
     nifly::NifFile nif;
     nif.Create(nifly::NiVersion::getSSE());
     const std::vector<nifly::Vector3> positions{{0, 0, 0}, {1, 0, 0}, {0, 1, 0}};
@@ -249,11 +259,25 @@ void testCookWorld()
             CHECK(second.meshes[0].normalPaths == std::vector<std::string>{"textures\\pbr\\landscape\\rock_n.dds"});
             SnanAsset asset;
             CHECK(LoadSnanFile(out / second.meshes[0].snanRelPath, asset));
+            SnanAsset streamed;
+            viewer::SnanDiskSource disk;
+            std::string streamError;
+            CHECK(viewer::LoadSnanMetadataAndRoots(out / second.meshes[0].snanRelPath, 0, false, streamed, disk, nullptr, &streamError));
+            CHECK(streamed.materials.size() == 1);
+            if (streamed.materials.size() == 1)
+            {
+                CHECK(streamed.materials[0].pbrMaskPath == "textures\\pbr\\landscape\\rock_rmaos.dds");
+                CHECK(streamed.materials[0].pbrRoughnessScale == 1.25f);
+                CHECK(streamed.materials[0].pbrSpecularLevel == 0.06f);
+            }
             CHECK(asset.materials.size() == 1);
             if (asset.materials.size() == 1)
             {
                 CHECK(asset.materials[0].diffusePath == "textures\\pbr\\landscape\\rock.dds");
                 CHECK(asset.materials[0].normalPath == "textures\\pbr\\landscape\\rock_n.dds");
+                CHECK(asset.materials[0].pbrMaskPath == "textures\\pbr\\landscape\\rock_rmaos.dds");
+                CHECK(asset.materials[0].pbrRoughnessScale == 1.25f);
+                CHECK(asset.materials[0].pbrSpecularLevel == 0.06f);
             }
         }
         WorldCookManifest third;
@@ -264,6 +288,219 @@ void testCookWorld()
     }
     std::error_code ec;
     fs::remove_all(temp, ec);
+}
+
+void testSnanCompat()
+{
+    struct DiskMaterialEntryV1
+    {
+        std::uint32_t flags;
+        float alphaThreshold;
+        float baseColor[4];
+        float specularStrength;
+        float glossiness;
+        float emissiveMultiple;
+        std::uint32_t diffuseOffset, diffuseLength, normalOffset, normalLength;
+        std::uint32_t maskOffset, maskLength, envOffset, envLength;
+    };
+    static_assert(sizeof(DiskMaterialEntryV1) == 68);
+    constexpr std::uint64_t sourceHash = 0x1122334455667788ull;
+    SnanFileHeader hdr{};
+    hdr.version = 1u;
+    hdr.materialCount = 1u;
+    hdr.sourceHash = sourceHash;
+    DiskMaterialEntryV1 dm{};
+    dm.baseColor[0] = dm.baseColor[1] = dm.baseColor[2] = dm.baseColor[3] = 1.0f;
+    dm.specularStrength = 1.0f;
+    dm.glossiness = 32.0f;
+    std::vector<std::uint8_t> bytes(sizeof(hdr) + sizeof(dm));
+    std::memcpy(bytes.data(), &hdr, sizeof(hdr));
+    std::memcpy(bytes.data() + sizeof(hdr), &dm, sizeof(dm));
+    const auto temp = scratchRoot();
+    fs::create_directories(temp);
+    const auto path = temp / "legacy-v1.snan";
+    {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char *>(bytes.data()), std::streamsize(bytes.size()));
+    }
+    SnanAsset asset;
+    std::string error;
+    const bool loaded = LoadSnanFile(path, asset, &error);
+    if (!loaded)
+        std::printf("v1 load error: %s\n", error.c_str());
+    CHECK(loaded);
+    SnanAsset streamed;
+    viewer::SnanDiskSource disk;
+    std::string streamError;
+    CHECK(viewer::LoadSnanMetadataAndRoots(path, 0, false, streamed, disk, nullptr, &streamError));
+    CHECK(streamed.materials.size() == 1);
+    if (streamed.materials.size() == 1)
+    {
+        CHECK(streamed.materials[0].pbrMaskPath.empty());
+        CHECK(streamed.materials[0].pbrRoughnessScale == 1.0f);
+        CHECK(streamed.materials[0].pbrSpecularLevel == 0.04f);
+    }
+    CHECK(asset.materials.size() == 1);
+    if (asset.materials.size() == 1)
+    {
+        CHECK(asset.materials[0].pbrMaskPath.empty());
+        CHECK(asset.materials[0].pbrRoughnessScale == 1.0f);
+        CHECK(asset.materials[0].pbrSpecularLevel == 0.04f);
+        CHECK((asset.materials[0].flags & kMaterialFlagPbr) == 0u);
+    }
+    std::istringstream stream(std::string(reinterpret_cast<const char *>(bytes.data()), bytes.size()), std::ios::binary);
+    std::vector<SnanMaterialRecord> materials;
+    CHECK(ReadSnanDiffuseMaterials(stream, bytes.size(), sourceHash, materials));
+    CHECK(materials.size() == 1);
+    if (materials.size() == 1)
+    {
+        CHECK(materials[0].pbrMaskPath.empty());
+        CHECK(materials[0].pbrSpecularLevel == 0.04f);
+    }
+    std::error_code ec;
+    fs::remove_all(temp, ec);
+}
+
+void testPbrMaskAtlas()
+{
+    const auto temp = scratchRoot();
+    fs::create_directories(temp);
+    SnanTextureAtlas atlas;
+    atlas.sliceSize = 4;
+    atlas.kind = AtlasKind::PbrMask;
+    atlas.format = AtlasFormat::RGBA8;
+    atlas.paths = {"", "textures\\pbr\\landscape\\rock_rmaos.dds"};
+    const size_t sliceBytes = (16u + 4u + 1u) * 4u;
+    atlas.pixels.assign(sliceBytes * atlas.paths.size(), 0);
+    for (size_t i = 0; i < atlas.pixels.size(); ++i)
+        atlas.pixels[i] = static_cast<std::uint8_t>((i * 37u + 11u) & 0xFFu);
+    const auto path = temp / "pbr.satl";
+    atlas.Save(path);
+    auto loaded = SnanTextureAtlas::Load(path);
+    CHECK(loaded.kind == AtlasKind::PbrMask);
+    CHECK(loaded.paths == atlas.paths);
+    CHECK(loaded.pixels == atlas.pixels);
+    CHECK(loaded.FindSlice("textures\\pbr\\landscape\\rock_rmaos.dds") == 1u);
+    auto resolveAtlas = SnanTextureAtlas::Load(path);
+    viewer::Scene scene;
+    scene.assets.resize(1);
+    scene.assets[0].materials.resize(3);
+    scene.assets[0].materials[0].pbrMaskPath = "textures\\pbr\\landscape\\rock_rmaos.dds";
+    scene.assets[0].materials[1].flags = kMaterialFlagAlphaTest;
+    scene.assets[0].materials[1].pbrMaskPath = "textures\\pbr\\landscape\\rock_rmaos.dds";
+    scene.assets[0].materials[2].pbrMaskPath = "textures\\pbr\\landscape\\missing_rmaos.dds";
+    viewer::ResolveRmaosAtlas(scene, resolveAtlas);
+    CHECK(scene.pbrMaterials == 1u);
+    CHECK(scene.assetRmaosSlices.size() == 1);
+    if (scene.assetRmaosSlices.size() == 1)
+    {
+        CHECK(scene.assetRmaosSlices[0].size() == 3);
+        if (scene.assetRmaosSlices[0].size() == 3)
+        {
+            CHECK(scene.assetRmaosSlices[0][0] == 1u);
+            CHECK(scene.assetRmaosSlices[0][1] == 0u); // alpha-tested keeps legacy shading
+            CHECK(scene.assetRmaosSlices[0][2] == 0u); // missing slice falls back
+        }
+    }
+    viewer::ClearRmaosAtlas(scene);
+    CHECK(scene.assetRmaosSlices.empty());
+    CHECK(scene.pbrMaterials == 0u);
+
+    pipeline::AtlasUpload upload(std::move(loaded));
+    CHECK(upload.Paths() == atlas.paths);
+    CHECK(!upload.Remapped());
+    std::error_code ec;
+    fs::remove_all(temp, ec);
+}
+
+void testPbrAtlasBake()
+{
+    const auto temp = scratchRoot();
+    fs::create_directories(temp);
+    const auto ddsPath = temp / "textures" / "pbr" / "test_rmaos.dds";
+    fs::create_directories(ddsPath.parent_path());
+    // Legacy DX9 header with A8B8G8R8 masks, one 4x4 mip. All 16 texels hold R=64, G=200, B=128, A=160.
+    std::uint32_t h[32]{};
+    h[0] = 0x20534444;
+    h[1] = 124;
+    h[2] = 0x1007 | 8; // CAPS | HEIGHT | WIDTH | PIXELFORMAT | PITCH
+    h[3] = 4;
+    h[4] = 4;
+    h[5] = 16;
+    h[19] = 32;
+    h[20] = 0x41;
+    h[22] = 32;
+    h[23] = 0x000000FFu;
+    h[24] = 0x0000FF00u;
+    h[25] = 0x00FF0000u;
+    h[26] = 0xFF000000u;
+    h[27] = 0x1000;
+    {
+        std::ofstream out(ddsPath, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char *>(h), sizeof(h));
+        for (int i = 0; i < 16; ++i)
+        {
+            const std::uint8_t px[4]{64, 200, 128, 160};
+            out.write(reinterpret_cast<const char *>(px), 4);
+        }
+    }
+    world::VirtualFileSystem vfs;
+    vfs.MountLooseRoot(temp);
+    const std::string path = "textures\\pbr\\test_rmaos.dds";
+    const auto atlas = BakeDistantTextureAtlas(vfs, std::span(&path, 1),
+        AtlasOptions{.sliceSize = 4, .maxSlices = 4, .kind = AtlasKind::PbrMask, .format = AtlasFormat::RGBA8});
+    CHECK(atlas.kind == AtlasKind::PbrMask);
+    CHECK(atlas.format == AtlasFormat::RGBA8);
+    CHECK(atlas.paths.size() == 2);
+    CHECK(atlas.FindSlice(path) == 1u);
+    const size_t sliceBytes = (16u + 4u + 1u) * 4u;
+    if (atlas.pixels.size() == sliceBytes * 2)
+    {
+        CHECK(atlas.pixels[0] == 255 && atlas.pixels[1] == 0 && atlas.pixels[2] == 255 && atlas.pixels[3] == 255);
+        const auto *base = atlas.pixels.data() + sliceBytes;
+        CHECK(base[0] == 64 && base[1] == 200 && base[2] == 128 && base[3] == 160);
+    }
+    else
+        CHECK(false);
+    std::error_code ec;
+    fs::remove_all(temp, ec);
+}
+
+bool compilePbrShader(const fs::path &shader, const char *entry, std::initializer_list<D3D_SHADER_MACRO> macros)
+{
+    std::vector<D3D_SHADER_MACRO> list(macros);
+    list.push_back({nullptr, nullptr});
+    ID3DBlob *code = nullptr, *errors = nullptr;
+    const HRESULT hr = D3DCompileFromFile(shader.c_str(), list.data(), D3D_COMPILE_STANDARD_FILE_INCLUDE, entry, "ps_5_0",
+                                          D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL1, 0, &code, &errors);
+    if (FAILED(hr))
+    {
+        std::printf("shader compile failed (%s / %s): %.*s\n", shader.string().c_str(), entry,
+                    errors ? int(errors->GetBufferSize()) : 0, errors ? static_cast<const char *>(errors->GetBufferPointer()) : "");
+    }
+    if (errors)
+        errors->Release();
+    if (code)
+        code->Release();
+    return SUCCEEDED(hr);
+}
+
+void testPbrShaders()
+{
+    const fs::path dir = SNAN_SHADER_DIR;
+    const auto draw = dir / "NaniteDraw.hlsl";
+    CHECK(compilePbrShader(draw, "PSMain", {{"NANITE_GBUFFER", "1"}, {"NANITE_LIT_MAIN", "1"}, {"NANITE_MATERIAL", "1"},
+                                             {"NANITE_INDEXED", "1"}, {"NANITE_ALPHA_TEST", "0"}}));
+    CHECK(compilePbrShader(draw, "PSMain", {{"NANITE_GBUFFER", "1"}, {"NANITE_LIT_MAIN", "1"}, {"NANITE_MATERIAL", "1"},
+                                             {"NANITE_INDEXED", "1"}, {"NANITE_ALPHA_TEST", "1"}}));
+    CHECK(compilePbrShader(draw, "PSMain", {{"NANITE_GBUFFER", "1"}, {"NANITE_LIT_MAIN", "1"},
+                                             {"NANITE_INDEXED", "1"}, {"NANITE_ALPHA_TEST", "0"}}));
+    CHECK(compilePbrShader(draw, "PSMain", {{"NANITE_GBUFFER", "1"}, {"NANITE_LIT_MAIN", "1"}, {"NANITE_MATERIAL", "1"},
+                                             {"NANITE_INDEXED", "0"}, {"NANITE_ALPHA_TEST", "0"}}));
+    CHECK(compilePbrShader(draw, "PSMain", {{"NANITE_GBUFFER", "1"}, {"NANITE_LIT_MAIN", "1"},
+                                             {"NANITE_INDEXED", "0"}, {"NANITE_ALPHA_TEST", "0"}}));
+    CHECK(compilePbrShader(dir / "NaniteVisResolve.hlsl", "VisResolvePS",
+                           {{"NANITE_GBUFFER", "1"}, {"NANITE_MATERIAL", "1"}, {"NANITE_INDEXED", "1"}}));
 }
 std::vector<PbrModRoot> collectProfileRoots(const fs::path &root, const std::string &profile,
                                             const fs::path &stockData = {}, world::VirtualFileSystem *mountTo = nullptr)
@@ -353,7 +590,7 @@ int stockProfileSample(const fs::path &root, const std::string &profile, const f
         return 1;
     }
     std::printf("%s", report.c_str());
-    size_t totalShapes = 0, totalPatched = 0, totalPbrDiffuse = 0, totalPbrNormal = 0, totalMissing = 0;
+    size_t totalShapes = 0, totalPatched = 0, totalPbrDiffuse = 0, totalPbrNormal = 0, totalPbrMasks = 0, totalMissing = 0;
     size_t offset = 0;
     while (offset <= meshCsv.size())
     {
@@ -377,7 +614,7 @@ int stockProfileSample(const fs::path &root, const std::string &profile, const f
             continue;
         }
         const auto patched = rules->Apply(meshPath, shapes);
-        size_t pbrD = 0, pbrN = 0, missing = 0, shown = 0;
+        size_t pbrD = 0, pbrN = 0, pbrM = 0, missing = 0, shown = 0;
         for (const auto &shape : shapes)
         {
             const auto &m = shape.material;
@@ -393,23 +630,31 @@ int stockProfileSample(const fs::path &root, const std::string &profile, const f
                 if (!vfs.Exists(m.normalPath))
                     ++missing;
             }
+            if (!m.pbrMaskPath.empty())
+            {
+                ++pbrM;
+                if (!vfs.Exists(m.pbrMaskPath))
+                    ++missing;
+            }
             if (shown < 2 && m.diffusePath.starts_with("textures\\pbr\\"))
             {
                 ++shown;
-                std::printf("    %s -> %s | %s\n", shape.name.c_str(), m.diffusePath.c_str(), m.normalPath.c_str());
+                std::printf("    %s -> %s | %s | mask %s (rough %.2f spec %.3f)\n", shape.name.c_str(), m.diffusePath.c_str(),
+                            m.normalPath.c_str(), m.pbrMaskPath.c_str(), m.pbrRoughnessScale, m.pbrSpecularLevel);
             }
         }
-        std::printf("  %s: shapes=%zu patched=%zu pbrDiffuse=%zu pbrNormal=%zu missingTargets=%zu\n", meshPath.c_str(),
-                    shapes.size(), patched, pbrD, pbrN, missing);
+        std::printf("  %s: shapes=%zu patched=%zu pbrDiffuse=%zu pbrNormal=%zu pbrMasks=%zu missingTargets=%zu\n", meshPath.c_str(),
+                    shapes.size(), patched, pbrD, pbrN, pbrM, missing);
         totalShapes += shapes.size();
         totalPatched += patched;
         totalPbrDiffuse += pbrD;
         totalPbrNormal += pbrN;
+        totalPbrMasks += pbrM;
         totalMissing += missing;
     }
-    std::printf("Stock sample total: shapes=%zu patched=%zu pbrDiffuse=%zu pbrNormal=%zu missingTargets=%zu\n",
-                totalShapes, totalPatched, totalPbrDiffuse, totalPbrNormal, totalMissing);
-    return totalPatched && !totalMissing ? 0 : 1;
+    std::printf("Stock sample total: shapes=%zu patched=%zu pbrDiffuse=%zu pbrNormal=%zu pbrMasks=%zu missingTargets=%zu\n",
+                totalShapes, totalPatched, totalPbrDiffuse, totalPbrNormal, totalPbrMasks, totalMissing);
+    return totalPbrMasks && !totalMissing ? 0 : 1;
 }
 
 int sampleRealMesh(const fs::path &modRoot, const std::string &meshRel)
@@ -473,6 +718,7 @@ int sampleRealMesh(const fs::path &modRoot, const std::string &meshRel)
 
 int main(int argc, char **argv)
 {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc == 4 && std::string_view(argv[1]) == "--list-bsa")
     {
         try
@@ -500,10 +746,22 @@ int main(int argc, char **argv)
             argv[3],
             fs::path(std::u8string(reinterpret_cast<const char8_t *>(argv[4]), std::char_traits<char>::length(argv[4]))),
             argv[5]);
+    std::printf("selftest: basic\n");
     testBasic();
+    std::printf("selftest: matcher edges\n");
     testMatcherEdges();
+    std::printf("selftest: priority owner\n");
     testPriorityOwner();
+    std::printf("selftest: cook world\n");
     testCookWorld();
+    std::printf("selftest: snan v1/v2 compatibility\n");
+    testSnanCompat();
+    std::printf("selftest: pbr mask atlas and scene resolve\n");
+    testPbrMaskAtlas();
+    std::printf("selftest: pbr atlas bake\n");
+    testPbrAtlasBake();
+    std::printf("selftest: shader compile\n");
+    testPbrShaders();
     std::printf("PBR selftest: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

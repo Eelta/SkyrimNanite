@@ -233,8 +233,12 @@ namespace snan::viewer
         std::uint16_t normalSlice; // upper half of the HLSL bucketAndNormal word, 0 = geometric normal
         float alphaThreshold;
         std::uint32_t specGlossHalf;    // f16x2 (specularStrength, glossiness)
+        float pbrRoughnessScale;        // TruePBR roughness_scale
+        float pbrSpecularLevel;         // TruePBR specular_level
+        std::uint32_t pbrMeta;          // low 16: _rmaos atlas slice (0 = off), bit 16: PBR shading enabled
+        std::uint32_t pbrPad;
     };
-    static_assert(sizeof(NaniteMaterialGpu) == 32);
+    static_assert(sizeof(NaniteMaterialGpu) == 48);
 
     using AmbientRows = std::array<DirectX::XMFLOAT4, 3>; // RGB rows, scaled world XYZ then bias
     static_assert(sizeof(AmbientRows) == 48);
@@ -886,10 +890,10 @@ namespace snan::viewer
         // disk.Valid() -> partial disk-backed asset (see SnanDiskSource); requires SetDiskBackingStore + streaming.
         std::uint32_t AddAsset(const SnanAsset& asset, std::span<const std::uint32_t> materialDiffuseSlices = {},
             const SnanDiskSource& disk = {}, std::span<const std::uint32_t> normalSlices = {},
-            std::span<const std::uint32_t> glowSlices = {});
+            std::span<const std::uint32_t> glowSlices = {}, std::span<const std::uint32_t> rmaosSlices = {});
         std::uint32_t AddAsset(SnanAsset&& asset, std::span<const std::uint32_t> materialDiffuseSlices = {},
             const SnanDiskSource& disk = {}, std::span<const std::uint32_t> normalSlices = {},
-            std::span<const std::uint32_t> glowSlices = {});
+            std::span<const std::uint32_t> glowSlices = {}, std::span<const std::uint32_t> rmaosSlices = {});
         // Files referenced by SnanDiskSource::fileIndex (applied at CommitScene).
         void SetDiskBackingStore(std::shared_ptr<const DiskBackingStore> store) { m_diskStore = std::move(store); }
         // world: row-vector (DirectXMath) object->world matrix. cellIndex = kInvalidCell -> always visible.
@@ -921,6 +925,8 @@ namespace snan::viewer
         [[nodiscard]] PlacementCoverage PhotoCoverage(std::uint32_t form, std::uint32_t cell) const;
         // Diffuse Texture2DArray (slice 0 = white). nullptr binds the internal 1x1 white single-slice fallback.
         void SetNormalAtlas(ID3D11ShaderResourceView* primary, ID3D11ShaderResourceView* overflow = nullptr);
+        // Optional PBR _rmaos Texture2DArray (dual array for >2048 slices). nullptr disables PBR shading.
+        void SetRmaosAtlas(ID3D11ShaderResourceView* primary, ID3D11ShaderResourceView* overflow = nullptr);
         [[nodiscard]] bool LandSurfaceReady() const noexcept { return bool(m_land); }
         [[nodiscard]] bool CellHistoryReady() const noexcept { return bool(m_cellHistory.srv); }
         // First blend pass of a crossing only. The count excludes depth and
@@ -1119,13 +1125,14 @@ namespace snan::viewer
             std::vector<std::uint32_t> diffuseSlices;
             std::vector<std::uint32_t> normalSlices;
             std::vector<std::uint32_t> glowSlices;
+            std::vector<std::uint32_t> rmaosSlices;
             SnanDiskSource disk;
         };
 
         // Targets and fixed-function choices for one cull + draw execution.
         struct PassTargets
         {
-            ID3D11RenderTargetView* rtvs[5] = {};
+            ID3D11RenderTargetView* rtvs[6] = {};
             std::uint32_t rtvCount = 0;
             ID3D11DepthStencilView* dsv = nullptr;
             ID3D11ShaderResourceView* depthSrv = nullptr;
@@ -1433,7 +1440,7 @@ namespace snan::viewer
             ComPtr<ID3D11PixelShader> material[2], resolve, grassMaterial, grassLodMaterial, grassResolve;
             ComPtr<ID3D11VertexShader> grassVs[2]; // [indexed]
             ComPtr<ID3D11Buffer> constants, zeros;
-            std::array<NativeTarget, 5> targets;
+            std::array<NativeTarget, 6> targets; // albedo, normals, emission, vertex, specular, pbr mask
             std::uint32_t width{}, height{}, viewW{}, viewH{};
             NaniteFrameConstants frame{};
             DirectX::XMFLOAT4X4 viewProjRel{};
@@ -1549,6 +1556,7 @@ namespace snan::viewer
         ComPtr<ID3D11PixelShader> m_psGlowBlit;
         ComPtr<ID3D11ShaderResourceView> m_diffuseAtlasSrv, m_overflowAtlasSrv;
         ComPtr<ID3D11ShaderResourceView> m_normalAtlasSrv, m_normalOverflowSrv;
+        ComPtr<ID3D11ShaderResourceView> m_rmaosAtlasSrv, m_rmaosOverflowSrv;
         std::unique_ptr<LandPass> m_land;
         std::unique_ptr<TerrainLighting> m_terrain;
         TerrainLighting::Binding m_terrainBinding{};

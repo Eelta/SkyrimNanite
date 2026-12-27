@@ -35,7 +35,7 @@ target_link_libraries(SkyrimNanitePipelineLib PRIVATE meshoptimizer nifly Pipeli
 add_executable(snan_cook_world snan_cook_world.cpp)
 target_link_libraries(snan_cook_world PRIVATE SkyrimNanitePipelineLib)
 add_executable(snan_pbr_selftest PbrMaterialsSelfTest.cpp)
-target_link_libraries(snan_pbr_selftest PRIVATE SkyrimNanitePipelineLib nifly)
+target_link_libraries(snan_pbr_selftest PRIVATE SkyrimNanitePipelineLib SkyrimNaniteViewerLib nifly)
 add_executable(snan_grass_lod snan_grass_lod.cpp)
 target_link_libraries(snan_grass_lod PRIVATE SkyrimNanitePipelineLib)
 add_executable(snan_add_season snan_add_season.cpp)

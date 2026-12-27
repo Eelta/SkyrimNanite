@@ -159,7 +159,37 @@ OpaqueSurface Resolve(float4 position : SV_Position)
     // snow mask). CS's directional lighting already carries shadowing, PhysSky /
     // height-fog extinction and the linear-lighting normalization.
 #if !defined(NANITE_ALPHA_TEST)
-    if (!grass && p.vertexColor.a > 0.0f && p.specular.x > 0.0f && p.specular.y > 0.0f)
+    // PBR opaque materials carry per-pixel TruePBR data (roughness, metallic,
+    // AO, F0 scalar) from NaniteDraw's private material target. All other
+    // surfaces keep the calibrated legacy highlight below unchanged.
+    if (!grass && p.pbr.a > 1.5f)
+    {
+        const float roughness = clamp(p.pbr.r, 0.05f, 1.0f);
+        const float metallic = saturate(p.pbr.g);
+        const float ao = saturate(p.pbr.b);
+        const float specular = saturate(p.pbr.a - 2.0f);
+        const float3 L = normalize(SharedData::DirLightDirection.xyz);
+        const float3 V = normalize(-p.rel);
+        const float3 H = normalize(L + V);
+        const float NoL = saturate(dot(n, L));
+        const float NoV = max(saturate(dot(n, V)), 1e-4f);
+        const float NoH = saturate(dot(n, H));
+        const float VoH = saturate(dot(V, H));
+        const float alpha = roughness * roughness;
+        const float alpha2 = alpha * alpha;
+        const float dTerm = NoH * NoH * (alpha2 - 1.0f) + 1.0f;
+        const float D = alpha2 / max(3.14159265f * dTerm * dTerm, 1e-6f);
+        const float k = alpha * 0.5f;
+        const float G = (NoV / (NoV * (1.0f - k) + k)) * (NoL / (NoL * (1.0f - k) + k));
+        const float3 F0 = lerp(float3(specular, specular, specular), albedo, metallic);
+        const float3 F = F0 + (float3(1.0f, 1.0f, 1.0f) - F0) * pow(1.0f - VoH, 5.0f);
+        const float3 specBrdf = (D * G) * F / max(4.0f * NoV * NoL, 1e-4f);
+        const float3 diffuseAlbedo = albedo * (1.0f - metallic) * (1.0f - specular);
+        const float3 ambientPbr = ambient * ao;
+        radiance = diffuseAlbedo * (ambientPbr + sun * direct * ao)
+                 + sun * NoL * specBrdf + NaniteEmission.Load(int3(position.xy, 0)).rgb;
+    }
+    else if (!grass && p.vertexColor.a > 0.0f && p.specular.x > 0.0f && p.specular.y > 0.0f)
     {
         const float3 eye = normalize(-p.rel);
         const float3 halfVector = normalize(SharedData::DirLightDirection.xyz + eye);

@@ -219,13 +219,17 @@ struct NaniteLevel              // 16 bytes: all groups of one DAG depth for one
     float minRefinedError;      // min error of any refined group referenced by the level's clusters (0 if leaf)
 };
 
-struct NaniteMaterial           // 32 bytes
+struct NaniteMaterial           // 48 bytes (v2 adds PBR mask slice and scalars)
 {
     float4 baseColor;
     uint   flags;               // low 16: SnanMaterialFlags, high 16: diffuse Texture2DArray slice (0 = white fallback)
     uint   bucketAndNormal;     // low 16: bucket, high 16: normal atlas slice
     float  alphaThreshold;      // [0,1], used when MATERIAL_FLAG_ALPHA_TEST is set
     uint   specGlossHalf;       // f16x2 (specularStrength, glossiness)
+    float  pbrRoughnessScale;   // TruePBR config roughness_scale
+    float  pbrSpecularLevel;    // TruePBR config specular_level
+    uint   pbrMeta;             // low 16: _rmaos atlas slice (0 = off), bit 16: PBR shading enabled
+    uint   pbrPad;
 };
 
 #define MATERIAL_FLAG_ALPHA_TEST    1
@@ -235,10 +239,13 @@ struct NaniteMaterial           // 32 bytes
 #define MATERIAL_FLAG_EXTERNAL_GLOW 128
 #define MATERIAL_FLAG_PROJECTION_ALPHA 256
 #define MATERIAL_FLAG_OWN_EMIT      512
+#define MATERIAL_FLAG_PBR           1024
 #define MATERIAL_SLICE_SHIFT        16
 
 uint MaterialFlags(NaniteMaterial m)        { return m.flags & 0xFFFF; }
 uint MaterialDiffuseSlice(NaniteMaterial m) { return m.flags >> MATERIAL_SLICE_SHIFT; }
+uint MaterialPbrSlice(NaniteMaterial m)     { return m.pbrMeta & 0xFFFFu; }
+bool MaterialPbrEnabled(NaniteMaterial m)   { return (m.flags & MATERIAL_FLAG_PBR) != 0u && (m.pbrMeta & 0x10000u) != 0u; }
 
 cbuffer NaniteFrameCB : register(b0)
 {

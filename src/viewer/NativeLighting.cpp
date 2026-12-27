@@ -282,12 +282,13 @@ namespace snan::viewer
     bool D3D11NaniteRenderer::EnsureNativeTargets()
     {
         if (!m_native.resolve || !m_native.material[0] || !m_native.material[1]) return false;
-        if (m_native.width == m_width && m_native.height == m_height) return m_native.targets[4].rtv != nullptr;
+        if (m_native.width == m_width && m_native.height == m_height) return m_native.targets[5].rtv != nullptr;
         m_native.targets = {};
         m_native.width = m_width;
         m_native.height = m_height;
         constexpr DXGI_FORMAT formats[]{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_SNORM,
-                                        DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16_FLOAT};
+                                        DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16_FLOAT,
+                                        DXGI_FORMAT_R16G16B16A16_FLOAT};
         D3D11_TEXTURE2D_DESC d{};
         d.Width = m_width;
         d.Height = m_height;
@@ -341,8 +342,10 @@ namespace snan::viewer
         // The full range, so nothing from the geometry pass aliases a slot the installed shader reads.
         ID3D11ShaderResourceView* views[128]{};
         for (std::size_t i = 17; i < in.textures.size(); ++i) views[i] = in.textures[i].Get();
-        for (std::size_t i = 0; i < m_native.targets.size(); ++i) views[i] = m_native.targets[i].srv.Get();
+        for (std::size_t i = 0; i < 5 && i < m_native.targets.size(); ++i) views[i] = m_native.targets[i].srv.Get();
         views[5] = m_depthSrv.Get();
+        // Private t6 is the PBR material target (roughness, metallic, AO, 2 + specular).
+        views[6] = m_native.targets[5].srv.Get();
         ID3D11Buffer* buffers[14]{};
         for (std::size_t i = 0; i < in.constants.size(); ++i) buffers[i] = in.constants[i].Get();
         buffers[0] = m_native.constants.Get();

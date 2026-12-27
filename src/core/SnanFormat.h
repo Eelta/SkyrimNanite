@@ -10,7 +10,10 @@
 namespace snan
 {
     inline constexpr std::uint32_t kSnanMagic = 0x4E414E53u; // "SNAN"
-    inline constexpr std::uint32_t kSnanVersion = 1u;
+    // v2 appends PBR mask path and roughness/specular scalars to each disk
+    // material. Readers accept v1 (no PBR) and v2 so an old cache can still
+    // load and safely render with the legacy shading path.
+    inline constexpr std::uint32_t kSnanVersion = 2u;
     inline constexpr std::uint32_t kMaxClusterVertices = 64u;
     inline constexpr std::uint32_t kMaxClusterTriangles = 128u;
 
@@ -34,7 +37,9 @@ namespace snan
         kMaterialFlagAlphaBlend = 1u << 6u,
         kMaterialFlagExternalGlow = 1u << 7u, // Rigid, opaque external-emittance lighting with a glow map.
         kMaterialFlagProjectionAlpha = 1u << 8u, // Opaque vertex alpha weights the projected material.
-        kMaterialFlagOwnEmit = 1u << 9u // Rigid opaque self-emissive surface (SLSF1_OWN_EMIT without external emittance).
+        kMaterialFlagOwnEmit = 1u << 9u, // Rigid opaque self-emissive surface (SLSF1_OWN_EMIT without external emittance).
+        // v2: opaque, non-foliage material with a resolved _rmaos atlas slice.
+        kMaterialFlagPbr = 1u << 10u
     };
 
     enum SnanClusterFlags : std::uint8_t
@@ -176,10 +181,15 @@ namespace snan
         float specularStrength = 1.0f;
         float glossiness = 32.0f;
         float emissiveMultiple = 0.0f;
+        float pbrRoughnessScale = 1.0f; // TruePBR config roughness_scale (default 1)
+        float pbrSpecularLevel = 0.04f; // TruePBR config specular_level (default 0.04)
         std::string diffusePath;
         std::string normalPath;
         std::string maskOrGlowPath;
         std::string envMapPath;
+        // v2 optional packed linear mask (R=roughness, G=metallic, B=AO,
+        // A=specular). Empty excludes the material from PBR shading.
+        std::string pbrMaskPath;
         // CPU-only, filled by NifLoader so the PBR resolver can match and
         // patch all nine texture-set slots before serialization. Never
         // written to DiskMaterialEntry; old SNAN files leave it empty.
