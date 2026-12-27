@@ -1518,6 +1518,11 @@ namespace snan::viewer
         return true;
     }
 
+    static_assert(snan::kMaxClusterTriangles * 3u <= (1u << kSurvivorLocalVertexBits),
+                  "The local-vertex packing must hold every debug wireframe/triangle corner.");
+    static_assert(kMaxIndexedSurvivors <= (1u << (32u - kSurvivorLocalVertexBits)),
+                  "The indexed survivor limit must fit the remaining SV_VertexID bits.");
+
     bool D3D11NaniteRenderer::CreateWorkBuffers(std::string* outError)
     {
         const auto& c = m_config;
@@ -1526,8 +1531,9 @@ namespace snan::viewer
             return false;
         }
         // Keep each index window within 32M triangles (384 MiB) while allowing the
-        // logical budget to span all supported compact windows. External rendering
-        // uses 8 windows for the expanded 4x budget (128M logical, 192 MiB physical).
+        // logical budget to span all supported compact windows. The expanded external
+        // configuration uses 8 windows for 8x the default budget (256M logical, 384 MiB
+        // physical, 32M triangles / 384 MiB per window, exactly the per-window limit).
         constexpr auto maxWindow = 32u << 20;
         const bool requestedWindows = c.indexedObjects && c.compactWorkBuffers;
         if (requestedWindows && c.compactIndexWindows != 2 && c.compactIndexWindows != 4 && c.compactIndexWindows != 8) {
@@ -1537,7 +1543,7 @@ namespace snan::viewer
         const auto logicalCapacity = requestedWindows
             ? static_cast<std::uint64_t>(c.compactIndexWindows) * maxWindow
             : static_cast<std::uint64_t>(maxWindow);
-        m_config.indexedObjects = c.indexedObjects && c.survivorCapacity <= (1u << 21) &&
+        m_config.indexedObjects = c.indexedObjects && c.survivorCapacity <= kMaxIndexedSurvivors &&
             c.visibleTriangleCapacity <= logicalCapacity && c.PhysicalTriangleCapacity() <= maxWindow &&
             CreateRawBuffer(m_visibleTris, 12u * c.PhysicalTriangleCapacity(), true, false, false, nullptr, true);
         if (!c.indexedObjects) {

@@ -84,6 +84,11 @@
 #define OVERFLOW_P2_INSTANCES 8
 #define OVERFLOW_TRIANGLES    16
 
+// Indexed draw SV_VertexID = survivor slot << SURVIVOR_LOCAL_VERTEX_BITS | local corner.
+// 128 triangles * 3 corners = 384 ids fit in 9 bits; the remaining 23 bits address slots.
+// Mirrored by kSurvivorLocalVertexBits / kMaxIndexedSurvivors in D3D11NaniteRenderer.h.
+#define SURVIVOR_LOCAL_VERTEX_BITS 9u
+
 #define CLUSTER_FLAG_DOUBLE_SIDED  2
 #define INSTANCE_FLAG_NON_UNIFORM  1
 #define INSTANCE_FLAG_FOLIAGE_TRANSITION 2

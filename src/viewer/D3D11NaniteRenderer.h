@@ -64,6 +64,14 @@ namespace snan::viewer
     inline constexpr std::uint32_t kDispatchRowGroups = 32768u;
     inline constexpr std::uint32_t kInvalidCell = 0xFFFFFFFFu;
     inline constexpr std::uint32_t kMaxClusterIndex = 0x00FFFFFFu;
+    // Indexed draws pack a survivor slot and local vertex into the 32-bit SV_VertexID.
+    // kMaxClusterTriangles (128) needs at most 127*3+2 = 383 for debug wireframe/triangle
+    // corners, so 9 local bits suffice and leave 23 bits for slots. The runtime uses at
+    // most 2^22 slots, keeping the largest vertex id at 0x7FFFFFFF (positive int range,
+    // the same bound the previous 10-bit packing gave its 2^21 slots). Mirrored as
+    // SURVIVOR_LOCAL_VERTEX_BITS in Shaders/NaniteCommon.hlsli.
+    inline constexpr std::uint32_t kSurvivorLocalVertexBits = 9u;
+    inline constexpr std::uint32_t kMaxIndexedSurvivors = 1u << 22;
     inline constexpr std::uint32_t kMaxDagLevels = 32u;
     inline constexpr std::uint32_t kQueryRingSize = 4u;
     // Live Skyrim exterior window (snan::skse::ActiveCellMask): 256 x 256 cells, one bit each.

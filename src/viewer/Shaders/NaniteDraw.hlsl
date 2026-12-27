@@ -1,6 +1,6 @@
 // SkyrimNanite - visible-triangle rasterization (vs_5_0 / ps_5_0).
 //
-// Indexed draw: SV_VertexID = survivor slot << 10 | local vertex (or unique wireframe corner).
+// Indexed draw: SV_VertexID = survivor slot << SURVIVOR_LOCAL_VERTEX_BITS | local vertex (or unique wireframe corner).
 // Non-indexed draw: one vertex per triangle corner.
 //   SV_VertexID / 3 -> slot in this bucket's compacted VisibleTris range
 //   record = uint2(instanceIndex, (clusterIndex << 8) | localTriangle)
@@ -151,11 +151,11 @@ VSOut ResolveVertex(uint2 key, SnanGpuCluster c, uint localVertex)
 VSOut VSMain(uint vertexId : SV_VertexID)
 {
 #if NANITE_INDEXED
-    const uint3 rec = Survivors[vertexId >> 10u].xyz;
+    const uint3 rec = Survivors[vertexId >> SURVIVOR_LOCAL_VERTEX_BITS].xyz;
     const uint instanceIndex = rec.x;
     const uint clusterIndex = rec.y;
     const SnanGpuCluster c = Clusters[clusterIndex];
-    const uint key = vertexId & 1023u;
+    const uint key = vertexId & ((1u << SURVIVOR_LOCAL_VERTEX_BITS) - 1u);
     uint localVertex = key;
 #if !NANITE_LIT_MAIN
     uint localTri = 0;

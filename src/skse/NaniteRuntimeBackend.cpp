@@ -440,13 +440,22 @@ void NaniteRuntimeBackend::OnDeviceReady(ID3D11Device* device, ID3D11DeviceConte
     viewer::RendererConfig cfg;
     cfg.compactWorkBuffers = settings.compactWorkBuffers || settings.doubleTriangleCapacity;
     if (settings.doubleTriangleCapacity) {
-        // A 2x logical budget (64M) is not enough for dense native-lit exteriors:
-        // observed peaks above 74M triangles overflowed and made the plugin drop
-        // back to vanilla LOD. Use eight reusable windows for four times the
-        // default logical budget (128M triangles, 16M / 192 MiB per window).
-        // Compact index windows are already supported by the culler and draw path.
-        cfg.visibleTriangleCapacity *= 4u;
+        // Dense native-lit exteriors exceed the original budgets in more than one
+        // place. At ErrorThresholdPx=1.75 a vista requested 126,236,011 triangles
+        // while all 2^21 survivor slots were occupied (average 60.2 triangles per
+        // cluster), setting OVERFLOW_SURVIVORS (0x4) and forcing a fallback to
+        // vanilla LOD even though the 128M triangle budget was not reached.
+        // Scale the whole expanded tier to 8x: 256M logical triangles in eight
+        // reusable 32M windows (384 MiB shared index buffer, the per-window
+        // ceiling), 4M survivors, 8M candidates and 2M chunks per phase. Each is
+        // twice the previous expanded budget; CreateWorkBuffers validates the
+        // indexed-slot packing and falls back safely if the larger allocation
+        // cannot be created.
+        cfg.visibleTriangleCapacity *= 8u;
         cfg.compactIndexWindows = viewer::args::kMaxIndexWindows;
+        cfg.chunkCapacity = 1u << 21;
+        cfg.candidateCapacity = 1u << 23;
+        cfg.survivorCapacity = 1u << 22;
     }
     cfg.reuseGrass = settings.reuseDistantGrass;
     cfg.collectGrassStats = false; // the plugin only consumes asynchronous timings and CPU window metadata
