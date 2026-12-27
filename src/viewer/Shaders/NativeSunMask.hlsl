@@ -6,7 +6,7 @@ cbuffer NativeSunCB : register(b0)
     row_major float4x4 NativeInvViewProj; // camera-relative
     float4 NativeViewport;                // origin, inverse size
     float4 NativeEye;                     // w = the game's shadow range
-    float4 NativeFade;                    // x = strength near the horizon
+    float4 NativeFade;                    // strength near the horizon, blend from the previous sun map to this one
     float4 NativeSunRows[4];              // DistantSunCB. Slots 4 and 5 can read as zero under ENB.
     float4 LandScaleBias;                 // world XY -> heightfield UV
     float4 LandSun;                       // direction towards the sun
@@ -14,9 +14,12 @@ cbuffer NativeSunCB : register(b0)
     row_major float3x4 LandAmbient;
     int2 LoadedOrigin;                    // cell of bit 0
     uint2 LoadedCells;                    // 8 x 8 completed cells, x first
+    float4 NativeSunPrevious[4];
 };
-#define DISTANT_SUN_FILTER_ONLY
+SamplerState LinearWrap : register(s0);
 #define DISTANT_SUN_ROWS NativeSunRows
+#define FrameSunPrevious NativeSunPrevious
+#define FrameSunBlend NativeFade.y
 #include "DistantSun.hlsli"
 Texture2D<float> NativeDepth : register(t8);
 Texture2D<float> LandHeight : register(t9);
@@ -29,20 +32,16 @@ float3 NativePosition(float2 pixel)
 }
 
 // 1 where nothing in the map blocks the sun. The far fade matches DistantSunLight.
-float NativeSunLight(float3 rel, float weight)
+float NativeSunLight(float3 rel, float2 slope, float weight)
 {
     weight *= NativeFade.x * (1.0f - smoothstep(17408.0f, 22528.0f, length(rel)));
     if (!(weight > 0.0f))
         discard;
-    const float3 p = SunClip(rel + NativeEye.xyz);
+    const float3 world = rel + NativeEye.xyz;
+    const float3 p = SunClip(world);
     if (max(abs(p.x), abs(p.y)) > 0.985f || p.z <= 0.0f || p.z >= 1.0f)
         discard;
-    // Four bilinear taps, about as soft as the game's far cascade.
-    const float2 step = 0.75f * 2.0f / SunScale.w;
-    float light = 0.0f;
-    [unroll] for (uint i = 0u; i < 4u; ++i)
-        light += FilterDistantSun(p + float3((i & 1u ? step.x : -step.x), (i & 2u ? step.y : -step.y), 0.0f));
-    return lerp(1.0f, light * 0.25f, weight);
+    return lerp(1.0f, DistantSunMaps(p, slope, world), weight);
 }
 
 float4 PSNativeSun(float4 pos : SV_Position) : SV_Target0
@@ -50,7 +49,7 @@ float4 PSNativeSun(float4 pos : SV_Position) : SV_Target0
     const float3 rel = NativePosition(pos.xy);
     // The game's finer shadows take over up close. A block it has just loaded is about 5500 units
     // away and casts nothing for the first second.
-    return NativeSunLight(rel, smoothstep(0.5f, 0.65f, length(rel) / NativeEye.w)).xxxx;
+    return NativeSunLight(rel, SunSlope(ddx(rel), ddy(rel)), smoothstep(0.5f, 0.65f, length(rel) / NativeEye.w)).xxxx;
 }
 
 // Coarse ground, including an attaching row, ignores the mask. Its red channel
@@ -59,6 +58,7 @@ float4 PSNativeSun(float4 pos : SV_Position) : SV_Target0
 float4 PSCoarseGround(float4 pos : SV_Position) : SV_Target0
 {
     const float3 rel = NativePosition(pos.xy);
+    const float2 slope = SunSlope(ddx(rel), ddy(rel));
     const float3 world = rel + NativeEye.xyz;
     const int2 cell = (int2)floor(world.xy / 4096.0f) - LoadedOrigin;
     [branch] if (all(cell >= 0) && all(cell < 8))
@@ -81,7 +81,7 @@ float4 PSCoarseGround(float4 pos : SV_Position) : SV_Target0
     const float3 n = normalize(float3(-lerp(h.y - h.x, h.w - h.z, f.y) / spacing.x,
                                       -lerp(h.z - h.x, h.w - h.y, f.x) / spacing.y, 1.0f));
     const float off = abs(world.z - lerp(lerp(h.x, h.y, f.x), lerp(h.z, h.w, f.x), f.y)) * n.z;
-    const float light = NativeSunLight(rel, 1.0f - smoothstep(40.0f, 96.0f, off));
+    const float light = NativeSunLight(rel, slope, 1.0f - smoothstep(40.0f, 96.0f, off));
     const float3 sky = max(mul(LandAmbient, float4(n, 1.0f)), 0.001f);
     const float3 sun = LandSunColor.rgb * saturate(dot(n, LandSun.xyz));
     return float4((sky + sun * light) / (sky + sun), 1.0f);

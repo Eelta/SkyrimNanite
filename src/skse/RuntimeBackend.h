@@ -237,6 +237,7 @@ class IRuntimeNaniteBackend {
     virtual bool NativeLightingResolved() const { return false; }
     virtual const char* RasterMode() const { return "HW"; }
     virtual void OnRenderOverlays(const SkyrimFrameSnapshot&) {}
+    virtual void OnInspect(ID3D11RenderTargetView*, std::uint64_t) {}
     // Render thread only, immediately after OnRenderWaterReflection.
     virtual bool LastReflectionSucceeded() const { return true; }
     virtual RasterStatus MainRasterStatus() const { return {}; }

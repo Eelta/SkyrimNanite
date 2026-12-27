@@ -20,6 +20,9 @@
 #include "D3D11StateGuard.h"
 #include "RuntimeBackend.h"
 #include "NaniteRuntimeBackend.h"
+#include "pipeline/WorldCooker.h"
+#include "world/WorldCacheFormat.h"
+#include <bit>
 #include "PhotoControls.h"
 #include "TerrainNodeGuards.h"
 #include "WaterReflection.h"
@@ -642,6 +645,81 @@ TEST_CASE("Object probes have a per-frame budget and never split a reference", "
     CHECK(tracker.Update(3, .03, cells, {}, candidates, probe).probes == limit);
     CHECK(calls == 2 * limit);
     CHECK(tracker.Exceptions().size() == 2 * limit);
+}
+
+TEST_CASE("Object handoff follows diagonal steps of a large loaded grid", "[object-handoff]") {
+    using State = ObjectHandoff::State;
+    using Piece = ObjectHandoff::Piece;
+    const auto grid = [](int size, int x, int y) {
+        ActiveCellMask cells;
+        cells.Reset(0x3c, 0, 0, unsigned(size));
+        cells.ExcludeGrid(x, y, unsigned(size));
+        return cells;
+    };
+    // As many objects in each new cell as a cell of the default grid may have.
+    constexpr unsigned perCell = ObjectHandoff::maxProbes / 9;
+    std::vector<Piece> rows;
+    const auto candidates = [&](std::uint32_t cell) {
+        rows.clear();
+        for (unsigned i = 0; i < perCell; ++i) rows.push_back({cell, cell * perCell + i + 1, i});
+        return std::span<const Piece>(rows);
+    };
+    const auto waiting = [](auto, auto) { return State::Waiting; };
+    for (const int size : {5, 7, 9, 11}) {
+        CAPTURE(size);
+        const unsigned edge = unsigned(2 * size - 1);
+        ObjectHandoff tracker;
+        tracker.Update(1, .01, grid(size, 0, 0), {}, candidates, waiting);
+        const auto step = tracker.Update(2, .02, grid(size, 1, 1), {}, candidates, waiting);
+        CHECK(step.joined == edge);
+        CHECK(step.held == edge * perCell);
+        CHECK(step.skipped == 0);
+        CHECK(tracker.Update(3, .03, grid(size, 2, 1), {}, candidates, waiting).joined == unsigned(size));
+        // Travel to another place still starts over.
+        CHECK(tracker.Update(4, .04, grid(size, 40, 0), {}, candidates, waiting).probes == 0);
+        CHECK(tracker.Exceptions().empty());
+        tracker.Update(5, .05, grid(size, 40, 0), {}, candidates, waiting);
+        CHECK(tracker.Update(6, .06, grid(size, 43, 3), {}, candidates, waiting).joined == 0);
+    }
+    // The default grid keeps its limits.
+    CHECK(ObjectHandoff::ProbeBudget(grid(5, 0, 0)) == ObjectHandoff::maxProbes);
+    CHECK(ObjectHandoff::ProbeBudget(ActiveCellMask{}) == ObjectHandoff::maxProbes);
+    CHECK(2 * ObjectHandoff::EdgeCells(ActiveCellMask{}) == 18);
+}
+
+TEST_CASE("Only the game's own distant objects count as LOD draws", "[object-handoff][lod-filter]") {
+    struct Node {
+        const Node* parent{};
+        bool reference{};
+    };
+    const Node scene, objects{&scene}, trees{&scene}, land{&scene}, cellNode{&scene};
+    const auto kind = [&](const Node& shape, bool lodMaterial) {
+        return ClassifyLodDraw(&shape, lodMaterial, &objects, &trees, &land, [](const Node& n) { return n.reference; });
+    };
+    // A full model with a LOD material, as the aqueduct of Northern Scenery. The owner is on its root.
+    const Node model{&cellNode, true}, part{&model}, shape{&part};
+    CHECK(kind(shape, true) == LodDraw::None);
+    CHECK(kind(shape, false) == LodDraw::None);
+    CHECK(kind(Node{&cellNode, true}, true) == LodDraw::None); // A model of one shape
+
+    const Node block{&objects}, lodShape{&block}, treeBlock{&trees}, treeShape{&treeBlock}, landBlock{&land}, landShape{&landBlock};
+    for (const bool lodMaterial : {false, true}) {
+        CAPTURE(lodMaterial);
+        CHECK(kind(lodShape, lodMaterial) == LodDraw::Objects);
+        CHECK(kind(treeShape, lodMaterial) == (lodMaterial ? LodDraw::Objects : LodDraw::Trees));
+        CHECK(kind(landShape, lodMaterial) == (lodMaterial ? LodDraw::Objects : LodDraw::None));
+    }
+    // Not attached anywhere yet: only the material can tell.
+    const Node loose;
+    CHECK(kind(loose, true) == LodDraw::Objects);
+    CHECK(kind(loose, false) == LodDraw::None);
+    CHECK(ClassifyLodDraw<Node>(nullptr, true, nullptr, nullptr, nullptr, [](const Node&) { return true; }) == LodDraw::Objects);
+    CHECK(ClassifyLodDraw<Node>(&shape, true, nullptr, nullptr, nullptr, [](const Node& n) { return n.reference; }) == LodDraw::None);
+    // Deep models still find their owner.
+    std::vector<Node> chain(60);
+    chain[0] = {&model};
+    for (std::size_t i = 1; i < chain.size(); ++i) chain[i] = {&chain[i - 1]};
+    CHECK(kind(chain.back(), true) == LodDraw::None);
 }
 
 TEST_CASE("Object holds end on cancellation, timeout or discontinuity", "[object-handoff]") {
@@ -1389,6 +1467,10 @@ TEST_CASE("Native fog can take over only after the same targets and the immediat
     reject([](auto& q) { q.settings.matchImageFog = false; });
     reject([](auto& q) { q.settings.repairWaterHorizon = false; });
     reject([](auto& q) { q.settings.debugMode = 1; });
+    auto split = f;
+    split.settings.debugMode = 1;
+    split.settings.debugSplit = .5f;
+    CHECK(ImageFogHistory::Candidate(split, true, true).Follows(prior));
     reject([](auto& q) { q.depthSRV = nullptr; });
     reject([](auto& q) { q.postZCopyDSV = nullptr; });
     reject([](auto& q) { q.mainDSV = q.postZCopyDSV; });
@@ -1671,6 +1753,11 @@ TEST_CASE("Run markers and observer roles are not quality settings", "[benchmark
     CHECK(c.BenchmarkPreset() == base);
     c.traversalRun = 502;
     CHECK(c.BenchmarkPreset() == base);
+    CHECK(c.grassBrightness == 1.f);
+    c.grassBrightness = 1.5f;
+    CHECK(c.BenchmarkPreset() != base);
+    c.grassBrightness = 1.f;
+    CHECK(c.BenchmarkPreset() == base);
     CHECK(c.directionalSnowStrength == 1.f);
     CHECK(c.treeCanopyFadeDistance == 0.f);
     c.directionalSnowStrength = 0.35f;
@@ -1778,6 +1865,55 @@ TEST_CASE("Lighting captures require a coherent reference or replacement view", 
     CHECK(settings.ImageTrace() == ImageTraceMode::Off);
 }
 
+TEST_CASE("Live inspection modes, split limits and the disabled fast path", "[inspection]") {
+    const auto path = std::filesystem::current_path() / ("inspection-" + std::to_string(GetCurrentProcessId()) + ".ini");
+    struct Cleanup {
+        std::filesystem::path path;
+        ~Cleanup() { std::error_code ec; std::filesystem::remove(path, ec); }
+    } cleanup{path};
+    const auto read = [&](std::string values) {
+        std::ofstream(path) << "[SkyrimNanite]\n" << values;
+        const auto loaded = Config::Load(path);
+        REQUIRE(loaded);
+        return *loaded;
+    };
+    const auto defaults = read("");
+    CHECK(defaults.debugMode == 0);
+    CHECK(defaults.debugSplit == 0.f);
+    CHECK(defaults.debugSplitFeatherPx == 0.f);
+    CHECK_FALSE(defaults.debugSplitSweep);
+    for (unsigned mode = 0; mode < Config::debugModeCount; ++mode) {
+        const auto plain = read("DebugMode=" + std::to_string(mode));
+        CHECK(plain.debugMode == mode);
+        CHECK(plain.UsesLitView() == (mode == 0));
+        auto c = read("DebugMode=" + std::to_string(mode) +
+                      "\nDebugSplit=.48\nDebugSplitFeatherPx=182.75\nDebugSplitSweep=true\n");
+        CHECK(c.UsesLitView());
+        CHECK(c.debugSplit == .48f);
+        CHECK(c.debugSplitFeatherPx == 182.75f);
+        CHECK(c.debugSplitSweep);
+        if (mode == 0) {
+            CHECK(c.BenchmarkPreset() == defaults.BenchmarkPreset());
+            CHECK(c.DebugPosition(3.5) == 0.f);
+        } else {
+            CHECK(c.DebugPosition(0) == .08f);
+            CHECK(c.DebugPosition(3.5) == .92f);
+            CHECK(c.DebugPosition(7) == .08f);
+            c.debugSplitSweep = false;
+            CHECK(c.DebugPosition(3.5) == .48f);
+        }
+    }
+    const auto high = read("DebugMode=8\nDebugSplit=1.3\nDebugSplitFeatherPx=480\n");
+    CHECK(high.debugMode == 0);
+    CHECK(high.debugSplit == 1.f);
+    CHECK(high.debugSplitFeatherPx == 400.f);
+    for (auto bad : {"-1", "nan", "inf", "foo"}) {
+        const auto c = read(std::string("DebugSplit=") + bad + "\nDebugSplitFeatherPx=" + bad);
+        CHECK(c.debugSplit == 0.f);
+        CHECK(c.debugSplitFeatherPx == 0.f);
+    }
+}
+
 TEST_CASE("INI overrides, defaults and invalid numeric settings") {
     const auto path = std::filesystem::current_path() / ("skse-unit-" + std::to_string(GetCurrentProcessId()) + ".ini");
     struct Cleanup {
@@ -1794,7 +1930,7 @@ TEST_CASE("INI overrides, defaults and invalid numeric settings") {
            "EnableHiZ=false\nSoftwareRaster=true\nForceSM5Raster=true\nEnableReverseZ=false\nEnableWaterReflections=false\nHotkeysRequireCtrlShift=false\nFreezeHandoffOnLoad=true\n"
            "GeometryPoolMB=0\nStreamBudgetMBPerFrame=16\nDiskBackedStreaming=false\nEnableDistantGrass=false\nEnableDistantNormals=false\nEnableDirectionalSnow=false\n"
            "DirectionalSnowStrength=0.35\nTreeCanopyFadeDistance=8145\n"
-           "GrassMaxDistance=16000.5\nEnableShadowCascadeBatching=true\nEnablePointSpotShadowBatching=true\n"
+           "GrassMaxDistance=16000.5\nGrassBrightness=1.35\nEnableShadowCascadeBatching=true\nEnablePointSpotShadowBatching=true\n"
            "ShadowBatchIncludeTrees=false\nShadowBatchIncludeAlphaTest=true\nSyncMainCopies=false\n"
            "CaptureFrame=27\nPrewarmBeforeSuppression=true\nBackgroundUpload=false\n"
            "CaptureSceneColor=true\nCaptureImageStages=2\n"
@@ -1808,7 +1944,7 @@ TEST_CASE("INI overrides, defaults and invalid numeric settings") {
            "OpaqueDetail=2\nHalfSizeTextures=1\n"
            "DistantRenderScale=0.75\nBenchmarkRun=9\nSceneDepthHiZ=true\nRepairWaterHorizon=false\nMatchImageFog=true\n"
            "TraversalRun=42\nBenchmarkReferenceOnly=true\nPreserveNativeDepthTies=true\n";
-    auto config = Config::Load(path);
+    auto config = Config::Load(path, {}, {.enb = true});
     REQUIRE(config);
     CHECK(config->geometryPoolMB == 0);
     CHECK(config->streamBudgetMBPerFrame == 16);
@@ -1820,6 +1956,7 @@ TEST_CASE("INI overrides, defaults and invalid numeric settings") {
     CHECK(config->directionalSnowStrength == 0.35f);
     CHECK(config->treeCanopyFadeDistance == 8145.f);
     CHECK(config->grassMaxDistance == 16000.5f);
+    CHECK(config->grassBrightness == 1.35f);
     CHECK(config->nativeGrassLimit == 13750.f);
     CHECK(config->grassFullDistance == 20000.f);
     CHECK(config->groundFadeSeconds == 6.f);
@@ -1924,6 +2061,7 @@ TEST_CASE("INI overrides, defaults and invalid numeric settings") {
     CHECK(config->enableDistantFx);
     CHECK(config->enableDirectionalSnow);
     CHECK(config->grassMaxDistance == 36000.0f);
+    CHECK(config->grassBrightness == 1.f);
     CHECK_FALSE(config->enableShadowCascadeBatching);
     CHECK_FALSE(config->enablePointSpotShadowBatching);
     CHECK(config->shadowBatchIncludeTrees);
@@ -1936,6 +2074,13 @@ TEST_CASE("INI overrides, defaults and invalid numeric settings") {
     CHECK_FALSE(config->forceSm5Raster);
     CHECK(config->debugMode == 0);
     CHECK(config->ribbonProbe == RibbonProbe::Off);
+    for (const auto* value : {"0.249", "2.001", "-1", "nan", "inf", "-inf", "bad"}) {
+        CAPTURE(value);
+        std::ofstream(path) << "[SkyrimNanite]\nGrassBrightness=" << value << '\n';
+        config = Config::Load(path);
+        REQUIRE(config);
+        CHECK(config->grassBrightness == 1.f);
+    }
     for (const auto value : {-1, 0, 1, 2, 3, 4, 5, 6, 7, 8}) {
         std::ofstream(path) << "[SkyrimNanite]\nRibbonProbe=" << value << "\nRibbonProbeGeometry=misttest_1d.nif:4\n";
         config = Config::Load(path);
@@ -1964,6 +2109,7 @@ TEST_CASE("The shipped INI picks settings for the renderer and the build, and th
     CHECK_FALSE(enb->enableGrassLod);
     CHECK(enb->grassFullDistance == 20000.f);
     CHECK(enb->grassMaxDistance == 47000.f);
+    CHECK(enb->grassBrightness == 1.f);
     CHECK(enb->opaqueDetail == 2);
     CHECK(enb->doubleTriangleCapacity);
     CHECK(enb->compactWorkBuffers);
@@ -1994,6 +2140,32 @@ TEST_CASE("The shipped INI picks settings for the renderer and the build, and th
     CHECK(chosen->grassMaxDistance == 20480.f);
     CHECK(chosen->menuKey == Hotkey{VK_HOME});
     CHECK_FALSE(chosen->evenGroundNoise);
+    for (const float brightness : {0.25f, 0.5f, 1.5f, 2.f}) {
+        std::ofstream(own) << "[SkyrimNanite]\nGrassBrightness=" << brightness << '\n';
+        const auto adjusted = Config::Load(shipped, own, {true, false});
+        REQUIRE(adjusted);
+        CHECK(adjusted->grassBrightness == brightness);
+    }
+    std::ofstream(own) << "[SkyrimNanite]\nSoftwareRaster=true\nGrassBrightness=1.35\n"
+                          "DebugSplit=.42\nDebugSplitFeatherPx=300\nDebugSplitSweep=true\n";
+    const auto combined = Config::Load(shipped, own, {true, false});
+    REQUIRE(combined);
+    CHECK(combined->debugMode == 0); // Selecting a debug view is still session only.
+    CHECK(combined->softwareRaster);
+    CHECK(combined->grassBrightness == 1.35f);
+    CHECK(combined->debugSplit == .42f);
+    CHECK(combined->debugSplitFeatherPx == 300.f);
+    CHECK(combined->debugSplitSweep);
+    // Undo my changes saves an empty user INI, then reads the shipped settings again.
+    std::ofstream(own).close();
+    const auto reset = Config::Load(shipped, own, {true, false});
+    REQUIRE(reset);
+    CHECK(reset->grassBrightness == 1.f);
+    CHECK_FALSE(reset->softwareRaster);
+    CHECK(reset->debugSplit == 0.f);
+    CHECK(reset->debugSplitFeatherPx == 0.f);
+    CHECK_FALSE(reset->debugSplitSweep);
+    CHECK(reset->BenchmarkPreset() == enb->BenchmarkPreset());
 }
 
 TEST_CASE("Hotkeys are read as they are written") {
@@ -2003,6 +2175,150 @@ TEST_CASE("Hotkeys are read as they are written") {
     CHECK(Hotkey::Parse("none") == Hotkey{});
     for (const auto* wrong : {"", "Shift", "F25", "F0", "F1x", "Shift+Q+W", "Escape"}) CHECK_FALSE(Hotkey::Parse(wrong));
     for (const auto* text : {"Shift+F10", "Ctrl+Shift+Alt+F24", "Home", "7", "none"}) CHECK(Hotkey::Parse(text)->Text() == text);
+}
+
+TEST_CASE("Unicode runtime caches reject broken diffuse data and skip old flight placements", "[atlas][birds]") {
+    namespace fs = std::filesystem;
+    using namespace snan;
+    const auto temp = fs::current_path() / ("cache-test-" + std::to_string(GetCurrentProcessId()));
+    REQUIRE(fs::create_directory(temp));
+    struct Cleanup {
+        fs::path path;
+        ~Cleanup() { std::error_code ec; fs::remove_all(path, ec); }
+    } cleanup{temp};
+    const auto cache = temp / L"François-Игрок-遊戲";
+    const auto dir = cache / "0000003C";
+    REQUIRE(fs::create_directories(dir));
+    const auto data = temp / "Data";
+    REQUIRE(fs::create_directories(data / "meshes/crow"));
+    const auto nif = fs::path(PROJECT_ROOT) / "third_party/nifly/tests/input/TestNifFile_Static_SE.nif";
+    fs::copy_file(nif, data / "meshes/rock.nif");
+    fs::copy_file(nif, data / "meshes/crow/flyingcrow.nif");
+    world::VirtualFileSystem vfs;
+    vfs.MountLooseRoot(data);
+    world::ScannedWorldspace scan;
+    scan.worldspaceFormId = 60;
+    scan.meshes = {{"meshes\\rock.nif"}, {"meshes\\crow\\flyingcrow.nif", world::FormType::MovableStatic}};
+    scan.instances = {{1, 101, 0, 60}, {2, 102, 1, 60}};
+    scan.instances.back().type = world::FormType::MovableStatic;
+    world::SaveSwldFile(dir / "world.swld", scan);
+    pipeline::WorldCookManifest manifest;
+    pipeline::CookWorld(scan, vfs, dir, {}, manifest);
+    fs::copy_file(dir / "tamriel.sman", dir / "world.sman");
+    REQUIRE_FALSE(manifest.diffusePaths.empty());
+    auto backend = std::make_unique<NaniteRuntimeBackend>(data);
+    backend->UseCache(cache, {});
+    const auto diffuse = dir / "diffuse.satl";
+    viewer::RealTamrielLoadOptions options;
+    options.runtimeWorldspace = 60;
+    viewer::Scene scene;
+    std::string error;
+    const auto load = [&] {
+        error.clear();
+        return viewer::BuildRealTamrielScene(dir / "world.swld", dir / "world.sman", diffuse, scene, nullptr, &error, options);
+    };
+    const auto rejected = [&] {
+        REQUIRE_FALSE(load());
+        CHECK(error.contains("diffuse.satl"));
+    };
+    CHECK_FALSE(backend->HasWorld(60));
+    rejected();
+    std::ofstream(diffuse, std::ios::binary).close();
+    CHECK_FALSE(backend->HasWorld(60));
+    rejected();
+    pipeline::SnanTextureAtlas atlas;
+    atlas.sliceSize = 1;
+    atlas.paths = {""};
+    atlas.pixels.resize(4, 255);
+    atlas.Save(diffuse);
+    rejected();
+    atlas.paths.push_back("textures\\unrelated.dds");
+    atlas.pixels.resize(8, 125);
+    atlas.Save(diffuse);
+    rejected();
+    atlas.paths.back() = manifest.diffusePaths.front();
+    atlas.Save(diffuse);
+    REQUIRE(backend->HasWorld(60));
+    for (bool disk : {false, true}) {
+        options.diskBackedGeometry = disk;
+        INFO(error);
+        REQUIRE(load());
+        REQUIRE(scene.instances.size() == 1);
+        REQUIRE(scene.assetNames.size() == 1);
+        CHECK(scene.assetNames.front() == "meshes\\rock.nif");
+        CHECK(scene.texturedMaterials > 0);
+    }
+    fs::resize_file(diffuse, fs::file_size(diffuse) - 1);
+    rejected();
+    CHECK(error.contains("payload length"));
+}
+
+TEST_CASE("ENB live toggle gates SDK time reads and per-frame settings without changing preferences", "[ambient][enb]") {
+    static unsigned reads;
+    reads = 0;
+    const auto time = +[](long slot) -> long {
+        ++reads;
+        return std::bit_cast<long>(slot == 14 ? 1.f : 0.f);
+    };
+    const auto on = +[](const char* file, const char* section, const char* name, EnbFrame::Parameter* out) {
+        *out = {{1}, 4, 4};
+        return std::string_view(file) == "enbseries.ini" && std::string_view(section) == "GLOBAL" &&
+               std::string_view(name) == "UseEffect";
+    };
+    const auto off = +[](const char*, const char*, const char*, EnbFrame::Parameter* out) {
+        *out = {{0}, 4, 4};
+        return true;
+    };
+    const auto invalid = +[](const char*, const char*, const char*, EnbFrame::Parameter* out) {
+        *out = {{1}, 4, 1};
+        return true;
+    };
+    const auto unavailable = +[](const char*, const char*, const char*, EnbFrame::Parameter*) { return false; };
+    Config prefs;
+    prefs.enbLighting = prefs.enbShading = prefs.groundShadows = true;
+    for (const auto probe : {on, off, invalid, unavailable, EnbFrame::GetParameter{}, on}) {
+        const auto before = reads;
+        const auto sample = EnbFrame::Read(probe, time);
+        const bool enabled = probe == on;
+        CHECK(sample.active == enabled);
+        CHECK(sample.weights[2] == (enabled ? 1.f : 0.f));
+        CHECK(reads == before + (enabled ? 6u : 0u));
+        SkyrimFrameSnapshot f;
+        f.settings = prefs;
+        f.settings.ApplyEnbAvailability(sample.active);
+        CHECK(f.settings.enbLighting == enabled);
+        CHECK(f.settings.enbShading == enabled);
+        f.settings.sceneDepthHiZ = true;
+        f.screenShadow = f.screenOcclusion = 1.f;
+        const auto params = NaniteRuntimeBackend::MakeRenderParams(f, false);
+        CHECK(params.groundShadows == enabled);
+        CHECK_FALSE(params.sceneDepthHiZ);
+        CHECK(params.screenShadow == 0.f);
+        CHECK(params.screenOcclusion == 0.f);
+    }
+    CHECK(EnbFrame::Read(on, nullptr).active); // Ground shadows only.
+    CHECK(reads == 12);
+}
+
+TEST_CASE("Saved ENB controls are gated after removal and independent on reload", "[ambient][enb]") {
+    const auto shipped = std::filesystem::path(PROJECT_ROOT) / "package/SKSE/Plugins/SkyrimNanite.ini";
+    const auto own = std::filesystem::current_path() / ("enb-toggle-" + std::to_string(GetCurrentProcessId()) + ".ini");
+    struct Cleanup {
+        std::filesystem::path path;
+        ~Cleanup() { std::error_code ec; std::filesystem::remove(path, ec); }
+    } cleanup{own};
+    for (const auto bits : {7, 6, 5, 3, 0, 7}) {
+        std::ofstream(own) << "[SkyrimNanite]\nENBLighting=" << bool(bits & 1)
+                           << "\nENBShading=" << bool(bits & 2) << "\nGroundShadows=" << bool(bits & 4) << "\n";
+        auto plain = Config::Load(shipped, own, {});
+        REQUIRE(plain);
+        CHECK_FALSE((plain->enbLighting || plain->enbShading || plain->groundShadows));
+        auto enb = Config::Load(shipped, own, {.enb = true});
+        REQUIRE(enb);
+        CHECK(enb->enbLighting == bool(bits & 1));
+        CHECK(enb->enbShading == ((bits & 3) == 3));
+        CHECK(enb->groundShadows == bool(bits & 4));
+    }
 }
 
 TEST_CASE("Only complete ENB exterior settings and valid time weights change lighting", "[ambient]") {
@@ -2266,8 +2582,18 @@ void ExerciseContext(const ComPtr<ID3D11Device>& dev, const ComPtr<ID3D11DeviceC
     ComPtr<ID3D11UnorderedAccessView> uav;
     REQUIRE(SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &tex)));
     REQUIRE(SUCCEEDED(dev->CreateRenderTargetView(tex.Get(), nullptr, &rtv)));
+    const auto surface = GameSurface::Inspect(rtv.Get(), tex.Get());
+    CHECK(surface.Contains({0, 0, 16, 16, 0, 1}));
+    CHECK(surface.Contains({0, 0, 12, 12, 0, 1}));
+    CHECK_FALSE(surface.Contains({0, 0, 17, 16, 0, 1}));
+    CHECK_FALSE(surface.Contains({0, 0, std::numeric_limits<float>::quiet_NaN(), 16, 0, 1}));
+    CHECK_FALSE(surface.Matches(GameSurface::Inspect(rtv.Get(), nullptr)));
+    CHECK_FALSE(surface.Matches(GameSurface::Inspect(static_cast<ID3D11RenderTargetView*>(nullptr), tex.Get())));
     REQUIRE(SUCCEEDED(dev->CreateTexture2D(&td, nullptr, tex.ReleaseAndGetAddressOf())));
     REQUIRE(SUCCEEDED(dev->CreateShaderResourceView(tex.Get(), nullptr, &srv)));
+    // The old RTV has the right dimensions but belongs to a replaced target.
+    CHECK_FALSE(surface.Matches(GameSurface::Inspect(rtv.Get(), tex.Get())));
+    CHECK(surface.Matches(GameSurface::Inspect(srv.Get(), tex.Get())));
     REQUIRE(SUCCEEDED(dev->CreateTexture2D(&td, nullptr, tex.ReleaseAndGetAddressOf())));
     REQUIRE(SUCCEEDED(dev->CreateUnorderedAccessView(tex.Get(), nullptr, &uav)));
     td.BindFlags = D3D11_BIND_DEPTH_STENCIL;
@@ -2275,6 +2601,20 @@ void ExerciseContext(const ComPtr<ID3D11Device>& dev, const ComPtr<ID3D11DeviceC
     REQUIRE(SUCCEEDED(dev->CreateTexture2D(&td, nullptr, tex.ReleaseAndGetAddressOf())));
     ComPtr<ID3D11DepthStencilView> dsv;
     REQUIRE(SUCCEEDED(dev->CreateDepthStencilView(tex.Get(), nullptr, &dsv)));
+    CHECK(surface.Matches(GameSurface::Inspect(dsv.Get(), tex.Get())));
+    CHECK_FALSE(surface.Matches(GameSurface::Inspect(srv.Get(), tex.Get())));
+    D3D11_DEPTH_STENCIL_VIEW_DESC readOnly{};
+    dsv->GetDesc(&readOnly);
+    readOnly.Flags = D3D11_DSV_READ_ONLY_DEPTH;
+    ComPtr<ID3D11DepthStencilView> protectedDepth;
+    REQUIRE(SUCCEEDED(dev->CreateDepthStencilView(tex.Get(), &readOnly, &protectedDepth)));
+    CHECK_FALSE(surface.Matches(GameSurface::Inspect(protectedDepth.Get(), tex.Get())));
+    td.Width = 8;
+    ComPtr<ID3D11Texture2D> smallerTexture;
+    ComPtr<ID3D11DepthStencilView> smallDepth;
+    REQUIRE(SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &smallerTexture)));
+    REQUIRE(SUCCEEDED(dev->CreateDepthStencilView(smallerTexture.Get(), nullptr, &smallDepth)));
+    CHECK_FALSE(surface.Matches(GameSurface::Inspect(smallDepth.Get(), smallerTexture.Get())));
 
     D3D11_BUFFER_DESC bd{};
     bd.ByteWidth = 64;

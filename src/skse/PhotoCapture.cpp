@@ -40,12 +40,12 @@ std::string Describe(const SkyrimFrameSnapshot& f, const viewer::ExternalRenderP
     const auto& player = f.playerPos;
     for (float value : {eye.x, eye.y, eye.z, player.x, player.y, player.z, p.viewport.Width,
                         p.viewport.Height, p.errorThresholdPx, p.distantRenderScale,
-                        c.grassMaxDistance, c.nativeGrassLimit})
+                        c.grassMaxDistance, c.grassBrightness, c.nativeGrassLimit})
         if (!std::isfinite(value))
             throw std::runtime_error("Invalid spot position or settings");
     return std::format(R"({{
   "version": 1,
-  "build": "0.2.3",
+  "build": "0.2.4",
   "preset": "{:016X}", "parentMask": {}, "parentLoadOrder": "{:016X}",
   "world": "{:08X}",
   "frame": {},
@@ -59,7 +59,7 @@ std::string Describe(const SkyrimFrameSnapshot& f, const viewer::ExternalRenderP
   "nativeDetail": {}, "wideDetail": {}, "predictiveStreaming": {},
   "shadowOverlap": {}, "staticLights": {}, "surfaceMasks": {}, "compactWorkBuffers": {},
   "doubleTriangleCapacity": {},
-  "grass": {}, "grassLOD": {}, "grassMaxDistance": {}, "nativeGrassLimit": {},
+  "grass": {}, "grassLOD": {}, "grassMaxDistance": {}, "grassBrightness": {}, "nativeGrassLimit": {},
   "opaqueDetail": {}, "normals": {}, "snow": {}, "directionalSnowStrength": {}, "treeCanopyFadeDistance": {},
   "terrainShadows": {},
   "enbLighting": {}, "matchImageFog": {}, "repairWaterHorizon": {},
@@ -75,7 +75,7 @@ std::string Describe(const SkyrimFrameSnapshot& f, const viewer::ExternalRenderP
         p.errorThresholdPx, p.distantRenderScale, p.nativeDetail, p.wideDetail, p.predictiveStreaming,
         p.shadowOverlap, p.staticLights, p.surfaceMasks, c.compactWorkBuffers, c.doubleTriangleCapacity,
         p.enableGrass, c.enableGrassLod,
-        c.grassMaxDistance, c.nativeGrassLimit, c.opaqueDetail, c.enableDistantNormals,
+        c.grassMaxDistance, c.grassBrightness, c.nativeGrassLimit, c.opaqueDetail, c.enableDistantNormals,
         c.enableDirectionalSnow, c.directionalSnowStrength, c.treeCanopyFadeDistance,
         p.terrainShadows, c.enbLighting, c.matchImageFog, p.repairWaterHorizon);
 }

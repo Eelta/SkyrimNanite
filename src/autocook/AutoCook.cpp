@@ -1,5 +1,6 @@
 #include "AutoCook.h"
 #include "pipeline/ProfileSources.h"
+#include "skse/SessionDiagnostics.h"
 #include "world/EsmWorldScanner.h"
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -605,11 +606,13 @@ void SaveRecord(const fs::path& folder, const Record& r) {
 std::optional<Failure> LoadFailure(const fs::path& folder) {
     const auto text = ReadText(folder / kFailure);
     const auto key = value(text, "Failed", "Key");
-    if (key.empty()) return {};
+    // A fixed builder can retry even when its successful outputs use the same cache format.
+    if (key.empty() || value(text, "Failed", "Version") != skse::diagnostics::Version()) return {};
     return Failure{number(key, 16), std::string(value(text, "Failed", "Message"))};
 }
 void SaveFailure(const fs::path& folder, const Failure& f) {
-    writeText(folder / kFailure, std::format("[Failed]\r\nKey={:016x}\r\nMessage={}\r\n", f.key, oneLine(f.message)));
+    writeText(folder / kFailure, std::format("[Failed]\r\nVersion={}\r\nKey={:016x}\r\nMessage={}\r\n",
+                                           skse::diagnostics::Version(), f.key, oneLine(f.message)));
 }
 std::string RebuildReason(const fs::path& folder) { return oneLine(ReadText(folder / kRequest)); }
 void RequestRebuild(const fs::path& folder, std::string_view reason) { writeText(folder / kRequest, oneLine(reason)); }

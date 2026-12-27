@@ -2,8 +2,21 @@
 #include "BaseSwaps.h"
 #include "BsaReader.h"
 #include "SeasonSwaps.h"
+#include <map>
 
 namespace snan::world {
+// Indexed files use UTF-8. Both plugins.txt and TES4 MAST can also contain legacy ANSI bytes.
+class PluginNames {
+public:
+    void Add(const std::string& normalizedUtf8);
+    std::string Match(std::string_view bytes) const;
+private:
+    struct Less {
+        bool operator()(const std::wstring& a, const std::wstring& b) const;
+    };
+    std::map<std::wstring, std::string, Less> nonAscii_;
+};
+
 struct Mo2Options {
     std::filesystem::path directory, profile, stockData;
     bool includeDynDolod{};

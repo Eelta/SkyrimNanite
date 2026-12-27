@@ -4,6 +4,7 @@
 #include "viewer/ReplayFrame.h"
 #include "viewer/StandaloneD3D11.h"
 #include "world/ParentTestCases.h"
+#include "../../tests/TestHostShaders.inl"
 #include <limits>
 #include "pipeline/WorldCooker.h"
 #include "pipeline/ProfileSources.h"
@@ -18,6 +19,8 @@
 #include <cmath>
 #include <filesystem>
 #include <random>
+#include <spdlog/sinks/ringbuffer_sink.h>
+#include <spdlog/spdlog.h>
 #include <thread>
 
 using namespace snan::skse;
@@ -308,7 +311,7 @@ TEST_CASE("Both polarities use the immediate live control and reset to the inher
     check(false);
 }
 
-TEST_CASE("Incomplete parent coverage withholds live replacement after path and mesh filtering", "[synthetic][parents]") {
+TEST_CASE("Live replacement omits only unresolved placements after path and mesh filtering", "[synthetic][parents]") {
     using namespace snan;
     const auto root = fs::temp_directory_path() / ("snan-parents-" + std::to_string(std::random_device{}()));
     REQUIRE(fs::create_directory(root));
@@ -353,6 +356,9 @@ TEST_CASE("Incomplete parent coverage withholds live replacement after path and 
     REQUIRE(load()); // explicit legacy behavior with no SPAR
     CHECK(scene.conditionalInstances == 4);
     CHECK_FALSE(scene.parents);
+    std::ofstream(root / "world.spar", std::ios::binary) << "invalid";
+    REQUIRE_FALSE(load());
+    CHECK(error.contains("Invalid enable parent data"));
     world::SaveParentCatalog(root / "world.spar", {123, 60, {{0, "skyrim.esm"}}, {{0x110, 0x3b, 0}}});
     for (bool streaming : {false, true}) {
         options.diskBackedGeometry = streaming;
@@ -360,15 +366,46 @@ TEST_CASE("Incomplete parent coverage withholds live replacement after path and 
         REQUIRE(scene.instances.size() == 5);
         CHECK(scene.conditionalInstances == 4);
         CHECK(scene.unresolvedParents == 0);
+        CHECK(scene.unresolvedParentDetails.empty());
         CHECK(scene.instances.front().condition == 0);
         for (unsigned i = 1; i <= 4; ++i)
             CHECK(scene.instances[i].condition == 1u + ((i - 1) & 1u));
     }
     scan.instances[1].enableParentFormId = 0x222;
     scan.instances[3].enableParentFlags = 4;
-    CHECK_FALSE(load());
-    CHECK(error.contains("2 of 4 links unresolved"));
-    CHECK(error.contains("REFR 00000901, parent 00000222"));
+    for (bool streaming : {false, true}) {
+        options.diskBackedGeometry = streaming;
+        REQUIRE(load());
+        CHECK(scene.conditionalInstances == 4);
+        CHECK(scene.unresolvedParents == 2);
+        REQUIRE(scene.instances.size() == 3);
+        CHECK(scene.instances[0].formId == 0x900);
+        CHECK(scene.instances[0].condition == 0);
+        CHECK(scene.instances[1].formId == 0x902);
+        CHECK(scene.instances[1].condition == 2);
+        CHECK(scene.instances[2].formId == 0x904);
+        CHECK(scene.instances[2].condition == 2);
+        REQUIRE(scene.unresolvedParentDetails.size() == 2);
+        const auto& unsupported = scene.unresolvedParentDetails[0];
+        CHECK(unsupported.parentFormId == 0x110);
+        CHECK(unsupported.firstChildFormId == 0x903);
+        CHECK(unsupported.count == 1);
+        CHECK(unsupported.flags == 4);
+        const auto& missing = scene.unresolvedParentDetails[1];
+        CHECK(missing.parentFormId == 0x222);
+        CHECK(missing.firstChildFormId == 0x901);
+        CHECK(missing.count == 1);
+        CHECK(missing.flags == 0);
+    }
+    scan.instances[2].enableParentFormId = 0x222; // Same parent, opposite polarity.
+    REQUIRE(load());
+    CHECK(scene.unresolvedParents == 3);
+    REQUIRE(scene.instances.size() == 2);
+    REQUIRE(scene.unresolvedParentDetails.size() == 2);
+    CHECK(scene.unresolvedParentDetails[1].count == 2);
+    CHECK(scene.unresolvedParentDetails[1].firstChildFormId == 0x901);
+    CHECK(scene.unresolvedParentDetails[1].flags == 0);
+    scan.instances[2].enableParentFormId = 0x110;
     options.requireParentCoverage = false; // replay an archived incomplete catalog with the world guard still active
     REQUIRE(load());
     CHECK(scene.conditionalInstances == 4);
@@ -547,6 +584,128 @@ TEST_CASE("Temporary object ownership is limited to the active adaptive view", "
     f.fullGeometry = false;
     f.settings.debugMode = 1;
     CHECK(count() == 0);
+}
+
+TEST_CASE("Shipped ENB ground shadows advance the distant sun fade on the main frame clock", "[gpu][distant-sun]") {
+    using namespace snan::viewer;
+    using namespace std::chrono_literals;
+    const auto settings = Config::Load(fs::path(PROJECT_ROOT) / "package/SKSE/Plugins/SkyrimNanite.ini", {}, {.enb = true});
+    REQUIRE(settings);
+    REQUIRE(settings->groundShadows);
+    REQUIRE_FALSE(settings->distantSunShadows);
+    REQUIRE_FALSE(settings->smoothCellHandoff);
+    REQUIRE_FALSE(settings->debugSplitSweep);
+    SkyrimFrameSnapshot f;
+    f.settings = *settings;
+    FillCamera(f, {0, -1000, 100}, {}, 1.f);
+    f.sunColor = {1, 1, 1};
+    f.sunDir = {0, 0, -1};
+
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    UINT flags = D3D11_CREATE_DEVICE_DEBUG;
+    if (FAILED(CreateStandaloneDevice(flags, &device, &context))) SKIP("No D3D11 adapter");
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = td.Height = f.rtWidth = f.rtHeight = 64;
+    td.ArraySize = td.MipLevels = td.SampleDesc.Count = 1;
+    td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET;
+    ComPtr<ID3D11Texture2D> color, depth;
+    ComPtr<ID3D11RenderTargetView> rtv;
+    ComPtr<ID3D11DepthStencilView> dsv;
+    REQUIRE(SUCCEEDED(device->CreateTexture2D(&td, nullptr, &color)));
+    REQUIRE(SUCCEEDED(device->CreateRenderTargetView(color.Get(), nullptr, &rtv)));
+    td.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+    td.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+    REQUIRE(SUCCEEDED(device->CreateTexture2D(&td, nullptr, &depth)));
+    REQUIRE(SUCCEEDED(device->CreateDepthStencilView(depth.Get(), nullptr, &dsv)));
+    f.mainRTV = rtv.Get();
+    f.mainDSV = dsv.Get();
+    f.viewport = {0, 0, 64, 64, 0, 1};
+    D3D11NaniteRenderer renderer;
+    RendererConfig cfg;
+    cfg.width = cfg.height = 64;
+    cfg.chunkCapacity = cfg.survivorCapacity = cfg.visibleTriangleCapacity = 4096;
+    cfg.candidateCapacity = 256;
+    cfg.geometryPoolMB = 1;
+    const auto shaders = StandaloneShaders(fs::path(PROJECT_ROOT) / "src/viewer/Shaders");
+    std::string error;
+    REQUIRE(renderer.InitializeExternal(device.Get(), context.Get(), cfg, shaders, &error));
+    renderer.AddInstance(renderer.AddAsset(GenerateProceduralAsset(ProceduralShape::Tower, 2u, 12u)), Store(XMMatrixIdentity()));
+    REQUIRE(renderer.CommitScene(&error));
+
+    double last = 0;
+    auto draw = [&] {
+        ++f.frameNumber;
+        const auto p = NaniteRuntimeBackend::MakeRenderParams(f, false);
+        REQUIRE(p.distantSunShadows);
+        REQUIRE(p.mainFrameSeconds > last);
+        last = p.mainFrameSeconds;
+        context->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, 1.f, 0);
+        REQUIRE(renderer.RenderIntoExternalTargets(p));
+        REQUIRE(renderer.DistantSunReady());
+        return renderer.SunMap().blend;
+    };
+    REQUIRE(draw() == 1.f);
+    f.sunDir.x = -0.005f; // Enough to redraw, small enough to blend.
+    REQUIRE(draw() == 0.f);
+    const double start = last;
+    CHECK(renderer.SunMap().turned == start);
+    // Sample the actual elapsed time so scheduler jitter does not set the expected blend.
+    std::this_thread::sleep_for(100ms);
+    const float during = draw();
+    REQUIRE(during > 0.f);
+    REQUIRE(during < 1.f);
+    CHECK(std::abs(during - (last - start) / 1.25) < 1e-6);
+    std::this_thread::sleep_for(std::chrono::duration<double>(1.25 - (last - start)));
+    CHECK(draw() == 1.f);
+    CHECK(renderer.DistantSunRefreshes() == 2);
+}
+
+TEST_CASE("Split views preserve the host lighting path and render lit reflections", "[inspection]") {
+    SkyrimFrameSnapshot f;
+    FillCamera(f, {20000, -14000, 3500}, {20000, 0, 0}, 16.0f / 9.0f);
+    f.settings.nativeDetail = f.settings.groundShadows = f.settings.staticLights = true;
+    f.settings.softwareRaster = true;
+    f.settings.debugSplitSweep = true;
+    f.settings.debugSplitFeatherPx = 180.f;
+    f.screenShadow = .4f;
+    f.screenOcclusion = .6f;
+    f.gameHour = 1.f;
+    const auto lit = NaniteRuntimeBackend::MakeRenderParams(f, false);
+    CHECK_FALSE(lit.inspectAtPresent);
+    CHECK(lit.debugSplit == 0.f);
+    REQUIRE(lit.windowGlowColor.x > 0.f);
+    for (unsigned mode = 1; mode < Config::debugModeCount; ++mode) {
+        f.settings.debugMode = mode;
+        const auto p = NaniteRuntimeBackend::MakeRenderParams(f, false);
+        CHECK(p.inspectAtPresent);
+        CHECK(p.debugMode == snan::viewer::DebugMode(mode));
+        CHECK(p.debugSplit >= .08f);
+        CHECK(p.debugSplit <= .92f);
+        CHECK(p.debugSplitFeatherPx == 180.f);
+        CHECK(p.softwareRaster);
+        CHECK(p.nativeDetail);
+        CHECK(p.groundShadows);
+        CHECK(p.staticLights);
+        CHECK(p.screenShadow == lit.screenShadow);
+        CHECK(p.screenOcclusion == lit.screenOcclusion);
+        CHECK(p.windowGlowColor.x == lit.windowGlowColor.x);
+        const auto reflection = NaniteRuntimeBackend::MakeRenderParams(f, true);
+        CHECK_FALSE(reflection.inspectAtPresent);
+        CHECK(reflection.debugMode == snan::viewer::DebugMode::Lit);
+        CHECK(reflection.windowGlowColor.x == lit.windowGlowColor.x);
+    }
+    f.settings.debugSplitSweep = false;
+    f.settings.debugSplit = .5f;
+    const auto split = NaniteRuntimeBackend::MakeRenderParams(f, false);
+    CHECK(split.inspectAtPresent);
+    CHECK(split.debugSplit == .5f);
+    CHECK(split.windowGlowColor.x == lit.windowGlowColor.x);
+    f.settings.debugSplit = 1.f;
+    const auto fullLit = NaniteRuntimeBackend::MakeRenderParams(f, false);
+    CHECK_FALSE(fullLit.inspectAtPresent);
+    CHECK(fullLit.debugMode == snan::viewer::DebugMode::Lit);
 }
 
 TEST_CASE("Backend cache layout and snapshot conversion") {
@@ -1474,6 +1633,43 @@ TEST_CASE("Only a verified interior round trip can reactivate the same exterior 
     SECTION("Record both static cuts and leave the reflection and regular pass alone") { photoRun = true; }
     SECTION("The source worker serves the held view and releases it on camera change") { sourceRun = true; }
     SECTION("Disk streaming and retained upload") {}
+    SECTION("A packaged world needs a valid catalog but tolerates missing individual controls") {
+        const auto logs = std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(128);
+        spdlog::default_logger()->sinks().push_back(logs);
+        struct CleanupLogs {
+            NaniteRuntimeBackend& backend;
+            ~CleanupLogs() {
+                backend.OnShutdown();
+                spdlog::default_logger()->sinks().pop_back();
+            }
+        } cleanupLogs{backend};
+        const auto logged = [&](std::string_view text) {
+            return std::ranges::any_of(logs->last_formatted(), [&](const auto& line) { return line.contains(text); });
+        };
+        const auto catalog = cache / "world.spar";
+        REQUIRE(fs::remove(catalog));
+        for (const bool corrupt : {false, true}) {
+            if (corrupt) std::ofstream(catalog, std::ios::binary) << "invalid";
+            // Bind the new files so this exercises the loader itself after source validation.
+            pipeline::SaveProfileSources(cache / "world.ssrc", sources);
+            change(60, WorldChange::Replace);
+            waitFor([&] { return logged(corrupt ? "Invalid enable parent data" : "missing world.spar"); });
+            CHECK_FALSE(backend.IsDatasetReady());
+            CHECK_FALSE(backend.GetParentCatalog());
+            CHECK(backend.CompletedUploads() == 0);
+        }
+        world::SaveParentCatalog(catalog, {987, 60, {{0, "primary.esm"}}, {{0x110, 0x3b, 0}}});
+        scan.instances.push_back({0x16ece, 0x820, 0, 60});
+        scan.instances.back().enableParentFormId = 0x16ecf;
+        world::SaveSwldFile(cache / "world.swld", scan);
+        pipeline::SaveProfileSources(cache / "world.ssrc", sources);
+        change(60, WorldChange::Replace);
+        active(1);
+        CHECK(backend.Renderer().Summary().instanceCount == 1);
+        CHECK(logged("1 of 2 conditional links unresolved"));
+        CHECK(logged("parent=00016ECF refs=1 first REFR=00016ECE flags=00"));
+        return;
+    }
     SECTION("A fifth submission cannot displace main raster metadata in a saturated ring") { rasterRun = true; }
     SECTION("The fifth main pass overflows a saturated ring") { overflowPass = 5; }
     SECTION("The sixth main pass overflows before a clean seventh pass") { overflowPass = 6; }
@@ -2331,6 +2527,60 @@ TEST_CASE("Runtime backend switches between multiple cached worldspaces, suspend
     CHECK(backend.Renderer().Summary().instanceCount == 3u);
 
     backend.OnShutdown();
+
+    // 7. Under Community Shaders the installed lighting draws the very first frame. If it had to wait for a
+    // finished one, nothing would ever be drawn, because the built-in lighting may not draw it either.
+    using Reason = LightingFallback::Reason;
+    Config lit;
+    lit.nativeLighting = true;
+    LightingFallback lighting;
+    lighting.SetHost({.loaded = true, .ownsPass = true, .hooked = true});
+    fs::create_directory(root / "Shaders");
+    WriteTestHostShaders(root / "Shaders/Common");
+    {
+        NaniteRuntimeBackend hosted(pluginRoot);
+        hosted.OnDeviceReady(device.Get(), context.Get(), lit);
+        INFO(hosted.NativeLightingError());
+        REQUIRE(hosted.NativeLightingLoaded());
+        CHECK(hosted.NativeLightingError().empty());
+        lighting.Update(lit, hosted.NativeLightingLoaded());
+        CHECK(lighting.UsesHost());
+        hosted.OnWorldspaceChanged(kTamriel, "Tamriel", lit);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!hosted.HasPendingDataset() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        hosted.PollPendingDataset(lit);
+        CHECK(hosted.CompletedUploads() == 1);
+        CHECK_FALSE(hosted.IsDatasetReady());
+
+        snan::viewer::NativeLightingInputs inputs;
+        inputs.targets[0] = mainRtv.Get();
+        const float shared[37 * 4]{};
+        const D3D11_BUFFER_DESC desc{sizeof(shared), D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+        const D3D11_SUBRESOURCE_DATA data{shared, 0, 0};
+        REQUIRE(SUCCEEDED(device->CreateBuffer(&desc, &data, &inputs.constants[5])));
+        ActiveCellMask cells;
+        auto f = makeFrame(kTamriel, cells);
+        f.settings.nativeLighting = true;
+        f.communityShaders = true;
+        f.nativeLighting = &inputs;
+        hosted.OnRenderDistantWorld(f);
+        CHECK(hosted.IsDatasetReady());
+        CHECK(hosted.NativeLightingResolved());
+        hosted.OnShutdown();
+    }
+
+    // 8. An update of Community Shaders that no longer compiles keeps the game's own distance and says why.
+    std::ofstream(root / "Shaders/Common/SharedData.hlsli") << "#error unknown version\n";
+    NaniteRuntimeBackend broken(pluginRoot);
+    broken.OnDeviceReady(device.Get(), context.Get(), lit);
+    REQUIRE(broken.IsRendererReady());
+    CHECK_FALSE(broken.NativeLightingLoaded());
+    lighting.Update(lit, broken.NativeLightingLoaded());
+    CHECK(lighting.Current() == Reason::Unavailable);
+    CHECK_FALSE(lighting.AllowsBuiltIn(false));
+    CHECK(LightingFallback::Describe(lighting.Current(), broken.NativeLightingError()).contains("unknown version"));
+    broken.OnShutdown();
 }
 
 TEST_CASE("MakeRenderParams normalizes valid reflection clip planes and rejects degenerate or non-finite planes",
@@ -2374,6 +2624,234 @@ TEST_CASE("NaniteRuntimeBackend tracks reflection pass failure state for suppres
     CHECK(backend.LastReflectionSucceeded());
 }
 
+namespace {
+// One world draw as the hooks run it: the installed lighting first, and the built-in one only if it may.
+enum class Picture { Vanilla, BuiltIn, Installed };
+struct LightingFrames {
+    using Reason = LightingFallback::Reason;
+    LightingFallback lighting;
+    Config settings;
+    bool lightingLoaded{}, hidden{}, drew{};
+    std::uint64_t frame{};
+
+    Picture Step(Reason missed = Reason::None, bool ownPicture = false) {
+        ++frame;
+        lighting.Update(settings, lightingLoaded);
+        hidden = lighting.HidesVanilla(true, drew, false, true, false);
+        auto shown = Picture::Vanilla;
+        if (lighting.UsesHost() && !ownPicture && missed == Reason::None) {
+            lighting.Drawn(frame);
+            shown = Picture::Installed;
+        } else if (lighting.AllowsBuiltIn(ownPicture)) {
+            shown = Picture::BuiltIn;
+        } else {
+            lighting.Missed(frame, missed);
+        }
+        drew = shown != Picture::Vanilla;
+        return shown;
+    }
+};
+} // namespace
+
+TEST_CASE("Community Shaders without its lighting leaves the distance to the game", "[lighting][fallback]") {
+    using Reason = LightingFallback::Reason;
+    LightingFrames f;
+    f.settings.nativeLighting = true;
+    f.lightingLoaded = true;
+    LightingFallback::Host host{.loaded = true, .ownsPass = true, .hooked = true};
+    auto expected = Reason::None;
+    bool restart = true;
+    SECTION("shaders do not compile") {
+        f.lightingLoaded = false;
+        expected = Reason::Unavailable;
+    }
+    SECTION("another mod owns the pass") {
+        host.ownsPass = host.hooked = false;
+        expected = Reason::NoHook;
+    }
+    SECTION("switched off in the settings") {
+        f.settings.nativeLighting = f.lightingLoaded = false;
+        host.hooked = false;
+        expected = Reason::Setting;
+    }
+    SECTION("ENB next to a running Community Shaders") {
+        f.settings.nativeLighting = f.lightingLoaded = false;
+        host.enb = true;
+        host.hooked = false;
+        expected = Reason::WithEnb;
+    }
+    SECTION("lower render scale") {
+        f.settings.distantRenderScale = .5f;
+        expected = Reason::RenderScale;
+        restart = false;
+    }
+    f.lighting.SetHost(host);
+    f.drew = true; // Even right after a frame that did draw.
+    for (int i = 0; i < 5; ++i) {
+        CHECK(f.Step(Reason::Pass) == Picture::Vanilla);
+        CHECK_FALSE(f.hidden);
+    }
+    CHECK(f.lighting.Fixed() == expected);
+    CHECK(f.lighting.Current() == expected);
+    CHECK(f.lighting.UntilRestart() == restart);
+    CHECK_FALSE(f.lighting.AllowsReflection());
+    // Neither a debug view nor the forced suppression may bring the white objects or an empty distance back.
+    CHECK(f.Step(Reason::None, true) == Picture::Vanilla);
+    CHECK_FALSE(f.lighting.HidesVanilla(true, true, true, true, true));
+    CHECK(f.lighting.TakeReport() == expected);
+    CHECK(f.lighting.TakeReport() == Reason::None);
+    CHECK(LightingFallback::Describe(expected).size() > 20);
+}
+
+TEST_CASE("Working lighting, ENB and the plain game never fall back", "[lighting][fallback]") {
+    using Reason = LightingFallback::Reason;
+    LightingFrames f;
+    auto expected = Picture::BuiltIn;
+    SECTION("Community Shaders draws every frame, the first one included") {
+        f.lighting.SetHost({.loaded = true, .ownsPass = true, .hooked = true});
+        f.settings.nativeLighting = f.lightingLoaded = true;
+        expected = Picture::Installed;
+    }
+    SECTION("ENB only") { f.lighting.SetHost({.enb = true, .hooked = true}); }
+    SECTION("ENB, and a Community Shaders that switched itself off") { f.lighting.SetHost({.loaded = true, .enb = true}); }
+    SECTION("neither") {}
+    for (int i = 0; i < 300; ++i) {
+        REQUIRE(f.Step() == expected);
+        REQUIRE(f.hidden == (i > 0));
+    }
+    CHECK(f.Step(Reason::None, true) == Picture::BuiltIn); // A debug view keeps its own picture.
+    CHECK(f.lighting.Current() == Reason::None);
+    CHECK_FALSE(f.lighting.UntilRestart());
+    CHECK(f.lighting.AllowsReflection());
+    CHECK(f.lighting.TakeReport() == Reason::None);
+    CHECK(f.lighting.HidesVanilla(true, false, false, false, true));
+    CHECK(f.lighting.HidesVanilla(true, false, true, true, false));
+    CHECK_FALSE(f.lighting.HidesVanilla(true, true, false, false, false));
+    CHECK_FALSE(f.lighting.HidesVanilla(false, true, true, true, true));
+}
+
+TEST_CASE("An unknown lighting pass shows the game's own distance until it is recognised", "[lighting][fallback]") {
+    using Reason = LightingFallback::Reason;
+    LightingFrames f;
+    f.lighting.SetHost({.loaded = true, .ownsPass = true, .hooked = true});
+    f.settings.nativeLighting = f.lightingLoaded = true;
+    REQUIRE(f.Step() == Picture::Installed);
+    REQUIRE(f.Step() == Picture::Installed);
+
+    SECTION("a short gap is not reported") {
+        for (unsigned i = 1; i < LightingFallback::maxMissed; ++i) {
+            CHECK(f.Step(Reason::Pass) == Picture::Vanilla);
+            CHECK(f.hidden == (i == 1)); // Hidden for the frame that failed, visible from the next one.
+        }
+        CHECK(f.lighting.Current() == Reason::None);
+        CHECK(f.Step() == Picture::Installed);
+        CHECK(f.Step(Reason::Pass) == Picture::Vanilla);
+        CHECK(f.lighting.TakeReport() == Reason::None);
+    }
+    SECTION("a lasting one is, and ends by itself") {
+        for (unsigned i = 0; i < LightingFallback::maxMissed; ++i) f.Step(Reason::DepthRange);
+        CHECK(f.lighting.Current() == Reason::DepthRange);
+        CHECK(f.lighting.TakeReport() == Reason::DepthRange);
+        CHECK_FALSE(f.lighting.UntilRestart());
+        CHECK_FALSE(f.lighting.AllowsReflection());
+        CHECK(f.Step() == Picture::Installed);
+        CHECK(f.lighting.Current() == Reason::None);
+        CHECK(f.Step() == Picture::Installed);
+        CHECK(f.hidden);
+    }
+    SECTION("other passes of a good frame do not count") {
+        for (int i = 0; i < 300; ++i) {
+            f.Step();
+            f.lighting.Missed(f.frame, Reason::Pass);
+        }
+        CHECK(f.lighting.Current() == Reason::None);
+    }
+    SECTION("one frame counts once, with its first reason") {
+        for (unsigned i = 0; i < LightingFallback::maxMissed; ++i) {
+            CHECK(f.lighting.Current() == Reason::None);
+            f.Step(Reason::DepthRange);
+            f.lighting.Missed(f.frame, Reason::Pass);
+        }
+        CHECK(f.lighting.Current() == Reason::DepthRange);
+    }
+    SECTION("surfaces that come out with the built-in lighting stop at once") {
+        for (unsigned i = 0; i < LightingFallback::maxUnresolved; ++i) {
+            f.lighting.Update(f.settings, true);
+            CHECK(f.lighting.UsesHost());
+            f.lighting.NotResolved();
+        }
+        CHECK(f.Step() == Picture::Vanilla);
+        CHECK(f.lighting.Current() == Reason::Unresolved);
+        f.lighting.Retry();
+        CHECK(f.Step() == Picture::Installed);
+    }
+}
+
+TEST_CASE("The fallback names its cause in one line", "[lighting][fallback]") {
+    using Reason = LightingFallback::Reason;
+    CHECK(LightingFallback::Describe(Reason::None).empty());
+    const auto text = LightingFallback::Describe(Reason::Unavailable, "a.hlsl(3): error X3000\nb.hlsl(4): error X3001");
+    CHECK(text.ends_with("a.hlsl(3): error X3000"));
+    CHECK(LightingFallback::Describe(Reason::Unavailable, std::string(5000, 'x')).size() < 400);
+    CHECK(LightingFallback::Describe(Reason::Unavailable).starts_with("Restart"));
+}
+
+TEST_CASE("The lowest DLSS setting is a world view and cubemap faces are not", "[viewport]") {
+    const auto isSmall = [](GameSurface s, float w, float h, float x, float y) {
+        return s.IsSmallView({0, 0, w, h, 0, 1}, x, y);
+    };
+    constexpr float third = 1.f / 3.f;
+    for (const GameSurface s : {GameSurface{3840, 2160}, GameSurface{2560, 1440}, GameSurface{3413, 960}, GameSurface{1920, 1080}}) {
+        CAPTURE(s.width, s.height);
+        const auto view = s.Scaled(third, third);
+        CHECK_FALSE(isSmall(s, view.Width, view.Height, third, third)); // Ultra Performance
+        CHECK_FALSE(isSmall(s, float(s.width), float(s.height), 1, 1));
+        CHECK_FALSE(isSmall(s, s.width * .5f, s.height * .5f, .5f, .5f));
+        CHECK(isSmall(s, view.Width, view.Height, 1, 1)); // Not a scaled world, just a part of the target.
+        CHECK(isSmall(s, 128, 128, third, third));
+        CHECK_FALSE(isSmall(s, 0, 0, 1, 1)); // Nothing bound is another case.
+    }
+    // A scale that says nothing counts as full size, as before.
+    const GameSurface s{2560, 1440};
+    for (const float bad : {0.f, -1.f, 1.5f, std::numeric_limits<float>::quiet_NaN()}) {
+        CAPTURE(bad);
+        CHECK(isSmall(s, 853, 480, bad, bad));
+        CHECK_FALSE(isSmall(s, 2560, 1440, bad, bad));
+        CHECK(s.Scaled(bad, bad).Width == 2560.f);
+        CHECK(s.Scaled(bad, bad).Height == 1440.f);
+    }
+}
+
+TEST_CASE("A viewport from the render scale keeps every row and column", "[viewport]") {
+    // float(626.0 / 1080) * 1080 is 625.99994, a row short without the tolerance.
+    CHECK(std::floor(1080 * (626.f / 1080.f)) == 625.f);
+    CHECK(GameSurface{1920, 1080}.Scaled(1, 626.f / 1080.f).Height == 626.f);
+    CHECK(GameSurface{2560, 1440}.Scaled(1, 835.2f / 1440.f).Height == 835.f); // A real fraction still rounds down.
+    std::size_t wrong{};
+    for (const UINT size : {720u, 960u, 1080u, 1440u, 1600u, 2160u, 3413u, 3840u, 7680u})
+        for (UINT n = 1; n <= size; ++n) {
+            const auto v = GameSurface{size, size}.Scaled(float(n) / size, float(double(n) / size));
+            wrong += v.Width != float(n) || v.Height != float(n) || !GameSurface{size, size}.Contains(v);
+        }
+    CHECK(wrong == 0);
+}
+
+TEST_CASE("Loaded plugins match the cache whatever encoding the game keeps", "[plugins]") {
+    CHECK(PluginName("Skyrim.ESM") == "skyrim.esm");
+    CHECK(PluginName("").empty());
+    const std::string utf8 = "\xC3\x89p\xC3\xA9" "e \xE5\x89\x91.ESP"; // Also outside every Western code page
+    CHECK(PluginName(utf8) == "\xC3\x89p\xC3\xA9" "e \xE5\x89\x91.esp");
+    CHECK(PluginName(PluginName(utf8)) == PluginName(utf8));
+
+    const std::wstring wide = L"\u00C9p\u00E9e.ESP";
+    char ansi[32]{};
+    BOOL lossy{};
+    const auto n = ::WideCharToMultiByte(CP_ACP, 0, wide.data(), int(wide.size()), ansi, sizeof(ansi), nullptr,
+                                         ::GetACP() == CP_UTF8 ? nullptr : &lossy);
+    REQUIRE(n > 0);
+    if (!lossy) CHECK(PluginName({ansi, std::size_t(n)}) == "\xC3\x89p\xC3\xA9" "e.esp");
+}
+
 TEST_CASE("Community Shaders resolves at native scale in either depth convention", "[depth][lighting]") {
     SkyrimFrameSnapshot frame;
     snan::viewer::NativeLightingInputs inputs;
@@ -2398,4 +2876,6 @@ TEST_CASE("Community Shaders resolves at native scale in either depth convention
     frame.settings.distantRenderScale = 1.f;
     frame.settings.debugMode = 1;
     CHECK_FALSE(NaniteRuntimeBackend::MakeRenderParams(frame, false).nativeLighting);
+    frame.settings.debugSplit = .5f;
+    CHECK(NaniteRuntimeBackend::MakeRenderParams(frame, false).nativeLighting == &inputs);
 }

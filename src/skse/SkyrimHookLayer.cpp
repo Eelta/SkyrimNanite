@@ -29,6 +29,7 @@
 #include <RE/T/TESObjectTREE.h>
 #include "D3D11StateGuard.h"
 #include "EnbExterior.h"
+#include "NaniteRuntimeBackend.h"
 #include <psapi.h>
 #include <dxgi1_4.h>
 #include <RE/P/PlayerCamera.h>
@@ -44,6 +45,7 @@
 #include <fstream>
 #include <shared_mutex>
 #include <span>
+#include <type_traits>
 #include <unordered_set>
 #include <unordered_map>
 #include <RE/T/TESWaterReflections.h>
@@ -361,50 +363,70 @@ struct PerfWindow {
     }
 };
 
-// Read-only ENBSeries SDK 1.002. Read the preset on configuration changes,
-// never from the frame loop. Only the six time weights vary per exterior frame.
+thread_local ImageFogHistory verifiedFog{};
+std::uint64_t shadowMaskFrame = UINT64_MAX;
+
+// The saved preset describes the lighting, not whether the effect is still
+// enabled. A Shift+F12 or editor toggle does not reload our INI or unload ENB.
 struct EnbLighting {
-    using State = long (*)(long);
     using Version = long (*)();
-    State state{};
+    struct ReleaseModule {
+        void operator()(HMODULE module) const noexcept { ::FreeLibrary(module); }
+    };
+    std::unique_ptr<std::remove_pointer_t<HMODULE>, ReleaseModule> owner;
+    EnbFrame::GetParameter parameter{};
+    EnbFrame::GetState state{};
+    EnbFrame frame;
     std::optional<ExteriorPreset> preset;
     bool reported{};
     std::uint32_t lastLoggedWeather{};
 
-    void Configure(bool requested) {
+    void Configure(const Config& config) {
         *this = {};
-        if (!requested) return;
-        std::array<wchar_t, 32768> exe{};
-        const auto len = ::GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
-        if (len && len < exe.size())
-            preset = ExteriorPreset::Load(std::filesystem::path(exe.data()).parent_path() / L"enbseries.ini");
-        if (!preset) {
-            spdlog::info("[Exterior] No enabled ENB environment preset (global or per-weather). Using engine lighting.");
-            return;
-        }
-        // The SDK can be in a renamed D3D11 proxy. Query existing modules only.
-        std::array<HMODULE, 1024> modules{};
+        if (!config.enbLighting && !config.groundShadows) return;
+        // ENB can be a renamed proxy. Keep its exports valid across frames
+        // and configuration changes without loading a DLL ourselves.
+        std::array<HMODULE, 2048> modules{};
         DWORD bytes{};
         if (::K32EnumProcessModules(::GetCurrentProcess(), modules.data(), sizeof(modules), &bytes)) {
             const auto count = std::min(modules.size(), bytes / sizeof(HMODULE));
             for (std::size_t i = 0; i < count; ++i) {
-                auto version = reinterpret_cast<Version>(::GetProcAddress(modules[i], "ENBGetSDKVersion"));
-                if (!version) continue;
-                const auto sdk = version();
+                if (!::GetProcAddress(modules[i], "ENBGetSDKVersion")) continue;
+                HMODULE module{};
+                if (!::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                                          reinterpret_cast<LPCWSTR>(modules[i]), &module)) continue;
+                owner.reset(module);
+                const auto version = reinterpret_cast<Version>(::GetProcAddress(module, "ENBGetSDKVersion"));
+                const auto sdk = version ? version() : 0;
                 if (sdk < 1002 || sdk >= 2000) continue;
-                state = reinterpret_cast<State>(::GetProcAddress(modules[i], "ENBGetState"));
-                if (state) {
-                    if (preset->HasWeatherPresets())
-                        spdlog::info("[Exterior] Found ENB SDK {}. Loaded saved per-weather exterior lighting "
-                                     "({} presets, {} weather IDs).",
-                                     sdk, preset->WeatherPresetCount(), preset->WeatherIdCount());
-                    else
-                        spdlog::info("[Exterior] Found ENB SDK {}. Loaded saved exterior lighting.", sdk);
-                    return;
+                parameter = reinterpret_cast<EnbFrame::GetParameter>(::GetProcAddress(module, "ENBGetParameter"));
+                if (!parameter) continue;
+                if (config.enbLighting) {
+                    state = reinterpret_cast<EnbFrame::GetState>(::GetProcAddress(module, "ENBGetState"));
+                    std::array<wchar_t, 32768> exe{};
+                    const auto len = ::GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
+                    if (state && len && len < exe.size())
+                        preset = ExteriorPreset::Load(std::filesystem::path(exe.data()).parent_path() / L"enbseries.ini");
                 }
+                spdlog::info("[Exterior] Found ENB SDK {}. Saved lighting={} weather presets={}", sdk,
+                             bool(preset), preset ? preset->WeatherPresetCount() : 0);
+                return;
             }
         }
-        spdlog::info("[Exterior] ENB SDK time weights unavailable. Using engine lighting.");
+        owner.reset();
+        spdlog::info("[Exterior] ENB effect state unavailable. Using engine lighting.");
+    }
+
+    void BeginFrame(bool exterior) {
+        const bool previous = frame.active;
+        frame = exterior ? EnbFrame::Read(parameter, preset ? state : nullptr) : EnbFrame{};
+        if (frame.active != previous) {
+            // The next image pass must prove its own targets and fog again.
+            verifiedFog = {};
+            shadowMaskFrame = UINT64_MAX;
+            reported = false;
+            if (exterior) spdlog::info("[Exterior] ENB UseEffect={}", frame.active);
+        }
     }
 
     // Strengths fitted at 14:00 under Nolvus' preset: shadows take 55% of the light on faces turned to the sun.
@@ -427,10 +449,7 @@ struct EnbLighting {
     }
 
     std::optional<ExteriorLighting> Adjust(SkyrimFrameSnapshot& f, bool allowLog = true) {
-        if (!state || !preset) return {};
-        std::array<float, 6> weights;
-        for (unsigned i = 0; i < weights.size(); ++i)
-            weights[i] = std::bit_cast<float>(state(12 + i)); // dawn through night
+        if (!frame.active || !preset) return {};
         std::uint32_t curWeather = 0, prevWeather = 0;
         float weatherPct = 1.f;
         if (preset->HasWeatherPresets()) {
@@ -442,7 +461,7 @@ struct EnbLighting {
                 weatherPct = sky->currentWeatherPct;
             }
         }
-        auto light = preset->SampleWeather(weights, curWeather, prevWeather, weatherPct);
+        auto light = preset->SampleWeather(frame.weights, curWeather, prevWeather, weatherPct);
         if (!light) return {};
         light->Apply(f);
         const bool weatherChanged = preset->HasWeatherPresets() && curWeather != lastLoggedWeather;
@@ -577,6 +596,16 @@ struct HandoffSuppression {
 struct Runtime {
     std::unique_ptr<IRuntimeNaniteBackend> backend;
     Config settings;
+    SettingsPanel::Preview preview;
+    Config FrameSettings() const {
+        auto frame = settings;
+        if (SettingsPanel::Open()) {
+            if (preview.grassBrightness) frame.grassBrightness = *preview.grassBrightness;
+            if (preview.debugSplit) frame.debugSplit = *preview.debugSplit;
+            if (preview.debugSplitFeatherPx) frame.debugSplitFeatherPx = *preview.debugSplitFeatherPx;
+        }
+        return frame;
+    }
     std::optional<bool> passive;
     EnbLighting enb;
     Startup startup;
@@ -622,6 +651,8 @@ struct Runtime {
     bool shadowScenePublished{}, exteriorFrame{}, shadowFrame{}, inInterior{}, lastDatasetReady{};
     bool mainPassReady{}, exteriorWorldRendered{}, privateFrame{}, privateMain{}, interiorReturn{};
     WorldPassGate worldPass;
+    LightingFallback lighting;
+    bool fallbackNotice{}; // Shown once, outdoors
     unsigned nullExteriorFrames{}, resumedHoldFrames{};
     std::atomic<std::uint64_t> lodLoggedModes{};
     std::optional<std::uint32_t> worldId; // dataset, including while the native grid is in a child
@@ -800,7 +831,10 @@ void ReadConfig() {
         freezeHandoffOnLoad.store(photo::FreezeOnLoad(runtime.settings));
         if (!config->enabled || config->benchmarkReferenceOnly || !wasEnabled)
             runtime.photoMode.Reset();
-        runtime.enb.Configure(config->enbLighting);
+        runtime.enb.Configure(*config);
+        runtime.lighting.Retry();
+        verifiedFog = {};
+        shadowMaskFrame = UINT64_MAX;
         runtime.ribbonTracePending = config->ribbonProbe != RibbonProbe::Off;
     } else
         spdlog::warn("Unable to load {}. Keeping current settings.", autocook::Utf8(runtime.startup.ini));
@@ -839,8 +873,35 @@ void SaveChoices(const SettingsPanel::Result& result) {
     if (!result.reset) runtime.settings.debugMode = debugMode;
     freezeHandoffOnLoad.store(photo::FreezeOnLoad(runtime.settings));
 }
+const std::string& NativeLightingError() {
+    static const std::string none;
+    const auto* backend = dynamic_cast<const NaniteRuntimeBackend*>(runtime.backend.get());
+    return backend ? backend->NativeLightingError() : none;
+}
+// Before each frame's traversal. The log and the player hear about a missing lighting once.
+void UpdateLighting(bool outdoors) {
+    runtime.lighting.Update(runtime.settings, runtime.backend->NativeLightingLoaded());
+    if (!runtime.haveDevice || !runtime.settings.enabled) return;
+    if (const auto reason = runtime.lighting.TakeReport(); reason != LightingFallback::Reason::None) {
+        std::array<wchar_t, 1024> path{};
+        ::GetModuleFileNameW(::GetModuleHandleW(L"CommunityShaders.dll"), path.data(), static_cast<DWORD>(path.size() - 1));
+        const auto version = REL::GetFileVersion(path.data());
+        spdlog::warn("[NativeLighting] frame {} keeps the game's own distance. {} (Community Shaders {}, {})", runtime.frameNumber,
+                     LightingFallback::Describe(reason, NativeLightingError()), version ? version->string(".") : "of unknown version",
+                     diagnostics::RedactProfiles(autocook::Utf8(path.data())));
+        runtime.fallbackNotice = true;
+    }
+    if (outdoors && runtime.lighting.Current() != LightingFallback::Reason::None && std::exchange(runtime.fallbackNotice, false)) {
+        const auto& key = runtime.settings.menuKey;
+        RE::SendHUDMessage::ShowHUDMessage(std::format("SkyrimNanite: showing the game's own distance. {} says why.",
+                                                       key.key ? key.Text() : "SkyrimNanite.log").c_str());
+    }
+}
 void DrawPanel() {
-    if (!SettingsPanel::Open() || !runtime.haveDevice || runtime.stopped) return;
+    if (!SettingsPanel::Open() || !runtime.haveDevice || runtime.stopped) {
+        runtime.preview = {};
+        return;
+    }
     auto* renderer = Renderer::GetSingleton();
     auto* target = renderer ? reinterpret_cast<ID3D11RenderTargetView*>(
                                   renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kFRAMEBUFFER].RTV) : nullptr;
@@ -856,10 +917,12 @@ void DrawPanel() {
         D3D11StateGuard guard(runtime.pass);
         if (!guard) return;
         result = SettingsPanel::Draw(runtime.device.Get(), runtime.context.Get(), target,
-                                     {runtime.settings, runtime.startup, runtime.backend->IsDatasetReady(), runtime.rebuildAsked,
+                                     {runtime.FrameSettings(), runtime.startup, runtime.backend->IsDatasetReady(), runtime.rebuildAsked,
                                       runtime.groundNoise.Available(), runtime.groundShadowsAtStart, std::move(stale),
-                                      runtime.backend->MainRasterStatus()});
+                                      runtime.backend->MainRasterStatus(),
+                                      LightingFallback::Describe(runtime.lighting.Current(), NativeLightingError())});
     }
+    runtime.preview = result.preview;
     if (result.toggle) ToggleRenderer();
     if (result.reset || !result.changes.empty()) SaveChoices(result);
     if (result.debugMode) {
@@ -917,6 +980,10 @@ bool PollHotkeys() {
                              runtime.settings.repairWaterHorizon, runtime.settings.terrainShadows,
                              runtime.settings.syncMainCopies, runtime.settings.preserveNativeDepthTies,
                              runtime.settings.wideDetail, runtime.settings.predictiveStreaming);
+                if (runtime.settings.debugMode)
+                    spdlog::info("[Hotkey] view={} split={} featherPx={} sweep={} softwareRaster={}", runtime.settings.debugMode,
+                                 runtime.settings.debugSplit, runtime.settings.debugSplitFeatherPx,
+                                 runtime.settings.debugSplitSweep, runtime.settings.softwareRaster);
                 if (runtime.backend)
                     runtime.backend->RequestShaderReload();
             } else if (chord) {
@@ -1011,7 +1078,8 @@ void UpdateCull(RE::TESWorldSpace* world, bool loadingMenu = false) {
     const bool drewMain = std::exchange(runtime.mainPassReady, false);
     runtime.privateFrame = runtime.privateMain = false;
     const bool eligible = !Transitioning() && runtime.haveDevice && runtime.settings.enabled && !runtime.stopped && world &&
-                          runtime.exteriorFrame && (!mgr || (!mgr->mapMode && MatchesTerrain(world, mgr))) &&
+                          runtime.lighting.Current() == LightingFallback::Reason::None && runtime.exteriorFrame &&
+                          (!mgr || (!mgr->mapMode && MatchesTerrain(world, mgr))) &&
                           !RE::BSShaderManager::State::GetSingleton().interior;
     bool active;
     if (runtime.settings.UsesPrewarm()) {
@@ -1040,7 +1108,7 @@ void UpdateCull(RE::TESWorldSpace* world, bool loadingMenu = false) {
         } else if (!eligible || drewMain || !ready) {
             runtime.resumedHoldFrames = 0;
         }
-        active = eligible && (((drewMain || resumeReady) && ready) || runtime.settings.forceVanillaLODSuppression);
+        active = runtime.lighting.HidesVanilla(eligible, drewMain, resumeReady, ready, runtime.settings.forceVanillaLODSuppression);
     }
     const auto mask = active ? (runtime.settings.suppressVanillaObjectLOD ? objects : 0u) |
                                    (runtime.settings.suppressVanillaTreeLOD ? trees : 0u)
@@ -1306,7 +1374,7 @@ void UpdateLiveNativeRefs(RE::TESWorldSpace* world, RE::GridCellArray& grid, con
 // check the short list of cooked references in cells changing owners.
 void UpdateObjectHandoff(RE::TESWorldSpace* world, SkyrimFrameSnapshot& f) {
     using State = ObjectHandoff::State;
-    if (f.parentLod || !f.settings.objectHandoff || f.settings.debugMode || f.fullGeometry ||
+    if (f.parentLod || !f.settings.objectHandoff || !f.settings.UsesLitView() || f.fullGeometry ||
         runtime.photoMode.state.handoffMode || !runtime.exteriorFrame || runtime.privateFrame ||
         !runtime.backend->IsDatasetReady() || drawFilter.load() != (objects | trees)) {
         runtime.objectHandoff.Reset();
@@ -1661,7 +1729,6 @@ struct WaterHorizonPass {
     std::unique_ptr<ImageStageTrace> trace;
 } waterHorizon;
 thread_local bool waterHorizonArmed{};
-thread_local ImageFogHistory verifiedFog{};
 
 // One opt-in diagnostic frame (RibbonProbe=1). Watch two horizontal scanlines through
 // the Dragonsreach roofs and the tree to the left. Copy before AND after the original
@@ -2241,6 +2308,7 @@ void PrepareFrame() {
     renderThread.store(::GetCurrentThreadId(), std::memory_order_relaxed);
     if (auto* main = RE::Main::GetSingleton(); main && main->GetRuntimeData().quitGame) {
         runtime.stopped = true;
+        runtime.enb = {};
         diagnostics::Stop();
         runtime.photoMode.Reset();
         ClearHandoff();
@@ -2325,6 +2393,7 @@ void PrepareFrame() {
             seasonChanged = runtime.backend->SetSeason(id, SeasonTracker::Folder(season));
         runtime.season = season;
     }
+    UpdateLighting(id && !loading);
     Progress(Phase::Transition);
     // Limit DXGI queries to entry, exit and occasional checks indoors.
     const bool checkBudget = entering || (runtime.interiorReturn && (id || runtime.frameNumber % 120 == 0));
@@ -2356,7 +2425,8 @@ void PrepareFrame() {
             runtime.backend->OnGridWorldChanged();
         } else {
             const char* name = dataset ? dataset->GetFormEditorID() : nullptr;
-            runtime.backend->OnWorldspaceChanged(id, name ? name : "", runtime.settings, change);
+            // Do not fill the graphics card with a world that can only be drawn after a restart.
+            runtime.backend->OnWorldspaceChanged(runtime.lighting.UntilRestart() ? 0u : id, name ? name : "", runtime.settings, change);
         }
         runtime.worldId = id;
         shadowRegistryDirty.store(true);
@@ -2389,6 +2459,7 @@ void PrepareFrame() {
         spdlog::info("[ParentLOD] exterior frame={} grid={:08X} dataset={:08X}", runtime.frameNumber, gridId, id);
     }
     runtime.inInterior = interiorCell != nullptr;
+    runtime.enb.BeginFrame(runtime.haveDevice && runtime.settings.enabled && runtime.exteriorFrame && !runtime.inInterior);
     runtime.shadowFrame = !mainMenu && !loading && (world != nullptr || interiorCell != nullptr);
     if (runtime.haveDevice && !inactive && id && runtime.worldId == id && runtime.backend->HasPendingDataset()) {
         Progress(Phase::Upload);
@@ -2530,6 +2601,16 @@ bool CloseFrame() {
     if (!FrameOwner() || (frameDepth && --frameDepth != 0))
         return false;
     EndRibbonTrace();
+    // Use the final output so neither image fog nor host temporal filtering mixes unrelated IDs.
+    if (runtime.settings.debugMode && runtime.settings.enabled && runtime.mainPassReady && runtime.haveDevice && !runtime.stopped) {
+        auto* renderer = Renderer::GetSingleton();
+        auto* target = renderer ? reinterpret_cast<ID3D11RenderTargetView*>(
+            renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kFRAMEBUFFER].RTV) : nullptr;
+        if (target) {
+            D3D11StateGuard guard(runtime.pass);
+            if (guard) runtime.backend->OnInspect(target, runtime.frameNumber);
+        }
+    }
     ++runtime.frameNumber;
     if (!runtime.beginInstalled)
         PrepareFrame();
@@ -2588,22 +2669,19 @@ unsigned Classify(RE::BSRenderPass& pass, std::uint32_t technique, const RE::NiN
         return 0;
     if (shader == Shader::DistantTree)
         return trees;
-    if (feature == Feature::kLODObjectsHD || geometry == Geometry::kMeshLODTriShape ||
-        geometry == Geometry::kLODMultiIndexTriShape ||
-        (property && property->flags.any(Flag::kLODObjects, Flag::kHDLODObjects)))
-        return objects;
-    if (pass.geometry && (objRoot || treeRoot)) {
-        const RE::NiNode* cur = pass.geometry->parent;
-        for (unsigned depth = 0; cur && depth < 12; ++depth, cur = cur->parent) {
-            if (cur == landRoot)
-                return 0;
-            if (cur == objRoot)
-                return objects;
-            if (cur == treeRoot)
-                return trees;
-        }
+    const bool lodMaterial = feature == Feature::kLODObjectsHD || geometry == Geometry::kMeshLODTriShape ||
+                             geometry == Geometry::kLODMultiIndexTriShape ||
+                             (property && property->flags.any(Flag::kLODObjects, Flag::kHDLODObjects));
+    // The game sets the owner on the root of a reference's own model, at the same place in SE and AE. It is
+    // only compared with null here, because this can run on a worker.
+    const auto placed = [](const RE::NiAVObject& node) {
+        return REL::RelocateMember<RE::TESObjectREFR*>(&node, 0x0F8, 0x110) != nullptr;
+    };
+    switch (ClassifyLodDraw<RE::NiAVObject>(pass.geometry, lodMaterial, objRoot, treeRoot, landRoot, placed)) {
+    case LodDraw::Objects: return objects;
+    case LodDraw::Trees: return trees;
+    default: return 0;
     }
-    return 0;
 }
 thread_local Accumulator* dispatching{};
 enum class ShadowLightKind : std::uint8_t { Directional = 0, Frustum = 1, Parabolic = 2 };
@@ -2974,13 +3052,14 @@ bool CaptureBeforeImagePass(const WaterHorizonPass& pass) {
     if (pass.deferred && runtime.settings.distantRenderScale == 1.f) {
         if (auto* renderer = Renderer::GetSingleton()) {
             const auto& main = renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kMAIN];
-            if (main.SRV) {
+            auto* view = reinterpret_cast<ID3D11ShaderResourceView*>(main.SRV);
+            const auto surface = GameSurface::Inspect(pass.color.Get(), main.texture);
+            if (surface.Matches(GameSurface::Inspect(view, main.texture))) {
                 // Unbind the native RTV while reading this subresource. Restore
                 // all pipeline slots before the engine's image-space draw.
                 D3D11StateGuard guard(runtime.pass);
                 if (guard)
-                    return runtime.backend->OnCaptureBeforeFog(
-                        pass.color.Get(), reinterpret_cast<ID3D11ShaderResourceView*>(main.SRV));
+                    return runtime.backend->OnCaptureBeforeFog(pass.color.Get(), view);
             }
         }
     }
@@ -3610,6 +3689,8 @@ struct EarlyPass {
     const WorldDrawTargets* targets{};
     const ShadowCamera* camera{};
     bool drawn{};
+    // Why the installed lighting did not get our surfaces. Without the call at its end the pass is unknown.
+    LightingFallback::Reason missed{LightingFallback::Reason::Pass};
 };
 thread_local EarlyPass* earlyPass{}; // points into the current Finish stack
 using BlendedDecalsFn = void (*)(Accumulator*, std::uint32_t);
@@ -3667,12 +3748,20 @@ void ReportSession(const RE::TESWorldSpace& world) {
     }
 }
 
+// Debug views and comparisons that show their own picture, never the installed lighting.
+bool UsesOwnPicture() {
+    return (runtime.settings.debugMode && !runtime.FrameSettings().UsesLitView()) || runtime.photoMode.state.full ||
+           runtime.photoMode.state.sources || runtime.settings.ImageTrace() != ImageTraceMode::Off ||
+           runtime.settings.ribbonProbe != RibbonProbe::Off;
+}
+
 void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observed,
-              const ShadowCamera& preFinishShadow, MainStage stage = MainStage::Complete) {
+              const ShadowCamera& preFinishShadow, MainStage stage = MainStage::Complete,
+              LightingFallback::Reason missed = LightingFallback::Reason::None) {
     if (renderThread.load(std::memory_order_relaxed) != ::GetCurrentThreadId() || !runtime.haveDevice ||
         runtime.stopped || Transitioning())
         return;
-    if (reflection && (!runtime.settings.enabled || !runtime.settings.enableWaterReflections))
+    if (reflection && (!runtime.settings.enabled || !runtime.settings.enableWaterReflections || !runtime.lighting.AllowsReflection()))
         return;
     const bool observeTraversal = !reflection && (runtime.settings.traversalRun || runtime.perf.traversal.id);
     if (!runtime.settings.enabled && !observeTraversal)
@@ -3699,13 +3788,15 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
     if (reinterpret_cast<ID3D11DeviceContext*>(rd.context) != runtime.context.Get())
         return;
     SkyrimFrameSnapshot f;
-    f.settings = runtime.settings;
+    f.settings = runtime.FrameSettings();
+    f.settings.ApplyEnbAvailability(runtime.enb.frame.active);
     viewer::NativeLightingInputs nativeInputs;
     if (stage == MainStage::Surfaces) {
         if (!CaptureNativeLighting(nativeInputs, *renderer, *shadow)) {
             static bool logged{};
             if (!std::exchange(logged, true))
                 spdlog::warn("[NativeLighting] frame {} is not a recognised deferred pass", runtime.frameNumber);
+            if (earlyPass) earlyPass->missed = LightingFallback::Reason::Pass;
             return;
         }
         f.nativeLighting = &nativeInputs;
@@ -3745,39 +3836,52 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
     }
 
     using RT = RE::RENDER_TARGETS;
-    auto main = rd.renderTargets[RT::kMAIN];
+    const auto& main = rd.renderTargets[RT::kMAIN];
     f.mainRTV = reinterpret_cast<ID3D11RenderTargetView*>(main.RTV);
-    f.mainColorSRV = reinterpret_cast<ID3D11ShaderResourceView*>(main.SRV);
-    f.normalRTV = reinterpret_cast<ID3D11RenderTargetView*>(rd.renderTargets[RT::kNORMAL_TAAMASK_SSRMASK].RTV);
-    f.motionRTV = reinterpret_cast<ID3D11RenderTargetView*>(rd.renderTargets[RT::kMOTION_VECTOR].RTV);
-    auto& dss = renderer->GetDepthStencilData().depthStencils;
-    auto& depth = dss[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN];
-    f.mainDSV = reinterpret_cast<ID3D11DepthStencilView*>(depth.views[0]);
-    f.depthSRV = reinterpret_cast<ID3D11ShaderResourceView*>(depth.depthSRV);
-    if (main.texture) {
-        D3D11_TEXTURE2D_DESC desc{};
-        reinterpret_cast<ID3D11Texture2D*>(main.texture)->GetDesc(&desc);
-        f.rtWidth = desc.Width;
-        f.rtHeight = desc.Height;
-        if (runtime.settings.enabled) {
-            auto dimsMatch = [&](void* candidateRaw) -> bool {
-                if (!candidateRaw)
-                    return false;
-                D3D11_TEXTURE2D_DESC cd{};
-                reinterpret_cast<ID3D11Texture2D*>(candidateRaw)->GetDesc(&cd);
-                return cd.Width == desc.Width && cd.Height == desc.Height &&
-                       cd.SampleDesc.Count == desc.SampleDesc.Count;
+    ID3D11RenderTargetView* swapped{};
+    GameSurface surface;
+    if (!reflection) {
+        using DS = RE::RENDER_TARGETS_DEPTHSTENCIL;
+        const auto& dss = renderer->GetDepthStencilData().depthStencils;
+        const auto& depth = dss[DS::kMAIN];
+        f.mainDSV = reinterpret_cast<ID3D11DepthStencilView*>(depth.views[0]);
+        surface = GameSurface::Inspect(f.mainRTV, main.texture);
+        if (!surface.Matches(GameSurface::Inspect(f.mainDSV, depth.texture))) {
+            verifiedFog = {};
+            return;
+        }
+        f.rtWidth = surface.width;
+        f.rtHeight = surface.height;
+        const auto colorView = [&](const auto& slot) -> ID3D11RenderTargetView* {
+            if (slot.texture == main.texture) return nullptr;
+            auto* view = reinterpret_cast<ID3D11RenderTargetView*>(slot.RTV);
+            return surface.Matches(GameSurface::Inspect(view, slot.texture)) ? view : nullptr;
+        };
+        const auto& normal = rd.renderTargets[RT::kNORMAL_TAAMASK_SSRMASK];
+        const auto& alternate = rd.renderTargets[RT::kNORMAL_TAAMASK_SSRMASK_SWAP];
+        const auto& motion = rd.renderTargets[RT::kMOTION_VECTOR];
+        f.normalRTV = colorView(normal);
+        swapped = colorView(alternate);
+        if (motion.texture != normal.texture && motion.texture != alternate.texture)
+            f.motionRTV = colorView(motion);
+        f.mainColorSRV = reinterpret_cast<ID3D11ShaderResourceView*>(main.SRV);
+        f.depthSRV = reinterpret_cast<ID3D11ShaderResourceView*>(depth.depthSRV);
+        if (!surface.Matches(GameSurface::Inspect(f.mainColorSRV, main.texture))) f.mainColorSRV = nullptr;
+        if (!surface.Matches(GameSurface::Inspect(f.depthSRV, depth.texture))) f.depthSRV = nullptr;
+
+        if (f.settings.enabled && f.settings.syncMainCopies) {
+            const auto depthView = [&](const auto& slot) -> ID3D11DepthStencilView* {
+                if (slot.texture == depth.texture) return nullptr;
+                auto* view = reinterpret_cast<ID3D11DepthStencilView*>(slot.views[0]);
+                return surface.Matches(GameSurface::Inspect(view, slot.texture)) ? view : nullptr;
             };
-            auto& mainCopy = rd.renderTargets[RT::kMAIN_COPY];
-            if (mainCopy.RTV && mainCopy.RTV != main.RTV && dimsMatch(mainCopy.texture))
-                f.mainCopyRTV = reinterpret_cast<ID3D11RenderTargetView*>(mainCopy.RTV);
-            using DS = RE::RENDER_TARGETS_DEPTHSTENCIL;
-            auto& depthCopy = dss[DS::kMAIN_COPY];
-            if (depthCopy.views[0] && depthCopy.views[0] != depth.views[0] && dimsMatch(depthCopy.texture))
-                f.mainCopyDSV = reinterpret_cast<ID3D11DepthStencilView*>(depthCopy.views[0]);
-            auto& postZCopy = dss[DS::kPOST_ZPREPASS_COPY];
-            if (postZCopy.views[0] && postZCopy.views[0] != depth.views[0] && dimsMatch(postZCopy.texture))
-                f.postZCopyDSV = reinterpret_cast<ID3D11DepthStencilView*>(postZCopy.views[0]);
+            const auto& colorCopy = rd.renderTargets[RT::kMAIN_COPY];
+            f.mainCopyDSV = depthView(dss[DS::kMAIN_COPY]);
+            f.postZCopyDSV = depthView(dss[DS::kPOST_ZPREPASS_COPY]);
+            // Without the copy's depth test this would overwrite nearby objects.
+            if (f.mainCopyDSV && colorCopy.texture != normal.texture &&
+                colorCopy.texture != alternate.texture && colorCopy.texture != motion.texture)
+                f.mainCopyRTV = colorView(colorCopy);
         }
     }
     f.screenWidth = state->screenWidth;
@@ -3916,9 +4020,7 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
         // Reject auxiliary/cubemap kNormal passes (e.g. ENB dynamic cubemaps on Nolvus SE 1.5.97) so they never
         // overwrite kMAIN, thrash Hi-Z history on viewport changes, or steal streaming feedback slots.
         const bool wrongTarget = (f.passRTV && f.passRTV != f.mainRTV) || (f.passDSV && f.passDSV != f.mainDSV);
-        const bool hasBoundViewport = viewportCount > 0 && f.viewport.Width >= 1.0f && f.viewport.Height >= 1.0f;
-        const bool tinyViewport = hasBoundViewport && f.rtWidth > 0 && f.rtHeight > 0 &&
-                                  (f.viewport.Width < f.rtWidth * 0.45f || f.viewport.Height < f.rtHeight * 0.45f);
+        const bool tinyViewport = viewportCount > 0 && surface.IsSmallView(f.viewport, f.drsScaleX, f.drsScaleY);
         const float screenAspect = f.screenHeight > 0 ? static_cast<float>(f.screenWidth) / f.screenHeight : 1.0f;
         const bool cubemapProj = std::abs(f.projMat._11 - 1.0f) < 1e-3f && std::abs(f.projMat._22 - 1.0f) < 1e-3f &&
                                  std::abs(screenAspect - 1.0f) > 0.1f;
@@ -3985,7 +4087,6 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
             imageFog.curve = {f.fogPower, f.fogClamp, f.projMat._33, -f.projMat._43};
         }
     }
-    auto* swapped = reinterpret_cast<ID3D11RenderTargetView*>(rd.renderTargets[RT::kNORMAL_TAAMASK_SSRMASK_SWAP].RTV);
     if (runtime.worldPass.Rejects(observed, f, swapped)) {
         static bool logged{};
         if (!std::exchange(logged, true))
@@ -3995,12 +4096,17 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
                          f.posAdjust.x, f.posAdjust.y, f.posAdjust.z, f.projMat._11, f.projMat._22);
         return;
     }
+    if (!reflection && stage == MainStage::Complete && !runtime.lighting.AllowsBuiltIn(runtime.privateFrame || UsesOwnPicture())) {
+        // The game's own distance comes back with the next frame, because this one does not set mainPassReady.
+        runtime.lighting.Missed(f.frameNumber, missed);
+        return;
+    }
     static RE::Setting* shadowRange = FindNativeSetting("fShadowDistance:Display");
     if (shadowRange && !reflection) f.nativeShadowRange = shadowRange->GetFloat();
     std::optional<ExteriorLighting> exterior;
     if (!runtime.inInterior && f.settings.enbLighting) {
         exterior = runtime.enb.Adjust(f, !reflection);
-        if (exterior && !reflection && f.settings.enbShading) runtime.enb.Shade(f);
+        if (exterior && !reflection && f.settings.enbShading && f.depthSRV) runtime.enb.Shade(f);
         if (exterior && exterior->HasWindowLight())
             f.windowGlowScale = exterior->windowLightIntensity <= 0.f
                 ? 0.f
@@ -4010,19 +4116,19 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
         f.rtHeight) {
         // Nothing bound after the main accumulator finished (seen live under ENB + Theo's Render Pipeline): the
         // scene was rendered into the top-left DRS-scaled region of kMAIN.
-        const float sx = f.drsScaleX > 0 && f.drsScaleX <= 1 ? f.drsScaleX : 1.0f;
-        const float sy = f.drsScaleY > 0 && f.drsScaleY <= 1 ? f.drsScaleY : 1.0f;
-        f.viewport = {0, 0, std::floor(f.rtWidth * sx), std::floor(f.rtHeight * sy), 0, 1};
+        f.viewport = surface.Scaled(f.drsScaleX, f.drsScaleY);
         f.viewportSynthesized = true;
     }
     if (!reflection) {
         // The renderer has already narrowed the depth range for its decals here. Compare
         // the size only, so the surfaces get the range its own world draws used.
         if (stage == MainStage::Surfaces) f.viewport.MinDepth = 0.f, f.viewport.MaxDepth = 1.f;
+        if (!surface.Contains(f.viewport)) return;
         const bool matched = observed.Apply(f, swapped);
         if (matched && stage != MainStage::Surfaces) runtime.worldPass.Confirm(f.frameNumber);
         if (stage == MainStage::Surfaces && !matched) {
-            // A wrong range would sink distant surfaces into the ground. Draw after the pass instead.
+            // A wrong range would sink distant surfaces into the ground.
+            if (earlyPass) earlyPass->missed = LightingFallback::Reason::DepthRange;
             static bool logged{};
             if (!std::exchange(logged, true))
                 spdlog::warn("[NativeLighting] frame {} has no confirmed world depth range", f.frameNumber);
@@ -4116,6 +4222,8 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
         if (stage == MainStage::Surfaces) {
             const bool drawn = runtime.backend->IsDatasetReady() && runtime.backend->NativeLightingResolved();
             if (earlyPass) earlyPass->drawn = drawn;
+            if (drawn) runtime.lighting.Drawn(f.frameNumber);
+            else if (runtime.backend->IsDatasetReady()) runtime.lighting.NotResolved();
             static bool logged{};
             if (drawn && !std::exchange(logged, true))
                 spdlog::info("[NativeLighting] frame {} first pass lit by the installed renderer", f.frameNumber);
@@ -4133,7 +4241,7 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
         const auto traceId = traceMode == ImageTraceMode::Off ? 0u : runtime.backend->ImageTraceId();
         if ((runtime.mainPassReady || (observing && traceId)) && f.settings.repairWaterHorizon &&
             f.mainRTV && f.mainDSV && f.depthSRV && f.postZCopyDSV && f.settings.syncMainCopies &&
-            f.settings.debugMode == 0) {
+            f.settings.UsesLitView()) {
             waterHorizon.frame = f.frameNumber;
             waterHorizon.imageFog = imageFog;
             waterHorizon.compositeNormals.Reset();
@@ -4189,22 +4297,25 @@ void ShadeNativeSun(const ShadowCamera& camera, bool ground = false);
 // The game's coarse ground is only known to ignore the shadow mask without Community Shaders.
 bool shadeCoarseGround{};
 void BlendedDecals(Accumulator* self, std::uint32_t flags) {
-    if (auto* pass = earlyPass; pass && pass->owner == self && !Transitioning() && shadeCoarseGround) ShadeNativeSun(*pass->camera, true);
+    if (auto* pass = earlyPass; pass && pass->owner == self && !Transitioning() && shadeCoarseGround &&
+        renderThread.load(std::memory_order_relaxed) == ::GetCurrentThreadId()) ShadeNativeSun(*pass->camera, true);
     // Before the original call: decals then also land on the new surfaces, and the
     // renderer lights and composites them together with its own.
     if (auto* pass = earlyPass; pass && pass->owner == self && !pass->drawn &&
-        renderThread.load(std::memory_order_relaxed) == ::GetCurrentThreadId() && lateReady.load() &&
-        runtime.settings.enabled && runtime.settings.nativeLighting && !runtime.privateFrame &&
-        runtime.settings.debugMode == 0 && runtime.settings.distantRenderScale == 1.f &&
-        runtime.backend->NativeLightingLoaded() && runtime.backend->IsDatasetReady() &&
-        !runtime.photoMode.state.full && !runtime.photoMode.state.sources &&
-        runtime.settings.ImageTrace() == ImageTraceMode::Off && runtime.settings.ribbonProbe == RibbonProbe::Off)
-        Dispatch(self, false, *pass->targets, *pass->camera, MainStage::Surfaces);
+        renderThread.load(std::memory_order_relaxed) == ::GetCurrentThreadId()) {
+        pass->missed = LightingFallback::Reason::None;
+        // This also draws the first frame of a new dataset, before anything has shown that it is ready. Only the
+        // upload stays between frames.
+        if (lateReady.load() && runtime.settings.enabled && runtime.lighting.UsesHost() && !runtime.privateFrame &&
+            (runtime.backend->IsDatasetReady() || !runtime.backend->HasPendingDataset()) && !UsesOwnPicture())
+            Dispatch(self, false, *pass->targets, *pass->camera, MainStage::Surfaces);
+    }
     origBlendedDecals.load()(self, flags);
 }
 
 void InstallNativeLightingHook() {
-    if (!runtime.settings.nativeLighting && !runtime.settings.groundShadows) return;
+    const auto renderer = ::GetModuleHandleW(L"CommunityShaders.dll");
+    if (!renderer && !runtime.settings.nativeLighting && !runtime.settings.groundShadows) return;
     // The end of the game's opaque pass. To light our surfaces there, the renderer's own hook must
     // already be there: without it nothing would light what is written to its G-buffer.
     const auto site = REL::RelocationID(99938, 106583).address() + REL::Relocate(0x319, 0x308);
@@ -4216,22 +4327,22 @@ void InstallNativeLightingHook() {
         if (owner) break;
         target = safe_hook::EntryJumpTarget(target);
     }
-    const auto renderer = ::GetModuleHandleW(L"CommunityShaders.dll");
     const bool wanted = renderer ? runtime.settings.nativeLighting && owner == renderer : runtime.settings.groundShadows;
     const bool ok = wanted && safe_hook::InstallSafeCall5(site, &BlendedDecals, origBlendedDecals);
     shadeCoarseGround = ok && !renderer;
+    runtime.lighting.SetHost({renderer != nullptr, runtime.startup.environment.enb, renderer && owner == renderer, ok});
     spdlog::info("[NativeLighting] deferred pass hook installed={} rendererFound={} ownsCall={}", ok, renderer != nullptr,
                  renderer && owner == renderer);
 }
 
-std::uint64_t shadowMaskFrame = UINT64_MAX;
 // The mask only once the world draw starts. ENB rewrites all of it when the game moves on to its next
 // target. The ground when the opaque part is done, before water and our own surfaces.
 void ShadeNativeSun(const ShadowCamera& camera, bool ground) {
     if (runtime.child && runtime.childMaskChanged) return; // previous frame's map still includes newly loaded cells
     static std::array<std::uint64_t, 2> lastFrames{UINT64_MAX, UINT64_MAX};
     auto& lastFrame = lastFrames[ground];
-    if (shadowMaskFrame != runtime.frameNumber || !runtime.settings.groundShadows || !camera.valid || lastFrame == runtime.frameNumber || parentLoadPending.load() ||
+    if (!runtime.enb.frame.active || !runtime.settings.groundShadows || shadowMaskFrame != runtime.frameNumber ||
+        !camera.valid || lastFrame == runtime.frameNumber || parentLoadPending.load() ||
         runtime.privateFrame || runtime.photoMode.state.full || runtime.photoMode.state.sources || !runtime.backend->IsDatasetReady())
         return;
     if (auto* mgr = Manager::GetActiveManager(); mgr && mgr->mapMode) return;
@@ -4247,15 +4358,14 @@ void ShadeNativeSun(const ShadowCamera& camera, bool ground) {
     viewer::NativeSunView view;
     const auto& mask = renderer->GetRuntimeData().renderTargets[ground ? RE::RENDER_TARGETS::kMAIN : RE::RENDER_TARGETS::kSHADOW_MASK];
     const auto& depth = renderer->GetDepthStencilData().depthStencils[RE::RENDER_TARGETS_DEPTHSTENCIL::kMAIN];
-    if (!mask.RTV || !mask.texture || !depth.depthSRV || !depth.texture) return;
-    D3D11_TEXTURE2D_DESC m{}, d{};
-    reinterpret_cast<ID3D11Texture2D*>(mask.texture)->GetDesc(&m);
-    reinterpret_cast<ID3D11Texture2D*>(depth.texture)->GetDesc(&d);
-    if (m.Width != d.Width || m.Height != d.Height || m.SampleDesc.Count != 1 || d.SampleDesc.Count != 1) return;
+    if (reinterpret_cast<ID3D11DeviceContext*>(renderer->GetRuntimeData().context) != runtime.context.Get()) return;
     view.target = reinterpret_cast<ID3D11RenderTargetView*>(mask.RTV);
     view.depth = reinterpret_cast<ID3D11ShaderResourceView*>(depth.depthSRV);
-    view.viewport = {0.f, 0.f, m.Width * state->GetRuntimeData().dynamicResolutionWidthRatio,
-                     m.Height * state->GetRuntimeData().dynamicResolutionHeightRatio, 0.f, 1.f};
+    const auto surface = GameSurface::Inspect(view.target, mask.texture);
+    if (!surface.Matches(GameSurface::Inspect(view.depth, depth.texture))) return;
+    view.viewport = {0.f, 0.f, surface.width * state->GetRuntimeData().dynamicResolutionWidthRatio,
+                     surface.height * state->GetRuntimeData().dynamicResolutionHeightRatio, 0.f, 1.f};
+    if (!surface.Contains(view.viewport)) return;
     view.viewProj = camera.view.viewProjMat;
     view.eye = eye;
     view.nativeRange = range->GetFloat();
@@ -4316,7 +4426,7 @@ void ShadowMasks(bool a_arg) {
         !runtime.settings.enabled || !runtime.haveDevice || !runtime.context || runtime.stopped || runtime.inInterior ||
         !runtime.worldId.value_or(0) || Transitioning())
         return;
-    shadowMaskFrame = runtime.frameNumber;
+    if (runtime.enb.frame.active && runtime.settings.groundShadows) shadowMaskFrame = runtime.frameNumber;
     FadeGround();
 }
 void InstallShadowMaskHook() {
@@ -4422,7 +4532,7 @@ void Finish(Accumulator* self, std::uint32_t flags) {
     if (canDrawEarly) earlyPass = outerEarly;
     if (lateReady.load() && (isMainWorld || isReflection))
         Dispatch(self, isReflection, observation.targets, preFinishShadow,
-                 early.drawn ? MainStage::Overlays : MainStage::Complete);
+                 early.drawn ? MainStage::Overlays : MainStage::Complete, early.missed);
 }
 using ObjectBlockFn = void (*)(RE::BGSDistantObjectBlock*);
 using QueuedObjectFinishFn = void (*)(void*);
@@ -4948,7 +5058,7 @@ void InstallLateHooks() {
                 const auto* file = files[i];
                 if (!file) continue;
                 const size_t slot = light ? file->GetSmallFileCompileIndex() : file->GetCompileIndex();
-                if (slot < count) names[slot] = world::NormalizeVirtualPath(file->GetFilename());
+                if (slot < count) names[slot] = PluginName(file->GetFilename());
             }
             return names;
         };
@@ -4969,7 +5079,7 @@ void InstallLateHooks() {
                 const bool isLight = w.id >> 24 == 0xfe;
                 const auto& files = isLight ? light : full;
                 const auto slot = isLight ? (w.id >> 12) & 0xfff : w.id >> 24;
-                if (slot < files.size() && files[slot] == world::NormalizeVirtualPath(w.owner) &&
+                if (slot < files.size() && files[slot] == PluginName(w.owner) &&
                     !runtime.backend->HasWorld(w.id))
                     runtime.visitCandidates.push_back(w);
             }

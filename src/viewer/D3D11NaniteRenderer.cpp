@@ -661,6 +661,7 @@ namespace snan::viewer
         m_distantColorSrv.Reset();
         m_distantColorRtv.Reset();
         m_distantColorTex.Reset();
+        m_inspection = {};
         m_distantNormalSrv.Reset();
         m_distantNormalRtv.Reset();
         m_distantNormalTex.Reset();
@@ -784,6 +785,9 @@ namespace snan::viewer
         m_csSwPacked.Reset();
         m_nvapiProbed = m_packedRaster = false;
         for (auto& ps : m_psVisResolve) ps.Reset();
+        for (auto& row : m_psInspect) for (auto& ps : row) ps.Reset();
+        for (auto& ps : m_psInspectResolve) ps.Reset();
+        m_psWipe.Reset();
         m_softwareRaster = false;
         m_csEmitTriangles.Reset();
         m_csBucketPrefix.Reset();
@@ -794,6 +798,7 @@ namespace snan::viewer
         m_csSunArgs.Reset();
         m_vsSun.Reset();
         m_psSun.Reset();
+        m_psSunRange.Reset();
         m_csBuildArgs.Reset();
         m_csInstanceCull.Reset();
         m_csPredict.Reset();
@@ -988,6 +993,7 @@ namespace snan::viewer
         addCs(L"DistantSun.hlsl", "CSSunArgs", m_csSunArgs);
         addVs(L"DistantSun.hlsl", "VSSun", m_vsSun);
         addPs(L"DistantSun.hlsl", "PSSun", "NANITE_GBUFFER", false, "NANITE_ALPHA_TEST", true, m_psSun);
+        addPs(L"DistantSun.hlsl", "PSSunRange", "NANITE_GBUFFER", false, "NANITE_ALPHA_TEST", false, m_psSunRange);
         addPs(L"NativeSunMask.hlsl", "PSNativeSun", "NANITE_GBUFFER", false, "NANITE_ALPHA_TEST", false, m_psNativeSun);
         addPs(L"NativeSunMask.hlsl", "PSCoarseGround", "NANITE_GBUFFER", false, "NANITE_ALPHA_TEST", false, m_psCoarseGround);
         addCs(L"NaniteCullCS.hlsl", "ClusterCullCS", m_csClusterCull);
@@ -1000,6 +1006,14 @@ namespace snan::viewer
         // VisResolve includes the draw shader, including on hot reload.
         for (int i = 0; i < 3; ++i)
             addPs(L"NaniteVisResolve.hlsl", "VisResolvePS", "NANITE_GBUFFER", i != 0, "NANITE_MATERIAL", i == 2, m_psVisResolve[i]);
+        addPs(L"NaniteComposite.hlsl", "PSInspection", "INSPECTION_WIPE", true, "COMPOSITE_NORMAL", false, m_psWipe);
+        for (int material = 0; material < 2; ++material) {
+            addPs(L"NaniteVisResolve.hlsl", "VisResolvePS", "NANITE_GBUFFER", true, "NANITE_MATERIAL", material != 0,
+                  m_psInspectResolve[material], "NANITE_INSPECT");
+            for (int alpha = 0; alpha < 2; ++alpha)
+                addPs(L"NaniteDraw.hlsl", "PSMain", "NANITE_GBUFFER", true, "NANITE_ALPHA_TEST", alpha != 0,
+                      m_psInspect[material][alpha], "NANITE_INSPECT", material ? "NANITE_MATERIAL" : nullptr);
+        }
         addCs(L"HiZBuildCS.hlsl", "HiZPairCS", m_csHiZPair);
         addCs(L"HiZBuildCS.hlsl", "HiZReduceCS", m_csHiZReduce);
         addCs(L"StreamScatterCS.hlsl", "StreamScatterCS", m_csStreamScatter);
@@ -1565,6 +1579,7 @@ namespace snan::viewer
         m_distantColorSrv.Reset();
         m_distantColorRtv.Reset();
         m_distantColorTex.Reset();
+        m_inspection = {};
         m_distantNormalSrv.Reset();
         m_distantNormalRtv.Reset();
         m_distantNormalTex.Reset();
@@ -3630,8 +3645,27 @@ namespace snan::viewer
     void D3D11NaniteRenderer::DrawWindow(std::uint32_t phase, const RenderSettings& settings, const PassTargets& t,
                                         std::uint32_t drawTable)
     {
+        // Overdraw needs additive, depth-disabled draws. Replay just this window before
+        // its indirect indices are reused, then let the ordinary lit draw own depth.
+        if (t.inspect == DebugMode::Overdraw) {
+            auto count = t;
+            count.inspect = DebugMode::Lit;
+            count.gbuffer = count.material = false;
+            count.rtvs[0] = m_inspection.rtv.Get();
+            count.rtvCount = 1;
+            count.dsv = nullptr;
+            auto mode = settings;
+            mode.debugMode = DebugMode::Overdraw;
+            // Reuse the ordinary overdraw shader without adding a branch to reflection shaders.
+            auto constants = m_frame;
+            constants.debugMode = std::uint32_t(mode.debugMode);
+            UploadFrameConstants(constants);
+            DrawWindow(phase, mode, count, drawTable);
+            UploadFrameConstants(m_frame);
+        }
+        const bool inspect = t.inspect != DebugMode::Lit && t.inspect != DebugMode::Overdraw;
         const bool overdraw = settings.debugMode == DebugMode::Overdraw;
-        m_context->OMSetRenderTargets(t.rtvCount, t.rtvs, t.dsv);
+        m_context->OMSetRenderTargets(t.rtvCount + UINT(inspect), t.rtvs, t.dsv);
         m_context->RSSetViewports(1, &t.viewport);
         m_context->OMSetDepthStencilState(overdraw ? m_dsDisabled.Get() : t.depthState, 0);
         const float blendFactor[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
@@ -3689,8 +3723,9 @@ namespace snan::viewer
             }
             ID3D11SamplerState* boundSampler = !alphaPass && detailed ? detailed : m_samplerLinearWrap.Get();
             m_context->PSSetSamplers(0, 1, &boundSampler);
-            m_context->VSSetShader(lit ? m_vsLit[alphaPass].Get() : m_vsDraw[alphaPass].Get(), nullptr, 0);
+            m_context->VSSetShader(lit && !inspect ? m_vsLit[alphaPass].Get() : m_vsDraw[alphaPass].Get(), nullptr, 0);
             m_context->PSSetShader(t.photoDepthOnly ? nullptr : photo ? photo->ps[alphaPass].Get() :
+                                   inspect ? m_psInspect[t.material][alphaPass].Get() :
                                    lit && t.material ? m_native.material[alphaPass].Get() :
                                    lit ? m_psLit[alphaPass].Get() : m_psDraw[gbuffer][alphaPass].Get(), nullptr, 0);
             for (std::uint32_t b = 0; b < m_bucketCount; ++b) {
@@ -3802,11 +3837,13 @@ namespace snan::viewer
         // Both phases have finished writing depth. Only winning fragments
         // enter the material shader. SV_Depth commits them to the private D32.
         if (!m_packedRaster) RasterSoftware(1u, t, true);
-        m_context->OMSetRenderTargets(t.rtvCount, t.rtvs, t.dsv);
+        const bool inspect = t.inspect != DebugMode::Lit;
+        m_context->OMSetRenderTargets(t.rtvCount + UINT(inspect), t.rtvs, t.dsv);
         m_context->OMSetDepthStencilState(t.depthState, 0);
         m_context->RSSetState(m_rsCullNone.Get());
         m_context->VSSetShader(m_vsFullscreen.Get(), nullptr, 0);
-        m_context->PSSetShader(m_psVisResolve[t.material ? 2 : t.gbuffer ? 1 : 0].Get(), nullptr, 0);
+        m_context->PSSetShader(inspect ? m_psInspectResolve[t.material].Get() :
+                               m_psVisResolve[t.material ? 2 : t.gbuffer ? 1 : 0].Get(), nullptr, 0);
         ID3D11ShaderResourceView* geometry[] = { m_swSurvivors.srv.Get(), m_clusters.srv.Get(),
             m_vertices.srv.Get(), m_triangles.srv.Get(), m_instances.srv.Get() };
         ID3D11ShaderResourceView* visibility[] = { m_materials.srv.Get(), m_cellMask.srv.Get(),
@@ -3890,9 +3927,10 @@ namespace snan::viewer
             vp.TopLeftX == 0 && vp.TopLeftY == 0 && vp.Width == float(m_viewW) &&
             vp.Height == float(m_viewH) && vp.MinDepth == 0 && vp.MaxDepth == 1;
         useHiZ = useHiZ && privateView;
+        // Only these three inspection palettes have a visibility-buffer counterpart.
+        const auto mode = targets.inspect == DebugMode::Lit ? settings.debugMode : targets.inspect;
         m_softwareRaster = settings.softwareRaster && targets.reverseZ && privateView && !m_frame.enableClipPlane &&
-            (settings.debugMode == DebugMode::Lit || settings.debugMode == DebugMode::Raster ||
-             settings.debugMode == DebugMode::Triangles || settings.debugMode == DebugMode::ClusterId) &&
+            (mode == DebugMode::Lit || mode == DebugMode::Raster || mode == DebugMode::Triangles || mode == DebugMode::ClusterId) &&
             !(targets.composite && targets.composite->fullGeometry) && m_sceneCommitted && m_instanceCount && EnsureSoftwareRaster(settings.forceSm5Raster);
         // With no history, initialize the first cull from this frame's
         // validated native depth and the cleared private DSV. prevViewProj
@@ -3902,6 +3940,10 @@ namespace snan::viewer
         if (originals) useHiZ = false; // each batch contributes to the same untouched private depth
         const bool sceneSeed = useHiZ && !m_prevHiZValid && targets.sceneDepth;
         auto cullSettings = settings;
+        // The live palette has its own constant. Only unique corners require a
+        // different index stream, and both use the lit foliage cut of Triangles.
+        if (targets.inspect == DebugMode::Wireframe || targets.inspect == DebugMode::Triangles)
+            cullSettings.debugMode = DebugMode::Triangles;
         if (originals) cullSettings.enableBackfaceCone = false;
         const bool refreshSun = PrepareDistantSun(targets.composite);
         FinalizeFrameConstants(cullSettings, targets.reverseZ, useHiZ, sceneSeed);
@@ -4180,6 +4222,13 @@ namespace snan::viewer
     {
         if (m_prewarm.active && !p.isWaterReflection)
             ResetPrewarm();
+        if (p.inspectAtPresent && !p.isWaterReflection && p.debugMode != DebugMode::Lit && !p.fullGeometry) {
+            // Keep all decisions about lighting, shadows, streaming and handoff on
+            // the lit path. Only index emission and geometry outputs need the mode.
+            auto lit = p;
+            lit.debugMode = DebugMode::Lit;
+            return RenderExternalView(lit, false, p.debugSplit < 1.f ? p.debugMode : DebugMode::Lit);
+        }
         return RenderExternalView(p, false);
     }
 
@@ -4220,10 +4269,25 @@ namespace snan::viewer
         return true;
     }
 
-    bool D3D11NaniteRenderer::RenderExternalView(const ExternalRenderParams& p, bool prewarm)
+    D3D11_VIEWPORT WholePixelViewport(D3D11_VIEWPORT viewport) noexcept
     {
+        for (float* v : {&viewport.TopLeftX, &viewport.TopLeftY, &viewport.Width, &viewport.Height})
+            if (const float whole = std::round(*v); std::abs(*v - whole) < 1.0f / 512.0f) *v = whole;
+        return viewport;
+    }
+
+    bool D3D11NaniteRenderer::RenderExternalView(const ExternalRenderParams& p, bool prewarm, DebugMode inspect)
+    {
+        if (const auto whole = WholePixelViewport(p.viewport); std::memcmp(&whole, &p.viewport, sizeof(whole)) != 0) {
+            auto exact = p;
+            exact.viewport = whole;
+            return RenderExternalView(exact, prewarm, inspect);
+        }
         m_nativeTiesActive = false;
-        if (!p.isWaterReflection) m_native.resolved = false;
+        if (!p.isWaterReflection) {
+            m_native.resolved = false;
+            if (m_inspection.rtv && inspect == DebugMode::Lit) m_inspection = {};
+        }
         if (!m_device || !m_external) {
             return false;
         }
@@ -4418,6 +4482,13 @@ namespace snan::viewer
         }
         t.gbuffer = true;
         t.reverseZ = true;
+        if (inspect != DebugMode::Lit && PrepareInspection(p, vpRel)) {
+            t.inspect = inspect;
+            m_frame.inspectionMode = std::uint32_t(inspect);
+            m_inspection.constants.screenShade.w = inspect == DebugMode::Overdraw ? 1.f : 0.f;
+            // Land and grass bind just the original MRTs.
+            t.rtvs[t.rtvCount] = m_inspection.rtv.Get();
+        }
         const bool grass = GrassActive(settings);
         if (grass) {
             UpdateGrassWindow(p.cameraWorldPos);
@@ -4434,10 +4505,91 @@ namespace snan::viewer
         ExecutePasses(settings, t, settings.enableHiZ, true, grass && !prewarm && (!t.material || nativeGrass));
         if (t.material) {
             m_native.frame = m_frame;
+            m_native.viewport = p.viewport;
             m_native.viewW = m_viewW;
             m_native.viewH = m_viewH;
             m_native.grass = grass && !nativeGrass;
         }
+        return true;
+    }
+
+    bool D3D11NaniteRenderer::PrepareInspection(const ExternalRenderParams& p, const XMFLOAT4X4& projection)
+    {
+        auto& image = m_inspection;
+        image.ready = image.owned = false;
+        if (!m_bsNearFog || !p.skyrimDepthSRV) return false;
+        if (!image.rtv) {
+            // Keep the exact reverse-Z value alongside the palette, so later grass
+            // and terrain draws can occlude it without extra shader permutations.
+            CD3D11_TEXTURE2D_DESC desc(DXGI_FORMAT_R32G32B32A32_FLOAT, m_width, m_height, 1, 1,
+                                      D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE);
+            ComPtr<ID3D11Texture2D> texture;
+            if (FAILED(m_device->CreateTexture2D(&desc, nullptr, &texture)) ||
+                FAILED(m_device->CreateShaderResourceView(texture.Get(), nullptr, &image.srv)) ||
+                FAILED(m_device->CreateRenderTargetView(texture.Get(), nullptr, &image.rtv))) {
+                image = {};
+                return false;
+            }
+        }
+        const float clear[4]{};
+        m_context->ClearRenderTargetView(image.rtv.Get(), clear);
+        auto& c = image.constants;
+        XMStoreFloat4x4(&c.invViewProjRel, XMMatrixInverse(nullptr, XMLoadFloat4x4(&projection)));
+        c.skyViewProjRel = p.viewProj;
+        c.viewportOrigin[0] = p.viewport.TopLeftX;
+        c.viewportOrigin[1] = p.viewport.TopLeftY;
+        c.viewportSize[0] = p.viewport.Width;
+        c.viewportSize[1] = p.viewport.Height;
+        c.sourceScale[0] = float(m_viewW) / p.viewport.Width;
+        c.sourceScale[1] = float(m_viewH) / p.viewport.Height;
+        constexpr float margin = 1.f / 4194304.f;
+        c.minDepth = p.ReversedSceneDepth() ? margin : 0.f;
+        c.maxDepth = p.ReversedSceneDepth() ? 1.f : 1.f - margin;
+        c.screenShade = {p.debugSplit, p.debugSplitFeatherPx, 0.f, 0.f};
+        image.frame = p.mainFrameNumber;
+        image.scene = p.skyrimDepthSRV;
+        image.ready = true;
+        return true;
+    }
+
+    bool D3D11NaniteRenderer::DrawInspection(ID3D11RenderTargetView* target, std::uint64_t frame)
+    {
+        auto& image = m_inspection;
+        if (!target || !image.ready || image.frame != frame) return false;
+        image.ready = false;
+        auto scene = std::move(image.scene);
+        ComPtr<ID3D11Resource> resource;
+        ComPtr<ID3D11Texture2D> output;
+        target->GetResource(&resource);
+        if (FAILED(resource.As(&output))) return false;
+        D3D11_TEXTURE2D_DESC d{};
+        output->GetDesc(&d);
+        const D3D11_VIEWPORT viewport{0, 0, float(d.Width), float(d.Height), 0, 1};
+        auto& c = image.constants;
+        c.screenShade.x *= viewport.Width;
+        c.screenShade.z = image.owned ? 1.f : 0.f;
+        c.screenSun = {1.f / viewport.Width, 1.f / viewport.Height, 0.f, 0.f};
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(m_context->Map(m_compositeCb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return false;
+        std::memcpy(mapped.pData, &c, sizeof(c));
+        m_context->Unmap(m_compositeCb.Get(), 0);
+        m_context->OMSetRenderTargets(1, &target, nullptr);
+        m_context->OMSetDepthStencilState(m_dsDisabled.Get(), 0);
+        m_context->OMSetBlendState(m_bsNearFog.Get(), nullptr, 0xFFFFFFFFu);
+        m_context->RSSetViewports(1, &viewport);
+        m_context->RSSetState(m_rsCullNone.Get());
+        m_context->IASetInputLayout(nullptr);
+        m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        m_context->VSSetShader(m_vsFullscreen.Get(), nullptr, 0);
+        m_context->PSSetShader(m_psWipe.Get(), nullptr, 0);
+        m_context->PSSetConstantBuffers(0, 1, m_compositeCb.GetAddressOf());
+        ID3D11ShaderResourceView* views[]{image.srv.Get(), nullptr, m_depthSrv.Get(),
+                                          image.owned ? m_ownedSrv.Get() : nullptr, scene.Get()};
+        m_context->PSSetShaderResources(0, 5, views);
+        m_context->Draw(3, 0);
+        ID3D11ShaderResourceView* none[5]{};
+        m_context->PSSetShaderResources(0, 5, none);
+        m_context->OMSetRenderTargets(0, nullptr, nullptr);
         return true;
     }
 
@@ -4757,6 +4909,10 @@ namespace snan::viewer
             rtvs[count++] = p.motionRTV;
         }
         const bool owned = constantsReady && PrepareOwnership(p);
+        if (m_inspection.ready && !m_native.overlays && owned) {
+            m_inspection.owned = true;
+            m_inspection.scene.Reset(); // ownership already includes the native tie decision
+        }
         m_fogBackdropReady = owned && p.blendNearFog && CaptureFogBackdrop(p);
         if (owned)
             rtvs[count++] = m_ownedRtv.Get();
@@ -6951,6 +7107,14 @@ namespace snan::viewer
         m_grassSummary.maxDistance = m_grass.maxDistance;
     }
 
+    void D3D11NaniteRenderer::SetGrassBrightness(float scale) noexcept
+    {
+        if (!(scale >= 0.25f && scale <= 2.f)) scale = 1.f;
+        // Reused sections contain lit pixels. Refresh them together on the first frame of each change.
+        if (scale != m_grassBrightness) m_reuseStale = true;
+        m_grassBrightness = scale;
+    }
+
     bool D3D11NaniteRenderer::GrassActive(const RenderSettings& settings) const noexcept
     {
         return m_grass.loaded && m_grass.enabled && settings.enableGrass && settings.debugMode != DebugMode::Overdraw &&
@@ -7307,6 +7471,7 @@ namespace snan::viewer
         if (!cellMask) return;
         GrassConstants gc{};
         gc.mipBiasRow = m_native.mipBiasRow;
+        gc.brightnessScale = m_grassBrightness;
         gc.maxDistance = gs.maxDistance;
         gc.fadeStart = gs.maxDistance * 0.7f;
         // An explicit split must exclude every loaded cell, even beyond a calibrated fill distance.

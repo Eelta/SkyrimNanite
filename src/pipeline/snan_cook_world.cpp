@@ -1,3 +1,4 @@
+#include "autocook/AutoCook.h"
 #include "pipeline/DistantTextureAtlas.h"
 #include "pipeline/WorldCooker.h"
 #include "pipeline/WorldFxExtractor.h"
@@ -210,7 +211,7 @@ bool roomy()
 int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err, bool seasonal);
 void addSeason(const fs::path &world, const fs::path &work, const std::string &season, std::ostream &log);
 } // namespace
-int main(int argc, char **argv)
+int wmain(int argc, wchar_t **argv)
 try
 {
     const WholeLines lines[]{{std::cout, 0}, {std::cerr, 1}, {std::clog, 2}};
@@ -220,7 +221,7 @@ try
            terrainShadows, stockObjects, nativeCity, groundNoise, onlyDarkNoise, showProgress, grassLod, atlasOpts] = settings;
     for (int i = 1; i < argc; ++i)
     {
-        std::string key = argv[i];
+        const auto key = autocook::Utf8(argv[i]);
         if (key == "--help")
         {
             usage();
@@ -254,20 +255,20 @@ try
         }
         if (++i == argc)
             throw std::invalid_argument("Missing value for " + key);
-        std::string value = argv[i];
+        const auto value = autocook::Utf8(argv[i]);
         if (key == "--swld")
-            swld = value;
+            swld = argv[i];
         else if (key == "--world")
             worldSpec = value;
         else if (key == "--data")
-            data = value;
-        else if (key == "--mo2-dir") mo2.directory = value;
-        else if (key == "--check-profile") checkProfile = value;
-        else if (key == "--mo2-profile") mo2.profile = value;
-        else if (key == "--stock-data") mo2.stockData = value;
-        else if (key == "--game-data") mo2.gameData = value;
-        else if (key == "--plugin-lists") mo2.pluginLists = value;
-        else if (key == "--grass-dir") grassDir = value;
+            data = argv[i];
+        else if (key == "--mo2-dir") mo2.directory = argv[i];
+        else if (key == "--check-profile") checkProfile = argv[i];
+        else if (key == "--mo2-profile") mo2.profile = argv[i];
+        else if (key == "--stock-data") mo2.stockData = argv[i];
+        else if (key == "--game-data") mo2.gameData = argv[i];
+        else if (key == "--plugin-lists") mo2.pluginLists = argv[i];
+        else if (key == "--grass-dir") grassDir = argv[i];
         else if (key == "--grass-worldspace") grassWorld = value;
         else if (key == "--grass-season")
         {
@@ -292,11 +293,11 @@ try
             if (grassOpts.thinningStride > 16) throw std::invalid_argument("--grass-stride must be 1..16");
         }
         else if (key == "--extra-data")
-            extra = value;
+            extra = argv[i];
         else if (key == "--out")
-            out = value;
+            out = argv[i];
         else if (key == "--reuse-cache")
-            opts.reuseDirectory = value;
+            opts.reuseDirectory = argv[i];
         else if (key == "--threads")
             opts.threads = atlasOpts.threads = positive(value);
         else if (key == "--atlas-size")
@@ -491,7 +492,7 @@ void addSeason(const fs::path &world, const fs::path &work, const std::string &s
         "city-buildings.txt", "diffuse.satl", "normal.satl", "meshes"};
     std::vector<fs::path> extra;
     for (const auto &e : fs::directory_iterator(work))
-        if (!names.contains(e.path().filename().string())) extra.push_back(e.path());
+        if (!names.contains(autocook::Utf8(e.path().filename()))) extra.push_back(e.path());
     size_t added = 0;
     for (const auto &e : fs::directory_iterator(work / "meshes"))
     {
@@ -689,6 +690,20 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
             log << "Scanned " << world.instances.size() << " " << label << " placements and "
                       << plans.size() << " city candidates, " << world.stats.editorMarkers << " editor markers omitted in "
                       << world.stats.parseMs / 1000. << " s\n";
+            if (!world.stats.unresolvedParents.empty()) {
+                log << "[ParentCoverage] Warning: unresolved enable-parent links in " << label << ". ";
+                if (parents.parents.empty())
+                    log << "No world.spar controls available. Linked placements require a catalog for live replacement.\n";
+                else
+                    log << "Affected placements will be omitted from distant LOD. "
+                           "The rest of the worldspace builds and renders normally.\n";
+                for (const auto& p : world.stats.unresolvedParents)
+                    log << std::format("[ParentCoverage] parent={:08X} owner=\"{}\" winner=\"{}\" refs={} "
+                                       "first REFR={:08X} flags={:02X} reason={}\n",
+                                       p.parentFormId, p.ownerPlugin.empty() ? "<unknown>" : p.ownerPlugin,
+                                       p.winningPlugin.empty() ? "<unknown>" : p.winningPlugin, p.count,
+                                       p.firstChildFormId, p.flags, p.reason);
+            }
         }
     }
     else {
@@ -1018,6 +1033,8 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
         atlas = BakeDistantTextureAtlas(profileMode ? meshes : textures, ordered, options, &fallback,
                                             profileMode ? &reuse : nullptr, profileMode ? &dependencies : nullptr);
         ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        if (diffuse && opts.package && atlas.paths.size() < 2)
+            throw std::runtime_error("[Error] diffuse.satl has only the white fallback. Check the texture archives and loose files before rebuilding.");
         if (!direct) atlas.Save(out / name);
         if (!seasonal) publishAlias(out / name, out / alias);
         if (!seasonal) shared.parts.Done(diffuse ? Milestones::Colors : Milestones::Normals);

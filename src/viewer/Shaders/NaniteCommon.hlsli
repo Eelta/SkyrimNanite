@@ -293,7 +293,14 @@ cbuffer NaniteFrameCB : register(b0)
     uint   HasDistantSun;
     float4 FrameSun[4];           // DistantSunCB for the surfaces. In slot 4 they had no effect under ENB.
     float  DissolveWeight;        // of the objects in the third instance bit plane (option 128)
-    float3 FramePad;
+#if NANITE_INSPECT
+    uint   InspectionMode;        // live overlay only, never changes the lit DAG cut
+#else
+    float  FramePad0;
+#endif
+    float  FrameSunBlend;         // from the previous sun map to this one, 1 = only this one
+    float  FramePad1;
+    float4 FrameSunPrevious[4];
 };
 
 // Render distance follows the camera in world space. No dependency on

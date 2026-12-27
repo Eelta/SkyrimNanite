@@ -255,10 +255,12 @@ class Window {
             KillTimer(window_, 1);
             if (result->code == Failed) {
                 const TASKDIALOG_BUTTON buttons[]{{IDOK, L"Start Skyrim"}, {Change, L"Show the log"}};
+                std::error_code ec;
+                const auto count = fs::is_regular_file(setup_.request.log, ec) ? 2u : 1u;
                 const auto text = wide(result->message) + L".\n\nSkyrim starts with its usual distance. SkyrimNanite tries again " +
                                   (result->temporary ? L"at the next launch."
-                                                     : L"after you change your mods, or when you choose Rebuild in its in-game menu.");
-                if (ask(L"The distance could not be built", text, buttons, IDOK) == Change)
+                                                     : L"after an update, a change to your mods, or a manual rebuild.");
+                if (ask(L"The distance could not be built", text, {buttons, count}, IDOK) == Change)
                     ShellExecuteW(nullptr, L"open", setup_.request.log.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             }
             return leave(result->code);
@@ -359,7 +361,12 @@ public:
         skip_ = child(L"BUTTON", L"Skip for this launch", WS_TABSTOP, 396, 212, 160, 30, Skip);
         showPlace();
         ShowWindow(window_, SW_SHOWNORMAL);
-        SetForegroundWindow(window_);
+        UpdateWindow(window_);
+        if (!SetForegroundWindow(window_)) {
+            // Respect foreground locking. Make the progress window easy to find on the taskbar.
+            FLASHWINFO flash{sizeof(flash), window_, FLASHW_TRAY | FLASHW_TIMERNOFG, 3, 0};
+            FlashWindowEx(&flash);
+        }
         startWork();
         MSG message{};
         while (GetMessageW(&message, nullptr, 0, 0) > 0)

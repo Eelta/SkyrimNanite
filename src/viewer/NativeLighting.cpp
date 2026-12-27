@@ -112,6 +112,9 @@ namespace snan::viewer
             }
             feature("", "SNAN_COLOR_MANAGEMENT", "Common/ColorManagement.hlsli");
             feature("", "SNAN_PREEXPOSURE", "Common/PreExposure.hlsli");
+            // The same user settings that the installed Lighting.hlsl applies to the game's own distant objects.
+            if (layout.contains("float LODObjectBrightness;") && layout.contains("float LODObjectGamma;"))
+                feature("LODBlending", "SNAN_LOD_OBJECT", "Features/LODBlending.ini");
             if (layout.contains("SSGISettings ssgiSettings"))
                 macros.push_back({"SNAN_SSGI", "1"});
             if (const auto frame = ReadFile(host / "Common/FrameBuffer.hlsli");
@@ -119,9 +122,23 @@ namespace snan::viewer
                 macros.push_back({"SNAN_EYE_ARRAY", "1"});
             macros.push_back({});
             ComPtr<ID3DBlob> code, errors;
-            if (FAILED(D3DCompile(source->data(), source->size(), "CommunityLighting.hlsl", macros.data(), &includes,
-                    "Resolve", "ps_5_0", D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors)))
-                return fail(errors ? static_cast<const char*>(errors->GetBufferPointer()) : "Community lighting compile failed");
+            auto compile = [&] {
+                code.Reset();
+                errors.Reset();
+                return D3DCompile(source->data(), source->size(), "CommunityLighting.hlsl", macros.data(), &includes,
+                    "Resolve", "ps_5_0", D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors);
+            };
+            if (FAILED(compile())) {
+                const std::string firstError = errors ? static_cast<const char*>(errors->GetBufferPointer())
+                                                      : "Community lighting compile failed";
+                const auto physSky = std::find_if(macros.begin(), macros.end(), [](const D3D_SHADER_MACRO& m) {
+                    return m.Name && std::string_view(m.Name) == "PHYSICAL_SKY";
+                });
+                if (physSky == macros.end()) return fail(firstError);
+                macros.erase(physSky);
+                if (FAILED(compile())) return fail(firstError);
+                if (error) *error = "PhysicalSky skipped after shader compile error: " + firstError;
+            }
 
             // Locate MipBias in the installed b5. Its row differs across CS releases.
             ComPtr<ID3D11ShaderReflection> reflection;
@@ -172,6 +189,7 @@ namespace snan::viewer
     bool D3D11NaniteRenderer::LoadNativeLighting(const std::filesystem::path& directory,
                                                  const std::filesystem::path& hostShaders, std::string* outError)
     {
+        if (outError) outError->clear();
         auto fail = [&](std::string why) {
             if (outError) *outError = std::move(why);
             return false;
@@ -278,6 +296,7 @@ namespace snan::viewer
         c.sunDirection = m_frame.sunDir;
         c.sunColor = p.sunColor;
         c.emissionScale = c.specularScale = 1.f;
+        c.grassBrightnessScale = m_grassBrightness;
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (FAILED(m_context->Map(m_native.constants.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return;
         std::memcpy(mapped.pData, &c, sizeof(c));
@@ -372,9 +391,16 @@ namespace snan::viewer
         m_context->CSSetShader(nullptr, nullptr, 0);
     }
 
-    bool D3D11NaniteRenderer::RenderOverlays(const ExternalRenderParams& p)
+    bool D3D11NaniteRenderer::RenderOverlays(const ExternalRenderParams& later)
     {
-        if (!std::exchange(m_native.resolved, false) || !p.mainRTV || !p.skyrimDSV) return false;
+        if (!std::exchange(m_native.resolved, false) || !later.mainRTV || !later.skyrimDSV) return false;
+        // This stage can find no viewport bound and work one out from the render scale instead. The depth it tests
+        // against comes from the native pass, and one row of difference would stretch grass and effects against it.
+        auto p = later;
+        p.viewport.TopLeftX = m_native.viewport.TopLeftX;
+        p.viewport.TopLeftY = m_native.viewport.TopLeftY;
+        p.viewport.Width = m_native.viewport.Width;
+        p.viewport.Height = m_native.viewport.Height;
         // Reflections reuse the frame constants, so restore the ones this depth buffer was drawn with.
         m_frame = m_native.frame;
         m_viewW = m_native.viewW;

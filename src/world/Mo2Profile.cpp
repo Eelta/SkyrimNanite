@@ -32,6 +32,25 @@ std::vector<std::string> lines(const fs::path& p) {
 fs::path utf8Path(std::string_view name) {
     return std::u8string(reinterpret_cast<const char8_t*>(name.data()), name.size());
 }
+bool ascii(std::string_view name) {
+    return std::ranges::all_of(name, [](unsigned char c) { return c < 128; });
+}
+UINT legacyCodePage() {
+    // The cooker and builder opt into UTF-8 in their manifests. In those processes
+    // CP_ACP may itself be UTF-8 even though the mod manager wrote system ANSI.
+    if (const UINT acp = GetACP(); acp != CP_UTF8) return acp;
+    wchar_t number[8]{};
+    if (GetLocaleInfoW(LOCALE_SYSTEM_DEFAULT, LOCALE_IDEFAULTANSICODEPAGE, number, 8))
+        if (const auto page = _wtoi(number); page > 0) return UINT(page);
+    return CP_UTF8;
+}
+std::wstring decode(std::string_view bytes, UINT page) {
+    if (bytes.size() > INT_MAX) return {};
+    std::wstring text(bytes.size(), L'\0');
+    const int size = MultiByteToWideChar(page, MB_ERR_INVALID_CHARS, bytes.data(), int(bytes.size()), text.data(), int(text.size()));
+    text.resize(size);
+    return text;
+}
 fs::path stockPath(const Mo2Options& o) {
     if (!o.stockData.empty()) return o.stockData;
     auto stock = o.directory / "Stock Game" / "Data";
@@ -142,6 +161,10 @@ std::vector<std::string> selectFiles(Mo2Profile& result, const Mo2Options& o, co
                                      const std::vector<fs::path>& roots,
                                      const std::unordered_map<std::string, fs::path>& files) {
     const bool plain = !o.gameData.empty();
+    PluginNames pluginNames;
+    for (const auto& [key, path] : files)
+        if (!key.contains('\\') && (key.ends_with(".esm") || key.ends_with(".esp") || key.ends_with(".esl")))
+            pluginNames.Add(key);
     std::unordered_set<std::string> active;
     std::vector<std::string> fallback;
     for (auto name : {"skyrim.esm", "update.esm", "dawnguard.esm", "hearthfires.esm", "dragonborn.esm"}) {
@@ -153,14 +176,14 @@ std::vector<std::string> selectFiles(Mo2Profile& result, const Mo2Options& o, co
     auto order = fs::exists(orderFile) ? lines(orderFile) : std::vector<std::string>{};
     if (plain) order.insert(order.begin(), fallback.begin(), fallback.end());
     for (auto& line : order) {
-        line = NormalizeVirtualPath(line);
+        line = pluginNames.Match(line);
         if (plain && !files.contains(line)) continue;
         if ((line.starts_with("cc") && (line.ends_with(".esm") || line.ends_with(".esl"))) ||
             line == "_resourcepack.esl") active.insert(line);
     }
     for (const auto& line : lines(profile / "plugins.txt")) {
         if (!line.starts_with('*')) continue;
-        auto name = NormalizeVirtualPath(line.substr(1));
+        auto name = pluginNames.Match(std::string_view(line).substr(1));
         if (name.contains('\\') || !(name.ends_with(".esm") || name.ends_with(".esp") || name.ends_with(".esl"))) {
             if (o.lenient) { result.skipped.push_back("Invalid active plugin: " + line); continue; }
             throw std::runtime_error("Invalid active plugin: " + line);
@@ -178,6 +201,8 @@ std::vector<std::string> selectFiles(Mo2Profile& result, const Mo2Options& o, co
         if (!active.erase(name)) continue;
         auto it = files.find(name);
         if (it == files.end()) {
+            // No file means no runtime slot. A present file with a missing master
+            // is different: the scanner keeps its slot and omits only its records.
             if (o.lenient) { result.skipped.push_back("Missing active plugin: " + name); continue; }
             throw std::runtime_error("Missing active plugin: " + name);
         }
@@ -219,6 +244,26 @@ std::vector<std::string> selectFiles(Mo2Profile& result, const Mo2Options& o, co
     for (const auto& name : o.moreSeasons) result.moreSeasons.push_back(findSeason(name, skse, files));
     return mounted;
 }
+}
+
+bool PluginNames::Less::operator()(const std::wstring& a, const std::wstring& b) const {
+    return CompareStringOrdinal(a.data(), int(a.size()), b.data(), int(b.size()), TRUE) == CSTR_LESS_THAN;
+}
+void PluginNames::Add(const std::string& name) {
+    if (!ascii(name)) nonAscii_.emplace(utf8Path(name).wstring(), name);
+}
+std::string PluginNames::Match(std::string_view bytes) const {
+    if (ascii(bytes)) return NormalizeVirtualPath(bytes);
+    // Decode before normalizing: even a backslash can be part of a multibyte character.
+    const auto utf8 = decode(bytes, CP_UTF8);
+    if (!utf8.empty())
+        if (const auto it = nonAscii_.find(utf8); it != nonAscii_.end()) return it->second;
+    static const UINT page = legacyCodePage();
+    const auto ansi = decode(bytes, page);
+    if (!ansi.empty())
+        if (const auto it = nonAscii_.find(ansi); it != nonAscii_.end()) return it->second;
+    const auto text = fs::path(utf8.empty() ? ansi : utf8).u8string();
+    return NormalizeVirtualPath({reinterpret_cast<const char*>(text.data()), text.size()});
 }
 
 Mo2Profile MountMo2Profile(VirtualFileSystem& vfs, const Mo2Options& o, const std::function<void(const Mo2Profile&)>& ready) {

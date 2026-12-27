@@ -9,6 +9,7 @@
 //   NANITE_GBUFFER    = 1 -> SV_Target0 lit HDR color + SV_Target1 world normal (distant composite path)
 //   NANITE_ALPHA_TEST = 1 -> alpha-tested buckets only (keeps early-Z for every opaque bucket)
 //   NANITE_LIT_MAIN  = 1 -> unclipped lit pass, omit debug payload and user clip distance
+//   NANITE_INSPECT   = 1 -> extra palette and depth target for the live comparison wipe
 //   NANITE_MATERIAL  = 1 -> with NANITE_LIT_MAIN: authored surface data only, lit later by the installed renderer
 
 #include "NaniteCommon.hlsli"
@@ -436,11 +437,17 @@ struct PSOut
     float4 emission : SV_Target2;
     float4 vertex   : SV_Target3; // vertex tint, gloss
     float2 specular : SV_Target4; // colour scale, shininess
+#if NANITE_INSPECT
+    float4 inspection : SV_Target5;
+#endif
 };
 #else
 struct PSOut
 {
     float4 color  : SV_Target0;
+#if NANITE_INSPECT
+    float4 inspection : SV_Target2;
+#endif
 #if NANITE_GBUFFER
     float4 normal : SV_Target1;   // world-space normal * 0.5 + 0.5 (R10G10B10A2_UNORM)
 #endif
@@ -544,6 +551,21 @@ float4 ReadSurface(uint slice, float2 uv, float2 dx, float2 dy, SamplerState sta
         texel = DiffuseAtlas.SampleGrad(state, float3(uv, slice), dx, dy);
     return texel;
 }
+
+#if NANITE_INSPECT
+// Both rasterizers identify a triangle by instance, cluster and local primitive.
+// The optional extra target never enters the forward lighting or native material buffers.
+float3 GeometryColor(uint mode, uint3 ids, float3 n, bool software)
+{
+    const float ndl = dot(n, SunDir);
+    if (mode == DEBUG_TRIANGLES)
+        return TriangleColor(ids, ndl);
+    if (mode == DEBUG_CLUSTER_ID)
+        return HashColor(ids.y * 2654435761u + ids.x) * (0.55f + 0.45f * saturate(ndl));
+    const float3 path = software ? float3(1.f, 0.42f, 0.035f) : float3(0.06f, 0.32f, 0.82f);
+    return path * (0.65f + 0.35f * saturate(ndl));
+}
+#endif
 
 #ifdef NANITE_RESOLVE
 PSOut ShadeVisible(VSOut input, bool frontFace, VSOut neighborX, VSOut neighborY, float2 stepXY, uint3 visibleIds)
@@ -728,6 +750,23 @@ PSOut PSMain(VSOut input, bool frontFace : SV_IsFrontFace)
     }
 #endif
 
+#if NANITE_INSPECT
+#ifdef NANITE_RESOLVE
+    const float3 inspection = GeometryColor(InspectionMode, visibleIds, n, true);
+#else
+    float3 inspection = GeometryColor(InspectionMode, input.ids.xyz, n, false);
+    if (InspectionMode == DEBUG_NORMALS)
+        inspection = n * 0.5f + 0.5f;
+    if (InspectionMode == DEBUG_LOD_LEVEL)
+        inspection = Turbo(float(input.ids.w & 255u) / 10.f) * (0.6f + 0.4f * saturate(dot(n, SunDir)));
+    if (InspectionMode == DEBUG_WIREFRAME)
+    {
+        const float3 a = smoothstep(0.f, fwidth(input.bary) * 1.25f, input.bary);
+        inspection = lerp(float3(0.05f, 0.9f, 0.35f), albedo.rgb * 0.6f, min(a.x, min(a.y, a.z)));
+    }
+#endif
+#endif
+
 #if NANITE_MATERIAL
     float2 spec = 0.0f;
 #if !NANITE_ALPHA_TEST
@@ -743,11 +782,14 @@ PSOut PSMain(VSOut input, bool frontFace : SV_IsFrontFace)
     material.emission = float4(windowEmission, 0.0f);
     material.vertex = float4(saturate(input.albedo.rgb), gloss);
     material.specular = float2(spec.x / max(gloss, 1e-4f), spec.y);
+#if NANITE_INSPECT
+    material.inspection = float4(inspection, input.position.z);
+#endif
     return material;
 #else
-#if NANITE_LIT_MAIN
+#if NANITE_LIT_MAIN || NANITE_INSPECT
     float3 color = ShadeLit(albedo.rgb, n, input.worldPos, input.canopy.x, input.canopy.y, treeLeaf, windowEmission, highlight);
-#ifdef NANITE_RESOLVE
+#if defined(NANITE_RESOLVE) && !NANITE_INSPECT
     if (DebugMode == DEBUG_TRIANGLES)
         color = TriangleColor(visibleIds, dot(n, SunDir));
     else if (DebugMode == DEBUG_CLUSTER_ID)
@@ -792,6 +834,9 @@ PSOut PSMain(VSOut input, bool frontFace : SV_IsFrontFace)
     }
 #endif
     PSOut o;
+#if NANITE_INSPECT
+    o.inspection = float4(inspection, input.position.z);
+#endif
     // Interpolation can leave a constant just below 1, and zero marks grass.
     o.color = float4(color, 1.0f);
     [branch] if (input.canopy.z < 0.999f) o.color.a = max(input.canopy.z, 1.0f / 512.0f);

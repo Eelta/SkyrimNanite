@@ -215,11 +215,12 @@ Selection discover(const BakeRequest& request, Worker& worker) {
     std::vector<std::string> warnings;
     try {
         world::MountMo2Profile(files, options, [&](const world::Mo2Profile& profile) {
+            for (const auto& skipped : profile.skipped) worker.Log("[Warning] " + skipped);
             worlds = world::EnumerateWorldspaces(profile.plugins, profile.omittedRecords, &warnings);
             throw Enumerated{};
         });
     } catch (const Enumerated&) {}
-    for (const auto& warning : warnings) worker.Log("Warning: skipped " + warning);
+    for (const auto& warning : warnings) worker.Log("[Warning] Skipped " + warning);
     return SelectWorlds(request.plan, worlds, LoadVisits(request.previous));
 }
 } // namespace

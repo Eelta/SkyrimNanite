@@ -1,5 +1,6 @@
 #include "viewer/SceneBuilder.h"
 
+#include "autocook/AutoCook.h"
 #include "core/Quantization.h"
 #include "pipeline/DistantTextureAtlas.h"
 #include "pipeline/GrassLod.h"
@@ -1665,10 +1666,10 @@ namespace snan::viewer
             std::string err;
             if (LoadSnanFile(f, a, &err)) {
                 outAssets.push_back(std::move(a));
-                outNames.push_back(f.filename().string());
+                outNames.push_back(autocook::Utf8(f.filename()));
                 any = true;
             } else {
-                report += f.string() + ": " + err + "\n";
+                report += autocook::Utf8(f) + ": " + err + "\n";
             }
         }
         if (outReport) {
@@ -2302,7 +2303,7 @@ namespace snan::viewer
     {
         auto fail = [&](const std::string& msg) {
             if (outError) {
-                *outError = path.string() + ": " + msg;
+                *outError = autocook::Utf8(path) + ": " + msg;
             }
             return false;
         };
@@ -2676,14 +2677,19 @@ namespace snan::viewer
             const auto materialFile = swldPath.parent_path() / "world.smtl";
             if (swldPath.filename() == "world.swld" && std::filesystem::exists(materialFile))
                 landscape = pipeline::LoadLandscapeTextures(materialFile, swld, manifest, &snowColor);
+        } catch (const std::exception& e) {
+            return fail(std::string("Failed to load world cache: ") + e.what());
+        }
+        try {
             if (!atlasPath.empty()) {
                 atlas = pipeline::SnanTextureAtlas::Load(atlasPath);
             }
             if (options.runtimeWorldspace && (atlas.kind != pipeline::AtlasKind::Diffuse || atlas.paths.size() < 2)) {
-                return fail("Runtime cache requires a diffuse atlas with at least one texture.");
+                return fail("Invalid diffuse atlas " + autocook::Utf8(atlasPath.filename()) +
+                            ": expected diffuse data with at least one non-fallback texture.");
             }
         } catch (const std::exception& e) {
-            return fail(std::string("Failed to load world cache: ") + e.what());
+            return fail("Cannot read diffuse atlas " + autocook::Utf8(atlasPath.filename()) + ": " + e.what());
         }
         if (manifest.meshes.size() != swld.meshes.size()) {
             return fail("Manifest mesh count (" + std::to_string(manifest.meshes.size()) + ") does not match the SWLD (" +
@@ -2692,11 +2698,11 @@ namespace snan::viewer
 
         Scene s;
         if (swld.worldspaceFormId == 0x3cu) {
-            s.name = "Real Tamriel (" + swldPath.filename().string() + ")";
+            s.name = "Real Tamriel (" + autocook::Utf8(swldPath.filename()) + ")";
         } else {
             char buf[32];
             std::snprintf(buf, sizeof(buf), "World 0x%08X", swld.worldspaceFormId);
-            s.name = std::string(buf) + " (" + swldPath.filename().string() + ")";
+            s.name = std::string(buf) + " (" + autocook::Utf8(swldPath.filename()) + ")";
         }
         const auto parentPath = swldPath.parent_path() / "world.spar";
         try {
@@ -2752,7 +2758,8 @@ namespace snan::viewer
             const std::size_t slash = lower.find_last_of('\\');
             const std::string file = slash == std::string::npos ? lower : lower.substr(slash + 1);
             // windowglow: emissive night-time window cards (e.g. wrlodwindowglow01.nif), additive decals only.
-            if (file.find("marker") != std::string::npos || file.find("windowglow") != std::string::npos ||
+            if (world::IsAmbientFlightMesh(lower) ||
+                file.find("marker") != std::string::npos || file.find("windowglow") != std::string::npos ||
                 lower.find("\\markers\\") != std::string::npos ||
                 lower.find("\\effects\\") != std::string::npos || lower.starts_with("effects\\") ||
                 lower == "meshes\\nat\\mist.nif" || (lower.starts_with("meshes\\sky\\") && file.contains("cloud"))) {
@@ -3071,7 +3078,7 @@ namespace snan::viewer
                 ? EncodeSnowProjection(swld.snowLod, info.strength < 0.5f, noiseSlice, info.maxAngle)
                 : EncodeSnowMaterial(swld.snowMaterials[i], noiseSlice, info.maxAngle));
         }
-        const world::WorldInstance* firstUnresolved = nullptr;
+        std::map<std::uint32_t, UnresolvedParentSummary> unresolved;
         s.instances.reserve(swld.instances.size() + swld.cityHouses.size() + (s.parents ? s.parents->questTrees.size() : 0));
         for (const auto& wi : swld.instances) {
             if (wi.meshIndex < meshCount && excluded[wi.meshIndex]) {
@@ -3101,11 +3108,13 @@ namespace snan::viewer
                 if (s.parents) {
                     const auto bit = ParentCondition(*s.parents, wi.enableParentFormId, wi.enableParentFlags);
                     if (!bit || (options.replayLegacyParentFlags && wi.enableParentFlags > 1)) {
-                        if (!firstUnresolved) firstUnresolved = &wi;
+                        auto& summary = unresolved[wi.enableParentFormId];
+                        if (!summary.count)
+                            summary = {wi.enableParentFormId, wi.formId, 0, wi.enableParentFlags};
+                        ++summary.count;
                         ++s.unresolvedParents;
+                        // Omit the entire placement, including any animated submeshes.
                         if (options.requireParentCoverage) continue;
-                        // Archived offline captures can opt to reproduce the
-                        // earlier unconditional fallback for unsupported links.
                     } else {
                         inst.condition = *bit;
                     }
@@ -3157,15 +3166,8 @@ namespace snan::viewer
                 ++whiterunCount;
             }
         }
-        // Native LOD is suppressed by category. A partially covered scene
-        // cannot safely hand a single missing instance back to the engine.
-        if (firstUnresolved && options.requireParentCoverage) {
-            return fail(std::format("Incomplete enable-parent coverage: {} of {} links unresolved "
-                                    "(first REFR {:08X}, parent {:08X}, flags {:02X}). "
-                                    "Keeping native LOD. Rebuild the cache and check unsupported links.",
-                                    s.unresolvedParents, s.conditionalInstances, firstUnresolved->formId,
-                                    firstUnresolved->enableParentFormId, firstUnresolved->enableParentFlags));
-        }
+        s.unresolvedParentDetails.reserve(unresolved.size());
+        for (const auto& [id, summary] : unresolved) s.unresolvedParentDetails.push_back(summary);
         // SWLD v4 owns independent WhiterunWorld houses in a separate table.
         // A native Tamriel placement may never opt out of its cell via flags,
         // mesh name or FormID. Its instance and the shared asset are untouched.
@@ -3231,7 +3233,7 @@ namespace snan::viewer
             s.instances.push_back(inst);
         }
         if (options.runtimeWorldspace && !s.texturedMaterials)
-            return fail("No world materials resolve in the diffuse atlas.");
+            return fail("No world materials resolve in the diffuse atlas " + autocook::Utf8(atlasPath.filename()) + ".");
         if (s.instances.empty()) {
             return fail("No renderable placements: every referenced mesh failed to load.");
         }

@@ -882,11 +882,16 @@ def inspect_parent_coverage(links, controls):
         inverted += flags & 1
         pop_in += bool(flags & 2)
         hidden += controls[parent] ^ (flags & 1)
+    coverage = dict(placements=len(links) - unresolved, controls=len(used), inverted=inverted,
+                    pop_in=pop_in, initially_hidden=hidden)
     if unresolved:
-        raise ValueError(f"Incomplete world.spar coverage for {unresolved} of {len(links)} linked placements. "
-                         "Check the winning XESP and its chain of persistent controls, then rebuild. "
-                         "--allow-partial only accepts missing geometry.\n" + "\n".join(examples.values()))
-    return dict(placements=len(links), controls=len(used), inverted=inverted, pop_in=pop_in, initially_hidden=hidden)
+        message = (f"Incomplete world.spar coverage for {unresolved} of {len(links)} linked placements. "
+                   "Check the winning XESP and its chain of persistent controls.\n" + "\n".join(examples.values()))
+        if not controls:  # A valid SPAR always contains at least one control.
+            raise ValueError("Missing world.spar. " + message)
+        coverage["omitted"] = unresolved
+        print("Warning: affected placements will be omitted from distant LOD. " + message)
+    return coverage
 
 
 def inspect_parents(cache, *, args=None, parent_links=()):

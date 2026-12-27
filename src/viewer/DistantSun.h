@@ -62,9 +62,15 @@ namespace snan::viewer
             return kept;
         }
 
+        // A turn of the sun moves every shadow edge at once. Go from the last map to the new one over this time,
+        // about how long the sun takes to turn far enough for the next at the usual timescale of 20.
+        static constexpr float fadeSeconds = 1.25f;
+        // Cosine of 2 degrees. After a wait or a jump in time the new light applies at once.
+        static constexpr float fadeTurn = 0.99939f;
+
         struct Projection {
             DirectX::XMFLOAT4 x, y, z; // world -> D3D clip, w = 1
-            DirectX::XMFLOAT4 scale;   // x,y,z radius scales, texture dimension
+            DirectX::XMFLOAT4 scale;   // radius scale across, which of the two maps, radius scale in depth, texture dimension
         };
         static_assert(sizeof(Projection) == 64);
         struct Constants {
@@ -77,12 +83,16 @@ namespace snan::viewer
                             const DirectX::XMFLOAT3& sun, const Projection* cached) noexcept;
         bool Allocate(ID3D11Device* device) noexcept;
 
-        Microsoft::WRL::ComPtr<ID3D11DepthStencilView> dsv;
-        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
+        Microsoft::WRL::ComPtr<ID3D11DepthStencilView> dsv[2], rangeDsv[2]; // the map and the depth range of its blocks
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> mapSrv[2];         // the map alone, to work out the range
+        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;               // everything
         Microsoft::WRL::ComPtr<ID3D11Buffer> cb;
         Microsoft::WRL::ComPtr<ID3D11Buffer> counters;
         Microsoft::WRL::ComPtr<ID3D11RasterizerState> raster;
-        Projection projection{};
+        Projection projection{}, previous{};
+        static constexpr double never = -1.0e9;
+        double turned = never; // when the current map began to replace the previous one
+        float blend = 1.0f;    // from the previous map to the current one
         bool hasProjection{}, valid{}, failed{}; // Caster changes invalidate depth only.
         enum class Casters : std::uint8_t { Distant, Overlap, All, Parent } casters{};
         std::uint64_t refreshes{};

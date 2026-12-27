@@ -22,6 +22,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -38,6 +39,93 @@ struct ProfileSources;
 }
 
 namespace snan::skse {
+// Main composite and ground-shadow draws borrow the game's current mip-zero
+// surfaces. During a renderer transition the texture and view can change apart.
+struct GameSurface {
+    UINT width{}, height{};
+    static GameSurface Inspect(ID3D11RenderTargetView* view, const void* texture);
+    static GameSurface Inspect(ID3D11DepthStencilView* view, const void* texture);
+    static GameSurface Inspect(ID3D11ShaderResourceView* view, const void* texture);
+    bool Matches(GameSurface other) const noexcept {
+        return width && height && width == other.width && height == other.height;
+    }
+    bool Contains(const D3D11_VIEWPORT& viewport) const noexcept;
+    // The part that is drawn at this render scale. An upscaler sets the scale to whole pixels divided by the
+    // size, and as a float the product can end just below them.
+    D3D11_VIEWPORT Scaled(float scaleX, float scaleY) const noexcept {
+        return {0.f, 0.f, std::floor(width * RenderScale(scaleX) + 1.f / 512.f),
+                std::floor(height * RenderScale(scaleY) + 1.f / 512.f), 0.f, 1.f};
+    }
+    // Cubemap faces and other small helper views, not a world that is drawn at a low render scale.
+    bool IsSmallView(const D3D11_VIEWPORT& v, float scaleX, float scaleY) const noexcept {
+        return v.Width >= 1.f && v.Height >= 1.f && width && height &&
+               (v.Width < width * RenderScale(scaleX) * .45f || v.Height < height * RenderScale(scaleY) * .45f);
+    }
+
+  private:
+    static float RenderScale(float scale) noexcept { return scale > 0.f && scale <= 1.f ? scale : 1.f; }
+};
+
+// The name of a loaded plugin as the cache stores it. The game keeps the bytes of its load order, which are
+// UTF-8 or the system's code page. The cache was built from the UTF-8 names of the files.
+std::string PluginName(std::string_view name);
+
+// Community Shaders lights a G-buffer in its own colour space, where the built-in lighting comes out white.
+// Without the installed lighting the distance therefore stays with the game. Game thread only.
+class LightingFallback {
+  public:
+    enum class Reason : std::uint8_t { None, WithEnb, Setting, Unavailable, NoHook, RenderScale, Unresolved, Pass, DepthRange };
+    struct Host {
+        bool loaded{};   // CommunityShaders.dll is in the game
+        bool enb{};
+        bool ownsPass{}; // and has replaced the end of the opaque pass
+        bool hooked{};   // with this plugin in front of it
+    };
+    static constexpr unsigned maxMissed = 120;   // Menus and loading screens can miss some frames in a row.
+    static constexpr unsigned maxUnresolved = 3; // These frames did show the built-in lighting.
+
+    void SetHost(Host host) { host_ = host; }
+    // It steps back for ENB by itself. The picture is ENB's then, and the built-in lighting fits it.
+    bool CommunityShaders() const { return host_.loaded && (host_.ownsPass || !host_.enb); }
+    // Before each frame. Everything that is known without looking at the frame's own passes.
+    void Update(const Config& settings, bool lightingLoaded);
+    // Shaders were reloaded, so surfaces that failed before may work now.
+    void Retry() { unresolved_ = missed_ = 0; }
+
+    // The installed lighting cannot draw at all.
+    Reason Fixed() const { return fixed_; }
+    // Also covers a pass that stays unknown. Drawing goes on trying and ends that by itself.
+    Reason Current() const { return fixed_ != Reason::None ? fixed_ : missed_ >= maxMissed ? missedReason_ : Reason::None; }
+    // Shaders and hook are set up once, with the game. No later setting makes up for them.
+    bool UntilRestart() const { return fixed_ != Reason::None && !(lightingLoaded_ && host_.hooked); }
+    // The installed lighting gets our surfaces.
+    bool UsesHost() const { return CommunityShaders() && fixed_ == Reason::None; }
+    // ownPicture: a debug view or a comparison that never uses the installed lighting, or an offscreen draw.
+    bool AllowsBuiltIn(bool ownPicture) const {
+        return !CommunityShaders() || (ownPicture && UsesHost());
+    }
+    bool AllowsReflection() const { return Current() == Reason::None; }
+    // Whether the game's own distant objects and trees stay hidden in the next frame.
+    bool HidesVanilla(bool eligible, bool drewMain, bool resumed, bool ready, bool forced) const {
+        return eligible && Current() == Reason::None && (((drewMain || resumed) && ready) || forced);
+    }
+
+    void Drawn(std::uint64_t frame);
+    void Missed(std::uint64_t frame, Reason reason);
+    void NotResolved() { ++unresolved_; }
+    // Once for each reason.
+    Reason TakeReport();
+    static std::string Describe(Reason reason, std::string_view error = {});
+
+  private:
+    Host host_;
+    bool lightingLoaded_{};
+    Reason fixed_{}, missedReason_{};
+    unsigned missed_{}, unresolved_{};
+    std::uint32_t reported_{};
+    std::optional<std::uint64_t> drawnFrame_, missedFrame_;
+};
+
 class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
   public:
     explicit NaniteRuntimeBackend(std::filesystem::path dataDir, std::filesystem::path captureDir = {});
@@ -63,8 +151,13 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
     void OnRenderDistantWorld(const SkyrimFrameSnapshot& frame) override;
     bool NativeLightingLoaded() const override { return renderer_.NativeLightingLoaded(); }
     bool NativeLightingResolved() const override { return renderer_.NativeLightingResolved(); }
+    // Why the installed lighting could not be loaded.
+    const std::string& NativeLightingError() const { return nativeLightingError_; }
     const char* RasterMode() const override { return renderer_.ActiveRasterMode(); }
     void OnRenderOverlays(const SkyrimFrameSnapshot& frame) override;
+    void OnInspect(ID3D11RenderTargetView* target, std::uint64_t frame) override {
+        if (IsDatasetReady()) renderer_.DrawInspection(target, frame);
+    }
     std::uint32_t ImageTraceId() const override { return imageTraceId_; }
     bool OnCaptureBeforeFog(ID3D11RenderTargetView* color, ID3D11ShaderResourceView* deferredColor) override;
     bool OnRepairWaterHorizon(ID3D11RenderTargetView* color, ID3D11DepthStencilView* depth,
@@ -202,6 +295,7 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
     std::shared_ptr<const viewer::PhotoCatalog> sourceCatalog_;
     viewer::ShadowCascadeBatcher shadowBatcher_;
     std::unordered_map<std::string, std::uint32_t> atlasSlices_;
+    std::string nativeLightingError_;
     bool initialized_{};
     bool shadowInitialized_{};
     bool resumedReady_{};

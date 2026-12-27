@@ -25,6 +25,7 @@
 #include <cmath>
 #include <cstdio>
 #include <exception>
+#include <format>
 #include <fstream>
 #include <limits>
 #include <memory>
@@ -2181,20 +2182,9 @@ TEST_CASE("Full geometry accumulates original clusters, honors both masks and re
     if (flags) CHECK(r.DrainDebugMessages().empty());
 }
 
-TEST_CASE("Reused grass matches a full draw of a still view and follows visible changes at once", "[gpu][external][grass][reuse]")
+static void AddGrassAndRocks(D3D11NaniteRenderer& r)
 {
-    ComPtr<ID3D11Device> device;
-    ComPtr<ID3D11DeviceContext> context;
-    UINT flags = D3D11_CREATE_DEVICE_DEBUG;
-    if (FAILED(CreateStandaloneDevice(flags, &device, &context))) SKIP("No D3D11 adapter");
-    constexpr UINT w = 961, h = 301;
-    RendererConfig cfg;
-    cfg.width = w;
-    cfg.height = h;
-    cfg.reuseGrass = true;
-    D3D11NaniteRenderer r;
     std::string err;
-    REQUIRE(r.InitializeExternal(device.Get(), context.Get(), cfg, StandaloneShaders(SNAN_SHADER_DIR), &err));
     const auto scene = BuildSingleHeroFlyInScene();
     const auto& rock = scene.assets.front();
     const auto& s = rock.boundingSphere;
@@ -2243,6 +2233,23 @@ TEST_CASE("Reused grass matches a full draw of a still view and follows visible 
     const std::uint32_t untextured = 0;
     REQUIRE(r.UploadGrassCache(std::move(grass), {&untextured, 1}, &err));
     r.SetDistantGrass(true, 12000.f);
+}
+
+TEST_CASE("Reused grass matches a full draw of a still view and follows visible changes at once", "[gpu][external][grass][reuse]")
+{
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    UINT flags = D3D11_CREATE_DEVICE_DEBUG;
+    if (FAILED(CreateStandaloneDevice(flags, &device, &context))) SKIP("No D3D11 adapter");
+    constexpr UINT w = 961, h = 301;
+    RendererConfig cfg;
+    cfg.width = w;
+    cfg.height = h;
+    cfg.reuseGrass = true;
+    D3D11NaniteRenderer r;
+    std::string err;
+    REQUIRE(r.InitializeExternal(device.Get(), context.Get(), cfg, StandaloneShaders(SNAN_SHADER_DIR), &err));
+    AddGrassAndRocks(r);
     const auto color = MakeColorTarget(device.Get(), w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
     const auto normals = MakeColorTarget(device.Get(), w, h, DXGI_FORMAT_R8G8B8A8_UNORM);
     const auto depth = MakeDepthTarget(device.Get(), w, h);
@@ -3501,6 +3508,111 @@ TEST_CASE("Hybrid D32 coverage, HW cutouts and phase-two software disocclusion",
     CheckNoDebugMessages(*renderer, debug);
 }
 
+TEST_CASE("Live inspection preserves lit pixels and blends only visible meshlets", "[stage1][gpu][inspection]")
+{
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
+    UINT flags = D3D11_CREATE_DEVICE_DEBUG;
+    REQUIRE(SUCCEEDED(CreateStandaloneDevice(flags, &dev, &ctx)));
+    constexpr UINT w = 480, h = 270;
+    auto hdr = MakeColorTarget(dev.Get(), w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    auto target = MakeColorTarget(dev.Get(), w, h, DXGI_FORMAT_R8G8B8A8_UNORM);
+    auto depth = MakeDepthTarget(dev.Get(), w, h);
+    auto post = MakeDepthTarget(dev.Get(), w, h);
+    D3D11NaniteRenderer r;
+    RendererConfig cfg;
+    cfg.width = w;
+    cfg.height = h;
+    std::string err;
+    REQUIRE(r.InitializeExternal(dev.Get(), ctx.Get(), cfg, StandaloneShaders(SNAN_SHADER_DIR), &err));
+    Scene scene;
+    for (float half : {48.f, 250.f}) {
+        auto& asset = scene.assets.emplace_back();
+        asset.materials.emplace_back();
+        AddRefinementQuad(asset, 0, 0, half, half * 1.42f, -1, FLT_MAX);
+        for (auto& vertex : asset.vertices) vertex.octNormal = EncodeOctahedralSnorm16(0.f, -1.f, 0.f);
+    }
+    scene.instances.push_back(PlaceInstance(0, 0, 0, 0, 0, 1));
+    scene.instances.push_back(PlaceInstance(1, 0, 500, 0, 0, 1));
+    REQUIRE(UploadScene(r, scene, &err));
+    ExternalRenderParams p;
+    p.rtWidth = w;
+    p.rtHeight = h;
+    p.viewport = {0, 0, float(w), float(h), 0, 1};
+    p.cameraWorldPos = p.posAdjust = p.prevPosAdjust = {0, -1000, 0};
+    const auto view = XMMatrixLookToRH(XMVectorZero(), XMVectorSet(0,1,0,0), XMVectorSet(0,0,1,0));
+    const auto proj = XMMatrixPerspectiveFovRH(XM_PI / 3.f, float(w) / h, 10.f, 100000.f);
+    p.view = Store(view);
+    p.viewProj = p.viewProjUnjittered = p.prevViewProj = p.prevViewProjUnjittered = Store(view * proj);
+    p.projY = XMVectorGetY(proj.r[1]);
+    p.zNear = 10;
+    p.zFar = 100000;
+    p.skyAmbient = p.groundAmbient = {.1f, .15f, .2f};
+    p.mainRTV = hdr.rtv.Get();
+    p.skyrimDSV = depth.dsv.Get();
+    p.skyrimDepthSRV = depth.srv.Get();
+    p.enableHiZ = false;
+    p.inspectAtPresent = true;
+    std::vector<std::uint32_t> reference;
+    auto render = [&](DebugMode mode, float split, float width) {
+        p.debugMode = mode;
+        p.debugSplit = split;
+        p.debugSplitFeatherPx = width;
+        ++p.mainFrameNumber;
+        const float zero[4]{};
+        ctx->ClearState();
+        ctx->ClearRenderTargetView(hdr.rtv.Get(), zero);
+        for (auto* z : {depth.dsv.Get(), post.dsv.Get()})
+            ctx->ClearDepthStencilView(z, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.f, 0);
+        REQUIRE(r.RenderIntoExternalTargets(p));
+        const auto sceneColor = ReadTexels32(dev.Get(), ctx.Get(), hdr.tex.Get());
+        if (mode == DebugMode::Lit) reference = sceneColor;
+        else CHECK(std::ranges::equal(sceneColor, reference));
+        // Simulate grading into a different framebuffer. Neither sky nor lit
+        // samples may be overwritten with the ungraded intermediate color.
+        const float graded[4]{.07f, .13f, .19f, .35f};
+        ctx->ClearRenderTargetView(target.rtv.Get(), graded);
+        CHECK_FALSE(r.DrawInspection(target.rtv.Get(), p.mainFrameNumber - 1));
+        const bool shown = r.DrawInspection(target.rtv.Get(), p.mainFrameNumber);
+        REQUIRE(shown == (mode != DebugMode::Lit && split < 1.f));
+        CHECK_FALSE(r.DrawInspection(target.rtv.Get(), p.mainFrameNumber));
+        return ReadTexels32(dev.Get(), ctx.Get(), target.tex.Get());
+    };
+    const auto center = w * (h / 2) + w / 2;
+    for (bool software : {false, true}) {
+        CAPTURE(software);
+        p.softwareRaster = software;
+        p.repairWaterHorizon = software;
+        p.postZCopyDSV = software ? post.dsv.Get() : nullptr;
+        const auto lit = render(DebugMode::Lit, 0, 0);
+        const auto full = render(DebugMode::Triangles, 0, 80);
+        if (software) CHECK(r.ReadbackLastFrameStats().raw[kStatSoftwareTriangles] > 0);
+        REQUIRE(full[center] != lit[center]);
+        CHECK(full[0] == lit[0]);
+        const auto allLit = render(DebugMode::Triangles, 1.f, 80);
+        CHECK(std::ranges::equal(allLit, lit));
+        const auto hard = render(DebugMode::Triangles, .5f, 0);
+        CHECK(hard[w / 2 - 1] != lit[w / 2 - 1]);
+        CHECK(hard[w / 2] != lit[w / 2]);
+        CHECK(hard[w / 2 + 1] == lit[w / 2 + 1]);
+        CHECK(hard[center - 2] == lit[center - 2]);
+        CHECK(hard[center + 2] == full[center + 2]);
+        const auto fade = render(DebugMode::Triangles, .5f, 32);
+        CHECK(fade[center - 17] == lit[center - 17]);
+        CHECK(fade[center + 17] == full[center + 17]);
+        CHECK(fade[center] != lit[center]);
+        CHECK(fade[center] != full[center]);
+        CHECK((fade[center] >> 24) == (lit[center] >> 24));
+        for (unsigned i = 1; i <= 6; ++i) {
+            CAPTURE(i);
+            const auto other = render(DebugMode(i), .5f, 0);
+            CHECK(other[center - 4] == lit[center - 4]);
+            CHECK(other[center + 4] != lit[center + 4]);
+        }
+    }
+    CheckNoDebugMessages(r, flags != 0);
+}
+
 TEST_CASE("Perspective gradients select the same atlas mip on a tilted quad", "[stage1][gpu][sw-raster][materials]")
 {
     auto r = MakeRenderer(321, 189);
@@ -4700,6 +4812,7 @@ TEST_CASE("Stage2e: GPU distant grass culls active cells and max distance, alpha
     {
         GrassFrameStats stats;
         std::size_t green = 0, greenDepthOk = 0, otherChanged = 0;
+        double greenSum = 0;
         std::uint32_t draws = 0;
     };
     auto render = [&](const std::vector<std::uint32_t>& mask, ID3D11Texture2D* seed = nullptr) {
@@ -4726,6 +4839,7 @@ TEST_CASE("Stage2e: GPU distant grass culls active cells and max distance, alpha
             }
             if (cg > 0.05f && cg > cr * 2.0f && cg > cb * 2.0f) {
                 ++run.green;
+                run.greenSum += cg;
                 const float d = static_cast<float>(depthPx[i] & 0x00FFFFFFu) / 16777215.0f;
                 run.greenDepthOk += (d > 0.0f && d < 1.0f) ? 1u : 0u;
             } else {
@@ -5146,6 +5260,11 @@ TEST_CASE("Stage2e: GPU distant grass culls active cells and max distance, alpha
         CHECK(solid.green > 0);
         CHECK(solid.greenDepthOk == solid.green);
         CHECK(!solid.stats.Overflow());
+        r.SetGrassBrightness(1.5f);
+        const auto brighter = render(activeMask);
+        CHECK(brighter.green == solid.green);
+        CHECK(std::abs(brighter.greenSum - 1.5 * solid.greenSum) < .002 * solid.greenSum);
+        r.SetGrassBrightness(1.f);
         checkGrassFog();
         const auto solidTilted = oblique();
         CHECK(solidTilted.green > 0u);
@@ -6888,6 +7007,465 @@ TEST_CASE("Native detail selects one DAG level by camera distance at a fixed pro
 #include "ShadowOverlapTests.inl"
 #include "CompactWorkTests.inl"
 #include "ReverseSceneDepthTests.inl"
+#include "TestHostShaders.inl"
+
+TEST_CASE("Grass brightness and the host's LOD sliders each scale only their own surfaces in HDR", "[gpu][external][grass][brightness]")
+{
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    UINT flags = D3D11_CREATE_DEVICE_DEBUG;
+    if (FAILED(CreateStandaloneDevice(flags, &device, &context))) SKIP("No D3D11 adapter");
+    constexpr UINT w = 961, h = 301; // wide enough for the renderer to reuse distant grass
+    RendererConfig cfg;
+    cfg.width = w;
+    cfg.height = h;
+    cfg.reuseGrass = true;
+    D3D11NaniteRenderer r;
+    std::string error;
+    REQUIRE(r.InitializeExternal(device.Get(), context.Get(), cfg, StandaloneShaders(SNAN_SHADER_DIR), &error));
+    AddGrassAndRocks(r);
+    const auto color = MakeColorTarget(device.Get(), w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    const auto depth = MakeDepthTarget(device.Get(), w, h);
+    ExternalRenderParams p;
+    p.rtWidth = w;
+    p.rtHeight = h;
+    p.viewport = {0, 0, float(w), float(h), 0, 1};
+    const auto view = XMMatrixLookToRH(XMVectorZero(), XMVectorSet(0,1,0,0), XMVectorSet(0,0,1,0));
+    const auto proj = XMMatrixPerspectiveFovRH(.5f, float(w) / h, 15.f, 353840.f);
+    p.view = Store(view);
+    p.viewProj = p.viewProjUnjittered = p.prevViewProj = p.prevViewProjUnjittered = Store(view * proj);
+    p.projY = XMVectorGetY(proj.r[1]);
+    p.mainRTV = color.rtv.Get();
+    p.skyrimDSV = depth.dsv.Get();
+    p.sunColor = {};
+    p.skyAmbient = p.groundAmbient = {.6f, .6f, .6f};
+    p.reuseGrass = true;
+
+    // Run the real material pass and CommunityLighting resolve with deterministic host lighting.
+    // A white sheet already fills the private UNORM albedo, so scaling it there would fail at 1.5x.
+    TempDir host("snan_brightness");
+    const auto common = host.path / "Common";
+    WriteTestHostShaders(common);
+    NativeLightingInputs native;
+    native.targets[0] = color.rtv.Get();
+    const float shared[37 * 4]{};
+    const D3D11_BUFFER_DESC desc{sizeof(shared), D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    const D3D11_SUBRESOURCE_DATA data{shared, 0, 0};
+    REQUIRE(SUCCEEDED(device->CreateBuffer(&desc, &data, &native.constants[5])));
+
+    struct Picture { std::vector<std::uint32_t> color, depth; };
+    const auto draw = [&] {
+        const float clear[4]{};
+        context->ClearRenderTargetView(color.rtv.Get(), clear);
+        context->ClearDepthStencilView(depth.dsv.Get(), D3D11_CLEAR_DEPTH, 1.f, 0);
+        ++p.mainFrameNumber;
+        REQUIRE(r.RenderIntoExternalTargets(p));
+        REQUIRE(r.NativeLightingResolved() == bool(p.nativeLighting));
+        return Picture{ReadTexels32(device.Get(), context.Get(), color.tex.Get()),
+                       ReadTexels32(device.Get(), context.Get(), depth.tex.Get())};
+    };
+    for (const auto mode : {"forward", "legacy", "linear"}) {
+        CAPTURE(mode);
+        if (std::string_view(mode) != "forward") {
+            if (std::string_view(mode) == "linear") std::ofstream(common / "ColorManagement.hlsli") << '\n';
+            const bool loaded = r.LoadNativeLighting(std::filesystem::path(PROJECT_ROOT) / "src/viewer", host.path, &error);
+            INFO(error);
+            REQUIRE(loaded);
+            p.nativeLighting = &native;
+        }
+        p.enableGrass = false;
+        const auto rocks = draw();
+        p.enableGrass = true;
+        const auto baseline = draw();
+        if (!p.nativeLighting) REQUIRE(r.ReuseCounts().first > 0);
+        for (const float scale : {.5f, 1.5f, 1.f}) {
+            CAPTURE(scale);
+            r.SetGrassBrightness(scale);
+            const auto changed = draw();
+            REQUIRE(changed.depth == baseline.depth);
+            if (scale == 1.f) CHECK(changed.color == baseline.color);
+            std::size_t grassPixels{}, rockPixels{}, errors{};
+            for (std::size_t i = 0; i < baseline.depth.size(); ++i) {
+                if (baseline.depth[i] == rocks.depth[i]) {
+                    if ((rocks.depth[i] & 0xffffffu) != 0xffffffu) ++rockPixels;
+                    errors += changed.color[i*2] != baseline.color[i*2] || changed.color[i*2+1] != baseline.color[i*2+1];
+                    continue;
+                }
+                ++grassPixels;
+                // White grass in uniform ambient light. Forward has a 1.35 ambient factor.
+                const float expected = p.nativeLighting ? .8f : .6f * 1.35f;
+                for (int channel = 0; channel < 3; ++channel)
+                    errors += !(std::abs(HalfAt(changed.color, i, channel) - scale * expected) < .002f);
+            }
+            CHECK(grassPixels > 100);
+            CHECK(rockPixels > 100);
+            CHECK(errors == 0);
+        }
+    }
+
+    // White surfaces come out of the host's colour conversion at one half here, so a gamma shows.
+    std::ifstream original(common / "SharedData.hlsli");
+    std::string shaders{std::istreambuf_iterator<char>(original), {}};
+    original.close();
+    for (const std::string name : {"Diffuse", "Albedo"}) {
+        const auto at = shaders.find("float3 " + name + "(float3 v) { return v; }");
+        REQUIRE(at != shaders.npos);
+        shaders.replace(at, name.size() + 31, "float3 " + name + "(float3 v) { return v * .5; }");
+    }
+    std::ofstream(common / "SharedData.hlsli") << shaders;
+    const auto feature = host.path / "Features/LODBlending.ini";
+    std::filesystem::create_directory(feature.parent_path());
+    const auto reload = [&](bool installed) {
+        std::filesystem::remove(feature);
+        if (installed) std::ofstream(feature) << '\n';
+        const bool loaded = r.LoadNativeLighting(std::filesystem::path(PROJECT_ROOT) / "src/viewer", host.path, &error);
+        INFO(error);
+        REQUIRE(loaded);
+    };
+    const auto set = [&](float brightness, float gamma) {
+        float values[37 * 4]{};
+        values[5] = brightness;
+        values[9] = gamma;
+        const D3D11_SUBRESOURCE_DATA changed{values, 0, 0};
+        REQUIRE(SUCCEEDED(device->CreateBuffer(&desc, &changed, native.constants[5].ReleaseAndGetAddressOf())));
+    };
+    for (const bool linear : {false, true}) {
+        CAPTURE(linear);
+        std::filesystem::remove(common / "ColorManagement.hlsli");
+        if (linear) std::ofstream(common / "ColorManagement.hlsli") << '\n';
+        reload(false);
+        set(.25f, 3.f);
+        p.enableGrass = false;
+        const auto rocks = draw();
+        p.enableGrass = true;
+        const auto baseline = draw(); // a host without the feature leaves its values alone
+        reload(true);
+        for (const auto [brightness, gamma] : {std::pair{1.f, 1.f}, {.5f, 1.f}, {1.5f, 1.f}, {1.f, 2.f}, {1.5f, 2.f}}) {
+            CAPTURE(brightness, gamma);
+            set(brightness, gamma);
+            const auto changed = draw();
+            REQUIRE(changed.depth == baseline.depth);
+            const float factor = brightness * std::pow(.5f, gamma - 1.f);
+            std::size_t grassPixels{}, rockPixels{}, errors{};
+            for (std::size_t i = 0; i < baseline.depth.size(); ++i) {
+                if (baseline.depth[i] != rocks.depth[i]) {
+                    ++grassPixels;
+                    errors += changed.color[i*2] != baseline.color[i*2] || changed.color[i*2+1] != baseline.color[i*2+1];
+                    continue;
+                }
+                if ((rocks.depth[i] & 0xffffffu) == 0xffffffu) continue;
+                ++rockPixels;
+                for (int channel = 0; channel < 3; ++channel)
+                    errors += !(std::abs(HalfAt(changed.color, i, channel) - factor * HalfAt(baseline.color, i, channel)) < .002f);
+            }
+            CHECK(grassPixels > 100);
+            CHECK(rockPixels > 100);
+            CHECK(errors == 0);
+        }
+    }
+}
+
+TEST_CASE("Incompatible PhysicalSky shader retries native lighting without PHYSICAL_SKY", "[stage1][gpu][external][lighting]")
+{
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    UINT flags = D3D11_CREATE_DEVICE_DEBUG;
+    if (FAILED(CreateStandaloneDevice(flags, &device, &context))) SKIP("No D3D11 adapter");
+
+    TempDir host("snan_physsky_retry");
+    WriteTestHostShaders(host.path / "Common");
+    std::filesystem::create_directories(host.path / "PhysicalSky");
+    std::ofstream(host.path / "PhysicalSky/Common.hlsli") << "#error incompatible PhysicalSky API\n";
+
+    D3D11NaniteRenderer r;
+    RendererConfig cfg;
+    cfg.width = cfg.height = 64;
+    std::string error;
+    REQUIRE(r.InitializeExternal(device.Get(), context.Get(), cfg, StandaloneShaders(SNAN_SHADER_DIR), &error));
+
+    error.clear();
+    const bool loaded = r.LoadNativeLighting(std::filesystem::path(PROJECT_ROOT) / "src/viewer", host.path, &error);
+    INFO(error);
+    REQUIRE(loaded);
+    CHECK(r.NativeLightingLoaded());
+    CHECK(error.contains("PhysicalSky skipped"));
+}
+
+// Upscalers leave the game's targets at display size and draw the scene into their top-left corner. Whatever that
+// view draws must be what targets of its own size would get, texel for texel, with nothing outside it.
+TEST_CASE("A render-scale view inside display-size targets matches targets of its own size exactly", "[stage1][gpu][external][upscaling]")
+{
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    UINT flags = D3D11_CREATE_DEVICE_DEBUG;
+    if (FAILED(CreateStandaloneDevice(flags, &device, &context))) SKIP("No D3D11 adapter");
+    auto* dev = device.Get();
+    auto* ctx = context.Get();
+    constexpr UINT w = 1280, h = 720;
+    TempDir host("snan_upscaling");
+    WriteTestHostShaders(host.path / "Common");
+    const float shared[37 * 4]{};
+    const D3D11_BUFFER_DESC desc{sizeof(shared), D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    const D3D11_SUBRESOURCE_DATA data{shared, 0, 0};
+    ComPtr<ID3D11Buffer> sharedData;
+    REQUIRE(SUCCEEDED(dev->CreateBuffer(&desc, &data, &sharedData)));
+
+    constexpr float marker[]{.375f, .625f, .125f, .25f};
+    struct Side {
+        UINT w, h;
+        D3D11NaniteRenderer r;
+        SimTarget color, normal, motion, copy, hostDepth, sunMask, surface[7]; // and what else a G-buffer has
+        SimTarget depth[2], copyDepth[2], postDepth[2]; // D24, then the D32 of a renderer with reversed depth
+        ComPtr<ID3D11UnorderedAccessView> hostDepthUav;
+        NativeLightingInputs native;
+    };
+    auto prepare = [&](Side& s) {
+        RendererConfig cfg;
+        cfg.width = s.w;
+        cfg.height = s.h;
+        cfg.reuseGrass = true;
+        cfg.enableTimestamps = false; // reused grass splits its work by GPU time, which two renderers never share
+        std::string error;
+        REQUIRE(s.r.InitializeExternal(dev, ctx, cfg, StandaloneShaders(SNAN_SHADER_DIR), &error));
+        AddGrassAndRocks(s.r);
+        s.color = MakeColorTarget(dev, s.w, s.h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        s.copy = MakeColorTarget(dev, s.w, s.h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        s.normal = MakeColorTarget(dev, s.w, s.h, DXGI_FORMAT_R8G8B8A8_UNORM);
+        s.sunMask = MakeColorTarget(dev, s.w, s.h, DXGI_FORMAT_R8G8B8A8_UNORM);
+        s.motion = MakeColorTarget(dev, s.w, s.h, DXGI_FORMAT_R16G16_FLOAT);
+        for (int i = 0; i < 2; ++i)
+            for (auto* t : {&s.depth[i], &s.copyDepth[i], &s.postDepth[i]}) *t = MakeDepthTarget(dev, s.w, s.h, i != 0);
+        const CD3D11_TEXTURE2D_DESC d(DXGI_FORMAT_R32_FLOAT, s.w, s.h, 1, 1, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+        REQUIRE(SUCCEEDED(dev->CreateTexture2D(&d, nullptr, &s.hostDepth.tex)));
+        REQUIRE(SUCCEEDED(dev->CreateShaderResourceView(s.hostDepth.tex.Get(), nullptr, &s.hostDepth.srv)));
+        REQUIRE(SUCCEEDED(dev->CreateUnorderedAccessView(s.hostDepth.tex.Get(), nullptr, &s.hostDepthUav)));
+        s.native.targets[0] = s.color.rtv.Get();
+        for (int i = 0; i < 7; ++i) {
+            s.surface[i] = MakeColorTarget(dev, s.w, s.h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+            s.native.targets[i + 1] = s.surface[i].rtv.Get();
+        }
+        s.native.constants[5] = sharedData;
+        s.native.textures[17] = s.hostDepth.srv;
+    };
+    Side own{w, h}, display{1920, 1080};
+    prepare(own);
+    prepare(display);
+
+    using Texels = std::vector<std::uint32_t>;
+    struct Picture { std::vector<Texels> targets; GpuFrameStats clusters; std::pair<std::uint64_t, std::uint64_t> reused; };
+    // Three frames of a turning, moving view, so occlusion and grass come from older frames.
+    std::uint64_t frames = 0;
+    auto draw = [&](Side& s, ExternalRenderParams p, float viewW, float viewH, bool reversed, float turn = 0) {
+        p.mainFrameNumber = frames += 100; // reused grass starts over
+        p.rtWidth = s.w;
+        p.rtHeight = s.h;
+        p.viewport = {0, 0, viewW, viewH, 0, 1};
+        p.mainRTV = s.color.rtv.Get();
+        p.mainCopyRTV = s.copy.rtv.Get();
+        p.normalRTV = s.normal.rtv.Get();
+        p.motionRTV = s.motion.rtv.Get();
+        p.skyrimDSV = s.depth[reversed].dsv.Get();
+        p.skyrimDepthSRV = s.depth[reversed].srv.Get();
+        p.mainCopyDSV = s.copyDepth[reversed].dsv.Get();
+        p.postZCopyDSV = s.postDepth[reversed].dsv.Get();
+        if (p.nativeLighting) p.nativeLighting = &s.native;
+        s.r.InvalidateExternalHistory();
+        const auto before = s.r.ReuseCounts();
+        const float farDepth = reversed ? 0.f : 1.f;
+        for (int frame = 0; frame < 3; ++frame) {
+            const auto view = XMMatrixLookToRH(XMVectorZero(), XMVectorSet(turn + .01f * frame, 1, 0, 0), XMVectorSet(0, 0, 1, 0));
+            const auto proj = XMMatrixPerspectiveFovRH(.5f, float(w) / h, reversed ? 353840.f : 15.f, reversed ? 15.f : 353840.f);
+            p.prevViewProj = p.prevViewProjUnjittered = frame ? p.viewProj : Store(view * proj);
+            p.prevPosAdjust = p.posAdjust;
+            p.cameraWorldPos = p.posAdjust = {12.f * frame, 20.f * frame, 0.f};
+            if (!frame) p.prevPosAdjust = p.posAdjust;
+            p.view = Store(view);
+            p.viewProj = p.viewProjUnjittered = Store(view * proj);
+            p.projY = XMVectorGetY(proj.r[1]);
+            ++p.mainFrameNumber;
+            for (auto* t : {&s.color, &s.copy, &s.normal, &s.motion}) ctx->ClearRenderTargetView(t->rtv.Get(), marker);
+            for (auto& t : s.surface) ctx->ClearRenderTargetView(t.rtv.Get(), marker);
+            for (auto* t : {&s.depth[reversed], &s.copyDepth[reversed], &s.postDepth[reversed]})
+                ctx->ClearDepthStencilView(t->dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, farDepth, 7);
+            ctx->ClearUnorderedAccessViewFloat(s.hostDepthUav.Get(), marker);
+            REQUIRE(s.r.RenderIntoExternalTargets(p));
+            REQUIRE(s.r.NativeLightingResolved() == bool(p.nativeLighting));
+        }
+        Picture out;
+        const float white[]{1, 1, 1, 1};
+        ctx->ClearRenderTargetView(s.sunMask.rtv.Get(), white);
+        if (p.groundShadows) {
+            NativeSunView sun;
+            sun.target = s.sunMask.rtv.Get();
+            sun.depth = p.skyrimDepthSRV;
+            sun.viewport = p.viewport;
+            sun.viewProj = p.viewProj;
+            sun.eye = p.cameraWorldPos;
+            sun.nativeRange = 8000.f;
+            REQUIRE(s.r.ShadeNativeSun(sun));
+        }
+        for (auto* t : {&s.color, &s.copy, &s.normal, &s.motion, &s.hostDepth, &s.sunMask, &s.depth[reversed],
+                        &s.copyDepth[reversed], &s.postDepth[reversed]})
+            out.targets.push_back(ReadTexels32(dev, ctx, t->tex.Get()));
+        if (p.nativeLighting) for (auto& t : s.surface) out.targets.push_back(ReadTexels32(dev, ctx, t.tex.Get()));
+        out.clusters = s.r.ReadbackLastFrameStats();
+        const auto after = s.r.ReuseCounts();
+        out.reused = {after.first - before.first, after.second - before.second};
+        return out;
+    };
+    // Inside: the same texels. Outside: still what the last texel of the target held before.
+    auto compare = [&](const Picture& a, const Picture& b) {
+        REQUIRE(a.targets.size() == b.targets.size());
+        for (std::size_t t = 0; t < a.targets.size(); ++t) {
+            CAPTURE(t);
+            const auto& x = a.targets[t];
+            const auto& y = b.targets[t];
+            const std::size_t words = x.size() / (std::size_t(own.w) * own.h);
+            std::size_t wrong{}, spilled{};
+            for (UINT row = 0; row < display.h; ++row)
+                for (UINT col = 0; col < display.w; ++col) {
+                    const auto* value = y.data() + (std::size_t(row) * display.w + col) * words;
+                    if (row < h && col < w)
+                        wrong += !std::equal(value, value + words, x.data() + (std::size_t(row) * w + col) * words);
+                    else
+                        spilled += !std::equal(value, value + words, y.data() + y.size() - words);
+                }
+            CHECK(wrong == 0);
+            CHECK(spilled == 0);
+        }
+        CHECK(std::ranges::equal(a.clusters.raw, b.clusters.raw));
+        CHECK((a.reused == b.reused));
+    };
+    // What a size stored as a ratio of the display and multiplied back can come to.
+    const float over = std::nextafter(float(w), 2000.f), under = std::nextafter(float(h), 0.f);
+
+    ExternalRenderParams base;
+    base.sunDir = {.5f, -.6f, .62f};
+    base.skyAmbient = base.groundAmbient = {.3f, .35f, .4f};
+    base.repairWaterHorizon = true;
+    base.sceneDepthHiZ = true;
+    for (const std::string_view mode : {"forward", "reversed", "software", "scaled", "native"}) {
+        CAPTURE(mode);
+        auto p = base;
+        const bool reversed = mode != "forward";
+        p.reuseGrass = mode == "forward"; // later modes must not depend on how this one went
+        p.softwareRaster = mode == "software";
+        if (mode == "scaled") p.distantRenderScale = .67f;
+        if (mode == "reversed") {
+            p.distantSunShadows = p.groundShadows = true;
+            p.screenShadow = p.screenOcclusion = .8f;
+            p.skyCover = .5f;
+        }
+        if (mode == "native") {
+            for (auto* s : {&own, &display}) {
+                std::string error;
+                const bool loaded = s->r.LoadNativeLighting(std::filesystem::path(PROJECT_ROOT) / "src/viewer", host.path, &error);
+                INFO(error);
+                REQUIRE(loaded);
+            }
+            p.nativeLighting = &own.native;
+        }
+        const auto expected = draw(own, p, float(w), float(h), reversed);
+        REQUIRE(expected.clusters.valid);
+        REQUIRE(expected.clusters.VisibleTriangles() > 0);
+        REQUIRE(expected.reused.first == (p.reuseGrass ? 3u : 0u));
+        const auto changed = [&](const Texels& t) { return std::ranges::count_if(t, [&](auto v) { return v != t[0]; }); };
+        REQUIRE(changed(expected.targets[0]) > 100000);
+        if (mode == "native") REQUIRE(changed(expected.targets[4]) > 100000);
+        if (p.groundShadows) REQUIRE(changed(expected.targets[5]) > 1000);
+        {
+            INFO("whole pixels");
+            compare(expected, draw(display, p, float(w), float(h), reversed));
+        }
+        INFO("one float step off");
+        compare(draw(own, p, float(w), float(h), reversed), draw(display, p, over, under, reversed));
+    }
+
+    // Really fractional. The rasterizer leaves out the part of a pixel at the end, and so must everything else. The
+    // host's copy of the depth follows every surface drawn, up to the last column. Turned until a rock stands there.
+    auto p = base;
+    p.nativeLighting = &own.native;
+    const auto partial = draw(display, p, 1272.6f, 712.6f, true, -.47f);
+    std::size_t surfaces{}, edge{}, beyond{}, stale{};
+    for (UINT row = 0; row < display.h; ++row)
+        for (UINT col = 0; col < display.w; ++col) {
+            const auto i = std::size_t(row) * display.w + col;
+            const auto z = partial.targets[6][i * 2]; // depth, then stencil
+            if (z == 0) continue;
+            ++surfaces;
+            edge += col == 1271;
+            beyond += col >= 1272 || row >= 712;
+            stale += partial.targets[4][i] != z;
+        }
+    CHECK(surfaces > 100000);
+    CHECK(edge > 50);
+    CHECK(beyond == 0);
+    CHECK(stale == 0);
+    for (auto* s : {&own, &display})
+        for (const auto& message : s->r.DrainDebugMessages()) FAIL_CHECK(message);
+}
+
+TEST_CASE("Grass drawn after the native pass keeps the view that pass was drawn with", "[stage1][gpu][external][upscaling]")
+{
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    UINT flags = D3D11_CREATE_DEVICE_DEBUG;
+    if (FAILED(CreateStandaloneDevice(flags, &device, &context))) SKIP("No D3D11 adapter");
+    constexpr UINT w = 1280, h = 626, displayW = 1920, displayH = 1080; // 626 rows: DLSS Balanced
+    RendererConfig cfg;
+    cfg.width = displayW;
+    cfg.height = displayH;
+    D3D11NaniteRenderer r;
+    std::string error;
+    REQUIRE(r.InitializeExternal(device.Get(), context.Get(), cfg, StandaloneShaders(SNAN_SHADER_DIR), &error));
+    AddGrassAndRocks(r);
+    // A prebuilt resolve without its grass half leaves the grass for the later stage. It draws nothing itself.
+    TempDir dir("snan_overlay");
+    const auto host = dir.path / "host";
+    std::filesystem::create_directory(host);
+    std::ofstream(host / "Any.hlsl", std::ios::binary) << "x";
+    const char* source = "float4 main() : SV_Target { discard; return 0; }";
+    ComPtr<ID3DBlob> code;
+    REQUIRE(SUCCEEDED(D3DCompile(source, std::strlen(source), nullptr, nullptr, nullptr, "main", "ps_5_0", 0, 0, &code, nullptr)));
+    std::ofstream(dir.path / "NativeLighting.cso", std::ios::binary)
+        .write(static_cast<const char*>(code->GetBufferPointer()), std::streamsize(code->GetBufferSize()));
+    std::ofstream(dir.path / "NativeLighting.txt") << std::format("{:016x} Any.hlsl\n", (14695981039346656037ull ^ 'x') * 1099511628211ull);
+    const bool loaded = r.LoadNativeLighting(dir.path, host, &error);
+    INFO(error);
+    REQUIRE(loaded);
+
+    const auto color = MakeColorTarget(device.Get(), displayW, displayH, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    const auto depth = MakeDepthTarget(device.Get(), displayW, displayH);
+    NativeLightingInputs native;
+    native.targets[0] = color.rtv.Get();
+    ExternalRenderParams p;
+    p.rtWidth = displayW;
+    p.rtHeight = displayH;
+    const auto view = XMMatrixLookToRH(XMVectorZero(), XMVectorSet(0,1,0,0), XMVectorSet(0,0,1,0));
+    const auto proj = XMMatrixPerspectiveFovRH(.5f, float(w) / h, 15.f, 353840.f);
+    p.view = Store(view);
+    p.viewProj = p.viewProjUnjittered = p.prevViewProj = p.prevViewProjUnjittered = Store(view * proj);
+    p.projY = XMVectorGetY(proj.r[1]);
+    p.mainRTV = color.rtv.Get();
+    p.skyrimDSV = depth.dsv.Get();
+    p.nativeLighting = &native;
+    auto draw = [&](float laterHeight) {
+        const float clear[4]{};
+        context->ClearRenderTargetView(color.rtv.Get(), clear);
+        context->ClearDepthStencilView(depth.dsv.Get(), D3D11_CLEAR_DEPTH, 1.f, 0);
+        p.viewport = {0, 0, float(w), float(h), 0, 1};
+        REQUIRE(r.RenderIntoExternalTargets(p));
+        auto later = p;
+        later.viewport.Height = laterHeight;
+        REQUIRE(r.RenderOverlays(later));
+        return std::pair{ReadTexels32(device.Get(), context.Get(), color.tex.Get()), ReadTexels32(device.Get(), context.Get(), depth.tex.Get())};
+    };
+    const auto expected = draw(float(h));
+    REQUIRE(std::ranges::count_if(expected.first, [](auto v) { return v != 0; }) > 1000);
+    // 1080 * float(626.0 / 1080) is 625.99994, so its floor is a row short.
+    CHECK(draw(float(h - 1)) == expected);
+    for (const auto& message : r.DrainDebugMessages()) FAIL_CHECK(message);
+}
 
 TEST_CASE("Compile the installed Community Shaders resolve", "[.][community-lighting]")
 {
@@ -6906,8 +7484,15 @@ TEST_CASE("Compile the installed Community Shaders resolve", "[.][community-ligh
 
     auto renderer = MakeRenderer(64, 64);
     std::string error;
-    auto check = [&](const char* config, const char* contract) {
+    std::ifstream shared(fs::path(host) / "Common/SharedData.hlsli");
+    const std::string layout{std::istreambuf_iterator<char>(shared), {}};
+    const bool lodSliders = layout.contains("float LODObjectBrightness;") && layout.contains("float LODObjectGamma;") &&
+                            fs::exists(fs::path(host) / "Features/LODBlending.ini");
+    CAPTURE(lodSliders);
+    auto check = [&](const char* config, std::string contract) {
         INFO(config);
+        contract += std::format("\n#if {}defined(SNAN_LOD_OBJECT)\n#error Expected the host's LOD brightness only where it is active\n#endif",
+                                lodSliders && !std::string_view(config).contains("\"LODBlending\":true") ? "!" : "");
         std::ofstream(settings) << config;
         // Assert the permutation too. An ignored user setting could otherwise
         // compile the exact same shader twice and still pass both checks.
@@ -6928,7 +7513,9 @@ TEST_CASE("Compile the installed Community Shaders resolve", "[.][community-ligh
 #if defined(ENABLE_LL) || defined(ENABLE_ACESCG)
 #error Expected gamma lighting
 #endif)");
-        if (fs::exists(fs::path(host) / "Features/Effects11.ini")) {
+        // Early Bottled 2.0.1 also ships Effects11.ini, but lacks the fallback
+        // tonemap owner needed by the runtime-selectable pipeline.
+        if (fs::exists(fs::path(host) / "Features/Effects11.ini") && layout.contains("TonemapOwnerPostProcessingFallback")) {
             check(R"({"Linear Lighting":{"enableACEScg":1}})", R"(
 #if !defined(SNAN_TONEMAP_OWNER) || !defined(ENABLE_ACESCG) || !defined(EFFECTS11) || !defined(GRASS_LIGHTING)
 #error Expected selectable pipeline with wide gamut
@@ -6938,6 +7525,11 @@ TEST_CASE("Compile the installed Community Shaders resolve", "[.][community-ligh
 #if defined(ENABLE_LL) || defined(PHYSICAL_SKY) || defined(EXP_HEIGHT_FOG) || defined(GRASS_LIGHTING) || defined(EFFECTS11)
 #error Disabled host features must not be compiled
 #endif)");
+        } else if (!layout.contains("TonemapOwnerPostProcessingFallback")) {
+            check(R"({"Disable at Boot":{"LinearLighting":true,"PhysicalSky":true,"ExponentialHeightFog":true}})", R"(
+#if !defined(SNAN_COLOR_MANAGEMENT) || defined(SNAN_TONEMAP_OWNER) || defined(ENABLE_LL) || defined(PHYSICAL_SKY) || defined(EXP_HEIGHT_FOG)
+#error Expected early 2.x color management without runtime tonemap selection or disabled features
+#endif)");
         }
     } else {
         check("{}", R"(
@@ -6945,6 +7537,7 @@ TEST_CASE("Compile the installed Community Shaders resolve", "[.][community-ligh
 #error Expected 1.x grass tint with runtime linear lighting and no 2.x clump helpers
 #endif)");
     }
+    check(R"({"Disable at Boot":{"LODBlending":true}})", "");
     CHECK_FALSE(renderer->LoadNativeLighting(plugin, plugin / "missing", &error));
     CHECK_FALSE(renderer->NativeLightingLoaded());
 }

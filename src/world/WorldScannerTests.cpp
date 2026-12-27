@@ -61,6 +61,7 @@ TEST_CASE("Vanilla Tamriel scan, archive extraction and SWLD round trip", "[corp
         vfs.MountArchive(data / name);
     }
     auto scan = ScanWorldspace(plugins, 0x3c);
+    CHECK(std::ranges::none_of(scan.meshes, [](const auto& m) { return IsAmbientFlightMesh(m.path); }));
     const auto& s = scan.stats;
     size_t hits = 0;
     std::vector<uint8_t> bytes;
@@ -312,6 +313,47 @@ TEST_CASE("Enable parents resolve across worlds, overridden IDs and light slot r
     }
 }
 
+TEST_CASE("A non-persistent marker override identifies the owner, winner and surviving children", "[synthetic][parents]") {
+    TempDir tmp;
+    const auto master = tmp.path / "Skyrim.esm", patch = tmp.path / "LCO_BloodletThrone.esp";
+    const auto light = tmp.path / "Camp.esl";
+    const auto child = [](uint32_t id, uint32_t parent, uint8_t flags = 0, uint32_t recordFlags = 0) {
+        return ref(id, recordFlags, 0x830, 1, 2, sub("XESP", join({pod(parent), {flags, 0, 0, 0}})));
+    };
+    save(master, join({tes4(1, {}), top("STAT", record("STAT", 0x830, 0, sub("MODL", zstr("camp.nif")))),
+        wrld(join({record("CELL", 0x810, 0x400, {}), children(0x810, 8, ref(0x16ecf, 0x400, 0x3b, 1, 2))}),
+             join({record("CELL", 0x820, 0, sub("XCLC", Blob(12))), children(0x820, 9, join({
+                 child(0x16ed0, 0x16ecf), child(0x16ece, 0x16ecf), child(0x16ed1, 0x16ecf, 1),
+                 child(0x16ecd, 0x16ecf, 0, 0x800), child(0x16ed2, 0x14), child(0x16ed3, 0x14, 4)}))}))}));
+    save(light, join({tes4(0x200, {"Skyrim.esm"}), wrld({}, children(0x820, 9,
+        join({ref(0x01000800, 0, 0x3b, 1, 2), child(0x01000801, 0x01000800)})))}));
+    save(patch, join({tes4(0, {"Skyrim.esm"}), wrld({}, children(0x820, 9, ref(0x16ecf, 0, 0x3b, 1, 2)))}));
+
+    ParentCatalog catalog;
+    const auto scan = ScanWorldspace({master, light, patch}, 0x3c, {}, nullptr, nullptr, &catalog);
+    CHECK((catalog.parents == std::vector<EnableParent>{{0x14, 0x7, 0}}));
+    CHECK(scan.instances.size() == 6);
+    const auto& unresolved = scan.stats.unresolvedParents;
+    REQUIRE(unresolved.size() == 4);
+    CHECK(unresolved[0].reason == "unsupported-flags");
+    CHECK(unresolved[0].flags == 4);
+    const auto& marker = unresolved[1];
+    CHECK(marker.parentFormId == 0x16ecf);
+    CHECK(marker.ownerPlugin == "Skyrim.esm");
+    CHECK(marker.winningPlugin == "LCO_BloodletThrone.esp");
+    CHECK(marker.reason == "non-persistent");
+    CHECK(marker.flags == 0);
+    CHECK(marker.count == 2);
+    CHECK(marker.firstChildFormId == 0x16ece);
+    CHECK(unresolved[2].parentFormId == marker.parentFormId);
+    CHECK(unresolved[2].flags == 1);
+    CHECK(unresolved[2].count == 1);
+    CHECK(unresolved[3].parentFormId == 0xfe000800);
+    CHECK(unresolved[3].ownerPlugin == "Camp.esl");
+    CHECK(unresolved[3].winningPlugin == "Camp.esl");
+    CHECK(unresolved[3].reason == "non-persistent");
+}
+
 TEST_CASE("Opposing children inherit the winning upstream state through their own persistent controls", "[synthetic][parents]") {
     TempDir tmp;
     const auto base = tmp.path / "Skyrim.esm", patch = tmp.path / "Patch.esp";
@@ -392,6 +434,13 @@ TEST_CASE("Parent chains validate controls, distinguish PlayerRef and never impo
     auto scan = ScanWorldspace({file}, 0x3c, {}, nullptr, nullptr, &catalog);
     REQUIRE(scan.instances.size() == 20);
     CHECK_FALSE(SupportedParentFlags(scan.instances.back().enableParentFlags));
+    const auto& unresolved = scan.stats.unresolvedParents;
+    REQUIRE_FALSE(unresolved.empty());
+    CHECK(unresolved.front().parentFormId == 0);
+    CHECK(unresolved.front().reason == "aliased-or-invalid-link");
+    const auto cycle = std::ranges::find(unresolved, 0x904, &UnresolvedParentLink::parentFormId);
+    REQUIRE(cycle != unresolved.end());
+    CHECK(cycle->reason == "unresolved-chain");
     std::vector<EnableParent> expected{{0x901, 0x3b, 0}, {0x902, 0x3b, 1}, {0x903, 0x3b, 0},
                                        {0x90d, 0x830, 1}, {0x910, 0x3b, 0}};
     if (player) {
@@ -807,6 +856,47 @@ TEST_CASE("Only winning marker bases suppress placements, not shared paths or RE
     CHECK(scan.instances[2].baseFormId == 0x837);
     REQUIRE(scan.meshes.size() == 3);
     CHECK(scan.meshes[0].path == "meshes\\visible_marker.nif");
+}
+
+TEST_CASE("Flight controllers stay native after winning base overrides", "[synthetic][birds]") {
+    TempDir tmp;
+    const auto base = tmp.path / "Skyrim.esm", patch = tmp.path / "Patch.esp";
+    const auto model = [](std::string_view type, uint32_t id, std::string_view file) {
+        return record(type, id, 0, sub("MODL", zstr(file)));
+    };
+    save(base, join({tes4(1, {}),
+        top("STAT", join({model("STAT", 0x830, "carving.nif"), model("STAT", 0x831, "Actors/Ambient/Hawk01.nif")})),
+        top("MSTT", model("MSTT", 0x832, "Crow/FlyingCrow.nif")),
+        top("ACTI", model("ACTI", 0x833, "Critters/FCHawk/FCHawkWithNest.nif")),
+        wrld(join({record("CELL", 0x810, 0x400, {}), children(0x810, 8, join({
+            ref(0x900, 0, 0x830, 1, 2), ref(0x901, 0, 0x831, 3, 4),
+            ref(0x902, 0, 0x832, 5, 6), ref(0x903, 0, 0x833, 7, 8)}))}), {})}));
+    save(patch, join({tes4(0, {"Skyrim.esm"}), top("STAT", join({
+        model("STAT", 0x830, "Effects/FXBirdFlockFleePine.nif"), model("STAT", 0x831, "HawkShield.nif")}))}));
+    const auto first = ScanWorldspace({base});
+    REQUIRE(first.instances.size() == 1);
+    CHECK(first.instances[0].baseFormId == 0x830);
+    const auto scan = ScanWorldspace({base, patch});
+    REQUIRE(scan.instances.size() == 1);
+    CHECK(scan.instances[0].baseFormId == 0x831);
+    REQUIRE(scan.meshes.size() == 1);
+    CHECK(scan.meshes.front().path == "meshes\\hawkshield.nif");
+    for (auto path : {R"(critters\birds\smallbird01.nif)", R"(critters\raven\ravenstatic01.nif)",
+                      R"(dlc01\critters\dlc1skullhawknonest.nif)", R"(critters\seagull\sky_seagull01flapx.nif)",
+                      R"(beyond skyrim\mr_siika\seagulls\sky_seagullcircleacw.nif)",
+                      R"(mihail\hawk\critters\fchawk\fchawknonesteagle3.nif)", R"(mihail\hawk\terncritter.nif)",
+                      R"(skybirds\bird02.nif)", R"(birds of skyrim\crow01.nif)", "birdflock01.nif"}) {
+        CAPTURE(path);
+        CHECK(IsAmbientFlightMesh(std::string("meshes\\") + path));
+    }
+    for (auto path : {"birdstatue.nif", "hawkshield.nif", "dragonbridge.nif", "ravenrock.nif", "railingbird.nif",
+                      "norhosmuralhawk01.nif", "birdsnest01.nif", R"(critters\bee\critterbeehive.nif)",
+                      R"(critters\moths\mothlunarinjar2.nif)", R"(dlc01\critters\dlc1bonehawkfeathers.nif)",
+                      R"(critters\fchawk\fchawkgo.nif)", R"(critters\raven\ravenstaticdead01.nif)",
+                      R"(skybirds\birdstatue.nif)", R"(actors\ambient\hawkshield.nif)"}) {
+        CAPTURE(path);
+        CHECK_FALSE(IsAmbientFlightMesh(std::string("meshes\\") + path));
+    }
 }
 
 TEST_CASE("Base Object Swapper rules pick the same model, scale and winner as the game", "[synthetic][swaps]") {
@@ -2398,7 +2488,8 @@ TEST_CASE("Master and light slots, winning records, persistent grids and cache v
     REQUIRE(scan.meshes[newLight.meshIndex].path == "meshes\\rock.nif");
     REQUIRE((ScanWorldspace(plugins, 0).instances == scan.instances));
     REQUIRE(ScanWorldspace(plugins, 0x3c).instances.empty());
-    REQUIRE_THROWS(ScanWorldspace({base, patch}, selected));
+    // Without Small.esl, ignore the whole patch, including any overrides of Base.esm.
+    CHECK(ScanWorldspace({base, patch}).instances == ScanWorldspace({base}).instances);
     auto path = tmp.path / "fixture.swld";
     SaveSwldFile(path, scan);
     auto cached = LoadSwldFile(path);
@@ -2919,6 +3010,111 @@ TEST_CASE("Profile discovery sees priority winners before the full loose asset s
         CHECK(calls == 1);
         CHECK(vfs.IndexedLoose().at("meshes\\rocks\\one.nif") == roots.front() / "Meshes/Rocks/one.nif");
     }
+}
+
+TEST_CASE("Missing masters skip records without shifting full or light Tamriel slots", "[synthetic][masters]") {
+    TempDir tmp;
+    const auto data = tmp.path / "Data";
+    fs::create_directories(data);
+    std::ofstream(tmp.path / "plugins.txt") << "*ccGone.esl\n*USSEP.esp\n*BrokenLight.esp\n*Later.esp\n*Last.esp\n";
+    save(data / "Skyrim.esm", join({tes4(1, {}),
+        top("WRLD", record("WRLD", 0x3c, 0, sub("EDID", zstr("Tamriel")))),
+        top("STAT", record("STAT", 0x830, 0, sub("MODL", zstr("rock.nif")))),
+        wrld({}, record("CELL", 0x820, 0, sub("XCLC", Blob(12))))}));
+    // Either deletion would destroy the valid placements below if any broken records leaked through.
+    save(data / "USSEP.esp", join({tes4(1, {"Skyrim.esm", "ccGone.esl"}),
+        top("WRLD", record("WRLD", 0x3c, 0x20, {}))}));
+    save(data / "BrokenLight.esp", join({tes4(0x200, {"Skyrim.esm", "Other.esm"}),
+        top("STAT", record("STAT", 0x830, 0x20, {}))}));
+    save(data / "Later.esp", join({tes4(0, {"Skyrim.esm", "USSEP.esp"}),
+        wrld({}, children(0x820, 9, ref(0x02000901, 0, 0x830, 1, 2)))}));
+    save(data / "Last.esp", join({tes4(0x200, {"Skyrim.esm"}),
+        wrld({}, children(0x820, 9, ref(0x01000902, 0, 0x830, 1, 2)))}));
+    Mo2Options options;
+    options.gameData = data;
+    options.pluginLists = tmp.path;
+    options.lenient = true;
+    VirtualFileSystem vfs;
+    const auto profile = MountMo2Profile(vfs, options);
+    REQUIRE(profile.plugins.size() == 5);
+    REQUIRE(profile.skipped.size() == 1);
+    CHECK(profile.skipped.front().contains("ccgone.esl"));
+    std::vector<std::string> warnings;
+    const auto worlds = EnumerateWorldspaces(profile.plugins, {}, &warnings);
+    REQUIRE(warnings == std::vector<std::string>{"USSEP.esp (missing master ccGone.esl)",
+                                                 "BrokenLight.esp (missing master Other.esm)"});
+    REQUIRE(worlds.size() == 1);
+    CHECK(worlds.front().refCount == 2);
+    CHECK(FindWorldspaceId(profile.plugins, "Tamriel") == 0x3c);
+    const auto scan = ScanWorldspace(profile.plugins);
+    REQUIRE(scan.instances.size() == 2);
+    CHECK(scan.instances[0].formId == 0x02000901);
+    CHECK(scan.instances[1].formId == 0xfe001902);
+    CHECK(scan.instances[0].baseFormId == 0x830);
+    CHECK(scan.instances[1].baseFormId == 0x830);
+}
+
+TEST_CASE("Later masters use local MAST order and preserve override order and WRLD owner", "[synthetic][masters]") {
+    TempDir tmp;
+    const std::vector<fs::path> files{tmp.path / "Skyrim.esm", tmp.path / "Early.esp", tmp.path / "Pad.esl",
+                                      tmp.path / "Later.esm", tmp.path / "Light.esp"};
+    const auto world = [](uint32_t id, const char* edid) {
+        return top("WRLD", record("WRLD", id, 0, sub("EDID", zstr(edid))));
+    };
+    const auto model = [](uint32_t id, const char* path) {
+        return top("STAT", record("STAT", id, 0, sub("MODL", zstr(path))));
+    };
+    save(files[0], join({tes4(1, {}), world(0x3c, "Tamriel"),
+                         wrld({}, record("CELL", 0x820, 0, sub("XCLC", Blob(12))))}));
+    // Local master 1 is light slot 1. Local master 2 is full slot 2. Self is full slot 1.
+    save(files[1], join({tes4(0, {"Skyrim.esm", "Light.esp", "LATER.esm"}),
+        world(0x01000800, "EarlyName"), model(0x02000830, "early.nif"),
+        wrld({}, children(0x820, 9, join({ref(0x03000900, 0, 0x01000830, 1, 2),
+                                          ref(0x05000901, 0, 0x02000830, 1, 2)})))}));
+    save(files[2], tes4(0, {}));
+    save(files[3], join({tes4(1, {"Skyrim.esm"}), model(0x01000830, "late.nif")}));
+    save(files[4], join({tes4(0x200, {"Skyrim.esm"}), model(0x01000830, "light.nif"),
+                        world(0x01000800, "LightWorld")}));
+    std::vector<std::string> warnings;
+    const auto worlds = EnumerateWorldspaces(files, {}, &warnings);
+    CHECK(warnings.empty());
+    REQUIRE(worlds.size() == 2);
+    CHECK(worlds[1].ownerPlugin == "Light.esp");
+    CHECK(FindWorldspaceId(files, "LightWorld") == 0xfe001800);
+    CHECK(ScanWorldspace(files, 0xfe001800).worldspaceEditorId == "LightWorld");
+    const auto scan = ScanWorldspace(files);
+    REQUIRE(scan.instances.size() == 2);
+    CHECK(scan.instances[0].formId == 0x01000900);
+    CHECK(scan.instances[0].baseFormId == 0xfe001830);
+    CHECK(scan.instances[1].formId == 0x01000901);
+    CHECK(scan.instances[1].baseFormId == 0x02000830);
+    CHECK(scan.meshes[scan.instances[1].meshIndex].path == "meshes\\late.nif");
+}
+
+TEST_CASE("Plugin lists and MAST names match Data filenames in UTF-8 and Windows ANSI", "[synthetic][masters]") {
+    TempDir tmp;
+    const auto data = tmp.path / "Data";
+    fs::create_directories(data);
+    const auto master = data / L"Caf\u00e9.esm";
+    const auto patch = data / L"\u96ea.esp";
+    std::string name = "CAF\xc3\x89.ESM";
+    SECTION("UTF-8 with a BOM and different letter case") {}
+    SECTION("System ANSI") {
+        // The test executable uses the system ACP. Production tools have UTF-8 manifests.
+        name = master.filename().string();
+        if (fs::path(name) != master.filename()) SKIP("The system code page cannot encode this fixture");
+    }
+    std::ofstream(tmp.path / "plugins.txt", std::ios::binary) << "\xef\xbb\xbf*" << name << "\r\n*\xe9\x9b\xaa.esp\r\n";
+    save(master, join({tes4(1, {}), top("WRLD", record("WRLD", 0x810, 0, sub("EDID", zstr("Old"))))}));
+    save(patch, join({tes4(0, {name}), top("WRLD", record("WRLD", 0x810, 0, sub("EDID", zstr("Updated"))))}));
+    Mo2Options options;
+    options.gameData = data;
+    options.pluginLists = tmp.path;
+    VirtualFileSystem vfs;
+    const auto profile = MountMo2Profile(vfs, options);
+    REQUIRE(profile.plugins == std::vector<fs::path>{master, patch});
+    CHECK(FindWorldspaceId(profile.plugins, "Updated") == 0x810);
+    CHECK(ScanWorldspace(profile.plugins, 0x810).worldspaceEditorId == "Updated");
 }
 
 TEST_CASE("MO2 overlay resolves loose, archived and implicit plugin winners", "[synthetic]") {

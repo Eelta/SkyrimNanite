@@ -101,9 +101,17 @@ OpaqueSurface Resolve(float4 position : SV_Position)
     }
 #endif
 #endif
+#ifdef SNAN_LOD_OBJECT
+    // As in the installed Lighting.hlsl: after the colour conversion and before the vertex colour. Its separate
+    // values for projected snow cannot apply here, because the private surface has the snow blended in.
+    if (!grass)
+        albedo = pow(abs(albedo), SharedData::lodBlendingSettings.LODObjectGamma) * SharedData::lodBlendingSettings.LODObjectBrightness;
+#endif
     if (grass && (abs(p.albedo.a - 0.5) > 0.1 || SharedData::grassLightingSettings.OverrideComplexGrassSettings))
         albedo *= SharedData::grassLightingSettings.BasicGrassBrightness;
     albedo *= tint;
+    // The private albedo is UNORM. Scale in the host's working space to preserve highlights.
+    if (grass) albedo *= GrassBrightnessScale;
 
     float3 sun = ShadowSampling::GetDirectionalLighting() * normalization;
 #ifdef EXP_HEIGHT_FOG

@@ -1,4 +1,5 @@
 #include "viewer/D3D11NaniteRenderer.h"
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -42,50 +43,72 @@ namespace snan::viewer
         const auto dot = [](XMFLOAT4 a, XMFLOAT3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; };
         // Measure drift against the last rendered basis, including across
         // caster changes and camera snaps. Only a sun turn rotates the grid.
-        const bool hold = cached && -dot(cached->z, s) * (halfDepth * 2.0f) > 0.9999985f;
+        const float turn = cached ? -dot(cached->z, s) * (halfDepth * 2.0f) : -1.0f;
+        const bool hold = turn > 0.9999985f;
         if (hold) {
             out = *cached;
         } else {
-            // Rotate +Z to the sun without a singular up vector at midday.
-            const float k = 1.0f / (1.0f + s.z);
-            out.scale = {1.0f / halfWidth, 1.0f / halfWidth, 0.5f / halfDepth, float(resolution)};
-            out.x = {(1.0f - s.x * s.x * k) * out.scale.x, -s.x * s.y * k * out.scale.x, -s.x * out.scale.x, 0};
-            out.y = {-s.x * s.y * k * out.scale.y, (1.0f - s.y * s.y * k) * out.scale.y, -s.y * out.scale.y, 0};
+            out.scale = {1.0f / halfWidth, cached ? 1.0f - cached->scale.y : 0.0f, 0.5f / halfDepth, float(resolution)};
+            XMFLOAT3 x;
+            if (turn > fadeTurn) {
+                // Tilt the last grid, without spinning it about the light.
+                const auto& c = cached->x;
+                const float along = dot(c, s);
+                x = {c.x - s.x * along, c.y - s.y * along, c.z - s.z * along};
+                const float inverse = 1.0f / std::sqrt(x.x * x.x + x.y * x.y + x.z * x.z);
+                x = {x.x * inverse, x.y * inverse, x.z * inverse};
+            } else {
+                // Rotate +Z to the sun without a singular up vector at midday.
+                const float k = 1.0f / (1.0f + s.z);
+                x = {1.0f - s.x * s.x * k, -s.x * s.y * k, -s.x};
+            }
+            out.x = {x.x * out.scale.x, x.y * out.scale.x, x.z * out.scale.x, 0};
+            out.y = {(s.y * x.z - s.z * x.y) * out.scale.x, (s.z * x.x - s.x * x.z) * out.scale.x,
+                     (s.x * x.y - s.y * x.x) * out.scale.x, 0};
             out.z = {-s.x * out.scale.z, -s.y * out.scale.z, -s.z * out.scale.z, 0};
         }
         // Snap each axis independently in clip space. A walk along one axis
         // leaves the other offsets alone while they remain inside the guard.
-        const auto snap = [&](XMFLOAT4& plane, float offset, float step, float guard) {
+        const auto snap = [&](XMFLOAT4& plane, const XMFLOAT4* old, float offset, float step, float guard) {
             const float center = dot(plane, camera);
-            if (!hold || std::abs(center + plane.w - offset) > guard)
+            if (!old) {
                 plane.w = offset - std::round(center / step) * step;
+                return;
+            }
+            // Turn about the camera. About the world's origin, a hundred thousand units off, the texels
+            // would land somewhere else after every turn and each shadow edge would be rounded anew.
+            if (!hold) plane.w = dot(*old, camera) + old->w - center;
+            const float away = center + plane.w - offset;
+            if (std::abs(away) > guard) plane.w -= std::round(away / step) * step;
         };
         constexpr float stride = 64.0f * texel / halfWidth;
         constexpr float depthStride = 4096.0f / (2.0f * halfDepth);
-        snap(out.x, 0, stride, stride);
-        snap(out.y, 0, stride, stride);
-        snap(out.z, 0.5f, depthStride, 2.0f * depthStride);
+        snap(out.x, cached ? &cached->x : nullptr, 0, stride, stride);
+        snap(out.y, cached ? &cached->y : nullptr, 0, stride, stride);
+        snap(out.z, cached ? &cached->z : nullptr, 0.5f, depthStride, 2.0f * depthStride);
         return std::isfinite(out.x.w) && std::isfinite(out.y.w) && std::isfinite(out.z.w);
     }
 
     bool DistantSun::Allocate(ID3D11Device* device) noexcept
     {
         if (failed) return false;
-        if (dsv) return true;
+        if (srv) return true;
         // D16 in this range has a world depth step of 2 units, significantly
-        // below the 24-unit texel. Only 8 MiB when enabled.
+        // below the 24-unit texel. Two maps of 10 MiB when enabled, with a second mip for PSSunRange.
         D3D11_TEXTURE2D_DESC t{};
         t.Width = t.Height = resolution;
-        t.MipLevels = t.ArraySize = t.SampleDesc.Count = 1;
+        t.SampleDesc.Count = 1;
+        t.ArraySize = t.MipLevels = 2;
         t.Format = DXGI_FORMAT_R16_TYPELESS;
         t.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
         D3D11_DEPTH_STENCIL_VIEW_DESC d{};
         d.Format = DXGI_FORMAT_D16_UNORM;
-        d.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+        d.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DARRAY;
+        d.Texture2DArray.ArraySize = 1;
         D3D11_SHADER_RESOURCE_VIEW_DESC s{};
         s.Format = DXGI_FORMAT_R16_UNORM;
-        s.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-        s.Texture2D.MipLevels = 1;
+        s.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+        s.Texture2DArray.MipLevels = s.Texture2DArray.ArraySize = 2;
         D3D11_BUFFER_DESC b{};
         b.ByteWidth = sizeof(Constants);
         b.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
@@ -100,8 +123,17 @@ namespace snan::viewer
         r.SlopeScaledDepthBias = 1.5f;
         r.DepthBiasClamp = 4 * texel / (halfDepth * 2.0f);
         ComPtr<ID3D11Texture2D> depth;
-        if (FAILED(device->CreateTexture2D(&t, nullptr, &depth)) ||
-            FAILED(device->CreateDepthStencilView(depth.Get(), &d, &dsv)) ||
+        const auto views = [&] {
+            for (UINT i = 0; i < 2; ++i) {
+                const CD3D11_DEPTH_STENCIL_VIEW_DESC map(d.ViewDimension, d.Format, 0, i, 1), range(d.ViewDimension, d.Format, 1, i, 1);
+                const CD3D11_SHADER_RESOURCE_VIEW_DESC source(s.ViewDimension, s.Format, 0, 1, i, 1);
+                if (FAILED(device->CreateDepthStencilView(depth.Get(), &map, &dsv[i])) ||
+                    FAILED(device->CreateDepthStencilView(depth.Get(), &range, &rangeDsv[i])) ||
+                    FAILED(device->CreateShaderResourceView(depth.Get(), &source, &mapSrv[i]))) return false;
+            }
+            return true;
+        };
+        if (FAILED(device->CreateTexture2D(&t, nullptr, &depth)) || !views() ||
             FAILED(device->CreateShaderResourceView(depth.Get(), &s, &srv)) ||
             FAILED(device->CreateBuffer(&b, nullptr, &cb)) ||
             FAILED(device->CreateBuffer(&readback, nullptr, &counters)) ||
@@ -119,28 +151,47 @@ namespace snan::viewer
         m_frame.hasDistantSun = 0;
         if (!view) return false; // no external main pass (prewarm, viewer or reflection)
         if (!view->distantSunShadows) {
-            if (map.dsv || map.failed) map = {};
+            if (map.srv || map.failed) map = {};
             m_sunCasterCells = {};
             return false;
         }
         if (!m_sceneCommitted || !m_instanceCount || view->debugMode != DebugMode::Lit ||
             !(view->sunColor.x > 0 || view->sunColor.y > 0 || view->sunColor.z > 0))
             return false;
-        DistantSun::Projection next{};
-        if (!DistantSun::Project(next, view->cameraWorldPos, view->sunDir, map.hasProjection ? &map.projection : nullptr) ||
-            !map.Allocate(m_device.Get())) return false;
-        m_frame.hasDistantSun = 1;
-        m_frame.distantSun = next;
         const bool wholeMask = m_cellWords == kCellMaskWords;
         const auto casters = view->parentLod ? DistantSun::Casters::Parent
                            : view->groundShadows && wholeMask ? DistantSun::Casters::All
                            : view->shadowOverlap && wholeMask ? DistantSun::Casters::Overlap
                                                               : DistantSun::Casters::Distant;
-        if (map.valid && map.casters == casters && std::memcmp(&map.projection, &next, sizeof(next)) == 0) return false;
+        // The map before the last turn shows the casters of that time. Once those change, only the new one counts.
+        const bool same = map.valid && map.casters == casters;
+        const double now = view->mainFrameSeconds; // zero from a caller without a clock, then nothing fades
+        if (!same || now < map.turned) map.turned = DistantSun::never;
+        map.blend = float(std::min((now - map.turned) / DistantSun::fadeSeconds, 1.0));
+        // Let one turn finish before the next, or the edges would jump from halfway between two maps.
+        auto sun = view->sunDir;
+        const auto& z = map.projection.z;
+        const float length = std::sqrt(sun.x * sun.x + sun.y * sun.y + sun.z * sun.z);
+        const float cosine = -(z.x * sun.x + z.y * sun.y + z.z * sun.z) * (DistantSun::halfDepth * 2.0f) / length;
+        const bool gradual = same && now > 0.0 && cosine > DistantSun::fadeTurn;
+        if (gradual && map.blend < 1.0f) sun = {-z.x, -z.y, -z.z};
+        DistantSun::Projection next{};
+        if (!DistantSun::Project(next, view->cameraWorldPos, sun, map.hasProjection ? &map.projection : nullptr) ||
+            !map.Allocate(m_device.Get())) return false;
+        const bool redraw = !same || std::memcmp(&map.projection, &next, sizeof(next)) != 0;
+        if (map.hasProjection && next.scale.y != map.projection.scale.y) { // turned
+            map.previous = map.projection;
+            map.turned = gradual ? now : DistantSun::never;
+            map.blend = gradual ? 0.0f : 1.0f;
+        }
         map.casters = casters;
         map.projection = next;
         map.hasProjection = true;
-        return true;
+        m_frame.hasDistantSun = 1;
+        m_frame.distantSun = map.projection;
+        m_frame.distantSunPrevious = map.previous;
+        m_frame.distantSunBlend = map.blend;
+        return redraw;
     }
 
     void D3D11NaniteRenderer::DrawDistantSun()
@@ -188,8 +239,9 @@ namespace snan::viewer
         const D3D11_BOX box{16, 0, 0, 24, 1, 1};
         ctx->CopySubresourceRegion(map.counters.Get(), 0, 0, 0, 0, m_indirectArgs.buffer.Get(), 0, &box);
 
-        ctx->ClearDepthStencilView(map.dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
-        ctx->OMSetRenderTargets(0, nullptr, map.dsv.Get());
+        const std::size_t slice = map.projection.scale.y != 0.0f;
+        ctx->ClearDepthStencilView(map.dsv[slice].Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+        ctx->OMSetRenderTargets(0, nullptr, map.dsv[slice].Get());
         ctx->OMSetDepthStencilState(m_dsStandardLessEqual.Get(), 0);
         ctx->OMSetBlendState(m_bsOpaque.Get(), nullptr, 0xffffffffu);
         const D3D11_VIEWPORT vp{0, 0, float(DistantSun::resolution), float(DistantSun::resolution), 0, 1};
@@ -216,6 +268,20 @@ namespace snan::viewer
         ID3D11ShaderResourceView* clear[6]{};
         ctx->VSSetShaderResources(0, 6, clear);
         ctx->PSSetShaderResources(10, 2, clear);
+
+        // Two squares side by side in the second mip, a quarter of the map across each. Depth 1 passes everything.
+        constexpr float side = DistantSun::resolution / 4.0f;
+        const D3D11_VIEWPORT blocks{0, 0, 2 * side, side, 0, 1};
+        ctx->ClearDepthStencilView(map.rangeDsv[slice].Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+        ctx->OMSetRenderTargets(0, nullptr, map.rangeDsv[slice].Get());
+        ctx->RSSetViewports(1, &blocks);
+        ctx->RSSetState(m_rsCullNone.Get());
+        ctx->VSSetShader(m_vsFullscreen.Get(), nullptr, 0);
+        ctx->PSSetShader(m_psSunRange.Get(), nullptr, 0);
+        ctx->PSSetShaderResources(0, 1, map.mapSrv[slice].GetAddressOf());
+        ctx->Draw(3, 0);
+        ++m_drawCallsLastFrame;
+        ctx->PSSetShaderResources(0, 1, clear);
         ctx->OMSetRenderTargets(0, nullptr, nullptr);
         map.valid = true;
         ++map.refreshes;
@@ -237,27 +303,30 @@ namespace snan::viewer
             XMFLOAT4X4 invViewProj;
             XMFLOAT4 viewport; // origin, inverse size
             XMFLOAT4 eye;      // w = the game's shadow range
-            XMFLOAT4 fade;     // x = strength near the horizon
+            XMFLOAT4 fade;     // strength near the horizon, blend from the previous sun map
             DistantSun::Projection sun;
             XMFLOAT4 landScaleBias, landSun, landSunColor;
             AmbientRows landAmbient;
             std::int32_t loadedOrigin[2];
             std::uint32_t loadedCells[2];
+            DistantSun::Projection previous;
         } c{};
-        static_assert(sizeof(Constants) == 288);
+        static_assert(sizeof(Constants) == 352);
         XMVECTOR det;
         const auto inverse = XMMatrixInverse(&det, XMLoadFloat4x4(&view.viewProj));
         const float d = XMVectorGetX(det);
-        if (!std::isfinite(d) || d == 0.0f || view.viewport.Width < 1.0f || view.viewport.Height < 1.0f) return false;
+        const auto viewport = WholePixelViewport(view.viewport);
+        if (!std::isfinite(d) || d == 0.0f || viewport.Width < 1.0f || viewport.Height < 1.0f) return false;
         XMStoreFloat4x4(&c.invViewProj, inverse);
-        c.viewport = {view.viewport.TopLeftX, view.viewport.TopLeftY, 1.0f / view.viewport.Width, 1.0f / view.viewport.Height};
+        c.viewport = {viewport.TopLeftX, viewport.TopLeftY, 1.0f / viewport.Width, 1.0f / viewport.Height};
         c.eye = {view.eye.x, view.eye.y, view.eye.z, view.nativeRange};
         // The map's depth axis is the unit sun direction, scaled. Same fade as DistantSunLight.
         const float height = -map.projection.z.z / map.projection.scale.z;
         const float t = std::clamp((height - 0.04f) / 0.06f, 0.0f, 1.0f);
-        c.fade = {t * t * (3.0f - 2.0f * t), 0.0f, 0.0f, 0.0f};
+        c.fade = {t * t * (3.0f - 2.0f * t), map.blend, 0.0f, 0.0f};
         if (c.fade.x <= 0.0f) return false;
         c.sun = map.projection;
+        c.previous = map.previous;
         if (view.ground) {
             const auto& f = m_frame;
             c.landScaleBias = f.terrainScaleBias;
@@ -276,7 +345,7 @@ namespace snan::viewer
         ctx->OMSetRenderTargets(1, &view.target, nullptr);
         ctx->OMSetDepthStencilState(m_dsDisabled.Get(), 0);
         ctx->OMSetBlendState(view.ground ? m_bsMultiply.Get() : m_bsMinRed.Get(), nullptr, 0xFFFFFFFFu);
-        ctx->RSSetViewports(1, &view.viewport);
+        ctx->RSSetViewports(1, &viewport);
         ctx->RSSetState(m_rsCullNone.Get());
         ctx->IASetInputLayout(nullptr);
         ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -285,7 +354,12 @@ namespace snan::viewer
         ctx->PSSetConstantBuffers(0, 1, m_nativeSunCb.GetAddressOf());
         ID3D11ShaderResourceView* inputs[] = {map.srv.Get(), view.depth, heights};
         ctx->PSSetShaderResources(7, 3, inputs);
+        // The caller's guard leaves samplers alone, and the game does not bind one again that it believes is there.
+        ComPtr<ID3D11SamplerState> sampler;
+        ctx->PSGetSamplers(0, 1, &sampler);
+        ctx->PSSetSamplers(0, 1, m_samplerLinearWrap.GetAddressOf());
         ctx->Draw(3, 0);
+        ctx->PSSetSamplers(0, 1, sampler.GetAddressOf());
         ID3D11ShaderResourceView* empty[3]{};
         ctx->PSSetShaderResources(7, 3, empty);
         ctx->OMSetRenderTargets(0, nullptr, nullptr);

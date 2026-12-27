@@ -1,5 +1,6 @@
 #include "EsmWorldScanner.h"
 #include "LandSurface.h"
+#include "Mo2Profile.h"
 #include "BsaReader.h"
 #include "EnableParents.h"
 #include "Inflate.h"
@@ -14,6 +15,7 @@
 #include <cstring>
 #include <fstream>
 #include <format>
+#include <iostream>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -22,15 +24,48 @@
 #include <span>
 #include <stdexcept>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <miniz.h>
 #include <xxhash.h>
 
 namespace snan::world {
+bool IsAmbientFlightMesh(std::string_view path) noexcept {
+    // Rigid flight controllers are lost in the static draw. Classify the model,
+    // not the plugin, EDID or a substring like "hawk" (also on shields and murals).
+    if (!path.ends_with(".nif")) return false;
+    const auto file = path.substr(path.find_last_of('\\') + 1);
+    if (file.starts_with("fxbird") || file.starts_with("birdflock") || file.starts_with("flyingcrow") ||
+        file.starts_with("fxtg09nocturnalbirds") || file.starts_with("sky_seagull") ||
+        file.starts_with("fchawknonest") || file.starts_with("fchawkwithnest") ||
+        file == "dlc1skullhawknonest.nif" || file == "terncritter.nif") return true;
+
+    // Includes nested replacers. Leave nests, beehives, ingredients, dead
+    // containers and jar displays in the critters directory intact.
+    const bool critter = path.contains("\\critters\\");
+    if (critter && (file.starts_with("smallbird") || file.starts_with("ravenstatic0") ||
+                    file.starts_with("ravenstaticghost") || file.starts_with("crittermoth") ||
+                    file == "firefly.nif" || file == "ancestormoth.nif")) return true;
+    if (critter || path.contains("\\actors\\ambient\\") || path.contains("\\skybirds\\") ||
+        path.contains("\\birds of skyrim\\") || path.contains("\\birdsofskyrim\\")) {
+        for (std::string_view name : {"bird", "hawk", "crow", "raven", "eagle", "seagull", "flock", "bat"}) {
+            if (!file.starts_with(name)) continue;
+            const auto suffix = file.substr(name.size(), file.size() - name.size() - 4);
+            if (suffix.starts_with("fly") || suffix.starts_with("flock") || suffix.starts_with("circle") ||
+                suffix.find_first_not_of("0123456789_-") == suffix.npos) return true;
+        }
+    }
+    return false;
+}
+
 namespace {
 namespace fs = std::filesystem;
 using Bytes = std::span<const uint8_t>;
+std::string utf8(const fs::path& path) {
+    const auto text = path.u8string();
+    return {reinterpret_cast<const char*>(text.data()), text.size()};
+}
 constexpr uint32_t tag(const char (&s)[5]) {
     return uint32_t(s[0]) | (uint32_t(s[1]) << 8) | (uint32_t(s[2]) << 16) | (uint32_t(s[3]) << 24);
 }
@@ -205,6 +240,81 @@ Bytes unpack(Bytes data, bool compressed, std::vector<uint8_t>& scratch) {
     if (!Inflate(data, scratch.data(), size)) throw std::runtime_error("Invalid compressed record");
     return Bytes(scratch).first(size);
 }
+
+// Enumeration, EditorID lookup and the full scan must all use the same runtime IDs.
+struct LoadOrder {
+    std::unordered_map<std::string, Slot> slots;
+    std::unordered_map<uint32_t, std::string> pluginNames; // Original case for diagnostics and fixed swap rolls.
+    PluginNames filenames;
+    uint32_t skyrim{UINT32_MAX};
+    std::vector<Slot> masters; // In this file's MAST order, followed by the file itself.
+
+    static bool lightPlugin(const std::string& name, uint32_t flags) {
+        return (flags & 0x200u) || name.ends_with(".esl");
+    }
+    void registerSlots(const std::vector<fs::path>& plugins) {
+        // Only the TES4 prefix is needed here. Keep the bounded read-ahead of the
+        // record pass and never reorder overrides to accommodate a later master.
+        std::vector<uint32_t> flags(plugins.size());
+        ParallelFor(plugins.size(), 8, [&](size_t i) {
+            std::array<uint32_t, 3> prefix{};
+            std::ifstream in(plugins[i], std::ios::binary);
+            if (!in.read(reinterpret_cast<char*>(prefix.data()), sizeof(prefix)))
+                throw std::runtime_error(utf8(plugins[i]) + ": Missing file or TES4 header");
+            if (prefix[0] != tag("TES4")) throw std::runtime_error(utf8(plugins[i]) + ": Missing TES4");
+            flags[i] = prefix[2];
+        });
+        uint32_t fullCount = 0, lightCount = 0;
+        for (size_t i = 0; i < plugins.size(); ++i) {
+            const auto filename = utf8(plugins[i].filename());
+            const auto name = NormalizeVirtualPath(filename);
+            const bool light = lightPlugin(name, flags[i]);
+            if (light ? lightCount >= 4096 : fullCount >= 254)
+                throw std::runtime_error(filename + ": Plugin slot limit exceeded");
+            const Slot slot{light ? 0xfe000000u | (lightCount++ << 12) : fullCount++ << 24, light};
+            if (!slots.emplace(name, slot).second) throw std::runtime_error(filename + ": Duplicate plugin");
+            pluginNames.emplace(slot.prefix, filename);
+            filenames.Add(name);
+            if (name == "skyrim.esm" && !light) skyrim = slot.prefix;
+        }
+    }
+
+    // Consume TES4. A missing MAST must suppress the whole record set: dropping
+    // just that entry would redirect every subsequent local index to the wrong owner.
+    std::string bind(const std::string& name, Bytes& bytes, std::vector<uint8_t>& scratch) {
+        if (bytes.size() < 24 || field<uint32_t>(bytes) != tag("TES4")) throw std::runtime_error("Missing TES4");
+        const auto size = field<uint32_t>(bytes, 4), flags = field<uint32_t>(bytes, 8);
+        const auto self = slots.at(name);
+        if (lightPlugin(name, flags) != self.light) throw std::runtime_error("Plugin changed during scan");
+        bytes = bytes.subspan(24);
+        if (size > bytes.size()) throw std::runtime_error("Truncated TES4");
+        const auto h = header(unpack(bytes.first(size), (flags & 0x40000u) != 0, scratch));
+        bytes = bytes.subspan(size);
+        if (h.masters.size() > 255) throw std::runtime_error("Plugin slot limit exceeded");
+        masters.clear();
+        for (const auto& master : h.masters) {
+            const auto key = filenames.Match(master);
+            const auto it = slots.find(key);
+            if (it == slots.end() || key == name)
+                return std::format("{} ({} master {})", pluginNames.at(self.prefix),
+                                   key == name ? "self-referencing" : "missing", master);
+            masters.push_back(it->second);
+        }
+        masters.push_back(self);
+        return {};
+    }
+
+    uint32_t resolve(uint32_t id) const {
+        // TESFile::GetRuntimeFormID keeps built-ins global in Skyrim's load order.
+        // Merged plugins can retain a pre-merge self index (e.g. SMIM). Any
+        // index past the external MASTs still names this file, even for ESL.
+        if (!id || (skyrim == 0 && id < 0x800u)) return id;
+        const auto index = id >> 24;
+        const auto& slot = index < masters.size() ? masters[index] : masters.back();
+        return slot.prefix | (id & (slot.light ? 0xfffu : 0xffffffu));
+    }
+};
+
 bool readLand(Bytes data, Land& land) {
     unsigned fields = 0;
     bool valid = false;
@@ -383,7 +493,7 @@ private:
         if (!--file->users) files_[i].reset();
         return file;
     }
-    std::string name(size_t i) const { return NormalizeVirtualPath(plugins_[i].filename().string()); }
+    std::string name(size_t i) const { return NormalizeVirtualPath(utf8(plugins_[i].filename())); }
     bool omitted(const std::string& name) const { return std::ranges::find(omitted_, name) != omitted_.end(); }
     static void read(const fs::path& path, std::ifstream& in, std::span<uint8_t> to) {
         const auto part = [&](std::ifstream& stream, size_t from) {
@@ -541,13 +651,10 @@ struct WinningRefs {
         slot = uint32_t(n + 1);
     }
 };
-struct Scanner {
+struct Scanner : LoadOrder {
     explicit Scanner(RefIndex& index) : refs{index, {}} {}
 
     ScannedWorldspace result;
-    std::unordered_map<std::string, Slot> slots;
-    uint32_t fullCount{}, lightCount{};
-    std::vector<Slot> masters;
     std::unordered_map<uint32_t, BaseModel> bases;
     std::unordered_map<uint32_t, std::vector<PendingSwap>> swaps;
     std::unordered_map<uint32_t, TextureSet> textureSets;
@@ -561,7 +668,6 @@ struct Scanner {
     static constexpr uint32_t snowLodHd = 0x0006ae38;
     bool defaultSnowHd{}, plainSnowHd{};
     std::unordered_set<uint32_t> sharedCities;
-    uint32_t skyrim{UINT32_MAX};
     std::vector<uint8_t> scratch;
     Unpacked* unpacked{}; // Of the plugin being read.
     TerrainHeightfield* terrain{};
@@ -587,7 +693,6 @@ struct Scanner {
     std::unordered_map<std::string, uint32_t> places; // Location, region, cell and world editor IDs.
     std::unordered_set<uint32_t> swapPlaces; // Numeric filters can have no editor ID.
     std::unordered_map<uint32_t, uint32_t> swapWorldParents;
-    std::unordered_map<uint32_t, std::string> swapPlugins; // Original case for fixed rolls.
     std::unordered_map<uint32_t, uint32_t> parentLocation;
     // Only filled when a season is asked for.
     bool collectSeasons{};
@@ -630,14 +735,6 @@ struct Scanner {
     }
     bool selected(uint32_t world) const {
         return !result.worldspaceFormId || world == result.worldspaceFormId || trackCity(world);
-    }
-    uint32_t resolve(uint32_t id) const {
-        if (!id) return 0;
-        const auto index = id >> 24;
-        // Merged plugins can retain a pre-merge self index (e.g. SMIM).
-        // Indices beyond the external masters refer to this plugin.
-        const auto& slot = index < masters.size() ? masters[index] : masters.back();
-        return slot.prefix | (id & (slot.light ? 0xfffu : 0xffffffu));
     }
     bool strictForm(uint32_t local) const {
         const uint32_t index = local >> 24;
@@ -1091,6 +1188,7 @@ struct Scanner {
                 (cityBuildings || IsLandscapeMesh(base.path)))
                 swaps.emplace(key, std::move(pending));
             if (shortPlant && harvestable) smallHarvestables.insert(key);
+            base.ambientFlight = IsAmbientFlightMesh(base.path);
             bases.insert_or_assign(key, std::move(base));
         } else if (id == tag("WRLD")) {
             const uint32_t key = resolve(local);
@@ -1424,30 +1522,16 @@ struct Scanner {
         }
     }
 
-    void plugin(const fs::path& path, std::span<const uint8_t> file, std::span<const std::string> omittedRecords) {
-        Bytes bytes(file);
-        if (field<uint32_t>(bytes) != tag("TES4")) throw std::runtime_error("Missing TES4");
-        auto size = field<uint32_t>(bytes, 4), flags = field<uint32_t>(bytes, 8);
-        bytes = bytes.subspan(24);
-        if (size > bytes.size()) throw std::runtime_error("Truncated TES4");
-        auto h = header(payload(bytes.first(size), flags));
-        auto name = NormalizeVirtualPath(path.filename().string());
-        masters.clear();
-        for (const auto& master : h.masters) {
-            auto it = slots.find(NormalizeVirtualPath(master));
-            if (it == slots.end()) throw std::runtime_error("Missing or out-of-order master " + master);
-            masters.push_back(it->second);
+    void plugin(const fs::path& path, Bytes bytes, std::span<const std::string> omittedRecords) {
+        ++result.stats.plugins;
+        const auto name = NormalizeVirtualPath(utf8(path.filename()));
+        if (const auto problem = bind(name, bytes, scratch); !problem.empty()) {
+            // Bake captures the cooker's stderr in build.log even with discovery disabled.
+            std::cerr << "[Warning] Skipped " << problem << '\n';
+            return;
         }
-        bool light = (flags & 0x200) || name.ends_with(".esl");
-        if (masters.size() > 255 || (light ? lightCount >= 4096 : fullCount >= 254))
-            throw std::runtime_error("Plugin slot limit exceeded");
-        Slot slot{light ? 0xfe000000u | (lightCount++ << 12) : fullCount++ << 24, light};
-        if (!slots.emplace(name, slot).second) throw std::runtime_error("Duplicate plugin");
-        if (!swapFiles.empty() && swapFiles.front().version >= SwapVersion::v34)
-            swapPlugins.emplace(slot.prefix, path.filename().string());
-        if (name == "skyrim.esm" && !light) skyrim = slot.prefix;
-        if (collectSeasons) mastersOf[name] = masters;
-        masters.push_back(slot);
+        const auto slot = masters.back();
+        if (collectSeasons) mastersOf[name].assign(masters.begin(), masters.end() - 1);
         // Keep runtime indices intact for dependent plugins while suppressing generated LOD records.
         if (std::ranges::find(omittedRecords, name) == omittedRecords.end()) {
             if (parents && IsParentOwnerName(name)) {
@@ -1457,9 +1541,8 @@ struct Scanner {
                 if (name == "skyrim.esm" && slot.prefix == 0)
                     parentCandidates.emplace(0x14u, ParentSource{{0x14u, 0x7u, 0u}});
             }
-            walk(bytes.subspan(size));
+            walk(bytes);
         }
-        ++result.stats.plugins;
     }
     bool simpleStatic(const WorldInstance& r, uint32_t expectedFlags, bool allowAlternates = false) const {
         const auto& base = bases.at(r.baseFormId);
@@ -2195,23 +2278,52 @@ struct Scanner {
     void finishParents() {
         parents->worldspaceFormId = result.worldspaceFormId;
         parents->loadOrderHash = result.loadOrderHash;
-        std::unordered_set<uint32_t> requested;
+        std::unordered_set<uint32_t> withheld;
         for (auto& r : result.instances) {
             if (!r.enableParentFormId) continue;
             const auto& source = refs.at(r.formId);
             if (!source.validParentLink || !parentCandidates.contains(r.enableParentFormId)) {
                 if (!recoverLocalParent(r, source) && !source.validParentLink) {
                     // Withhold any aliased control.
+                    withheld.insert(r.enableParentFormId);
                     parentCandidates.erase(r.enableParentFormId);
                     r.enableParentFlags = 0xffu;
                 }
             }
-            if (SupportedParentFlags(r.enableParentFlags))
-                requested.insert(r.enableParentFormId);
         }
-        for (const auto id : requested) {
+
+        // A later malformed XESP can invalidate an earlier child's control.
+        // Diagnose only after all repairs and vetoes, in winning REFR order.
+        std::unordered_set<uint32_t> emitted;
+        std::map<std::tuple<uint32_t, uint32_t, std::string_view>, UnresolvedParentLink> unresolved;
+        for (const auto& r : result.instances) {
+            const auto id = r.enableParentFormId, flags = r.enableParentFlags;
+            if (!id && !flags) continue;
             auto it = parentCandidates.find(id);
-            if (it == parentCandidates.end() || !resolveParent(it->second)) continue;
+            std::string_view reason;
+            if (!id || withheld.contains(id)) reason = "aliased-or-invalid-link";
+            else if (!SupportedParentFlags(flags)) reason = "unsupported-flags";
+            else if (it == parentCandidates.end()) {
+                const auto* parent = refs.find(id);
+                if (!parent) reason = "missing-ref";
+                else if (parent->instance.flags & 0x20) reason = "deleted-ref";
+                else if (!(parent->instance.flags & 0x400)) reason = "non-persistent";
+                else reason = "invalid-control";
+            } else if (!resolveParent(it->second)) reason = "unresolved-chain";
+            if (!reason.empty()) {
+                auto& group = unresolved[{id, flags, reason}];
+                if (!group.count) {
+                    group = {id, flags, 0, r.formId, reason};
+                    if (id) group.ownerPlugin = pluginNames.at(ParentOwnerSlot(id));
+                    if (const auto* parent = refs.find(id))
+                        group.winningPlugin = pluginNames.at(parent->winningSlot);
+                    else if (it != parentCandidates.end())
+                        group.winningPlugin = pluginNames.at(it->second.winningSlot);
+                }
+                ++group.count;
+                continue;
+            }
+            if (!emitted.insert(id).second) continue;
             // Keep the immediate control. A live read of that reference can
             // supersede the derived initial state without re-walking the chain.
             const auto& control = it->second.control;
@@ -2221,6 +2333,7 @@ struct Scanner {
             parents->parents.push_back(control);
         }
         std::ranges::sort(parents->parents, {}, &EnableParent::formId);
+        for (auto& [key, group] : unresolved) result.stats.unresolvedParents.push_back(std::move(group));
     }
     void finishEmittance() {
         emittance->loadOrderHash = result.loadOrderHash;
@@ -2305,7 +2418,7 @@ struct Scanner {
             try {
                 good[i] = readLand(unpack(land.stored, land.compressed, unpacked), land);
             } catch (const std::exception& e) {
-                throw std::runtime_error(plugins[land.plugin].string() + ": " + e.what());
+                throw std::runtime_error(utf8(plugins[land.plugin]) + ": " + e.what());
             }
             std::vector<uint8_t>().swap(land.stored);
         });
@@ -2328,7 +2441,7 @@ struct Scanner {
     BaseSwaps readSwaps() {
         if (swapFiles.empty()) return BaseSwaps{};
         BaseSwaps rules(swapFiles.front().version);
-        for (const auto& [prefix, name] : swapPlugins) rules.AddPlugin(prefix, name);
+        for (const auto& [prefix, name] : pluginNames) rules.AddPlugin(prefix, name);
         const auto& names = forms->swaps;
         const auto find = [&](std::string_view text) -> uint32_t {
             if (const auto mark = text.find('~'); mark != text.npos) {
@@ -2529,6 +2642,7 @@ struct Scanner {
                 if (!city) ++result.stats.editorMarkers;
                 continue;
             }
+            if (base->second.ambientFlight) continue;
             r.type = base->second.type;
             r.cellX = cell->second.grid ? cell->second.x : gridCoord(r.pos[0]);
             r.cellY = cell->second.grid ? cell->second.y : gridCoord(r.pos[1]);
@@ -2607,6 +2721,7 @@ WorldScan::WorldScan(const std::vector<fs::path>& plugins, uint32_t worldspaceFo
     scanner.swapFiles = options.swapFiles;
     scanner.collectSeasons = options.seasons;
     scanner.result.worldspaceFormId = worldspaceFormId;
+    scanner.registerSlots(plugins);
     PluginBytes files(plugins, omittedRecords);
     for (size_t i = 0; i < plugins.size(); ++i) {
         scanner.pluginNumber = uint32_t(i);
@@ -2614,7 +2729,7 @@ WorldScan::WorldScan(const std::vector<fs::path>& plugins, uint32_t worldspaceFo
             const auto [bytes, unpacked] = files.Take(i);
             scanner.unpacked = unpacked;
             scanner.plugin(plugins[i], bytes, omittedRecords);
-        } catch (const std::exception& e) { throw std::runtime_error(plugins[i].string() + ": " + e.what()); }
+        } catch (const std::exception& e) { throw std::runtime_error(utf8(plugins[i]) + ": " + e.what()); }
     }
     scanner.unpacked = nullptr;
     scanner.result.loadOrderHash = files.Hash();
@@ -2683,13 +2798,10 @@ struct EnumWorldState {
     std::unordered_map<uint32_t, bool> refs; // refId -> active (non-deleted, non-initially-disabled)
 };
 
-struct WorldEnumerator {
+struct WorldEnumerator : LoadOrder {
     bool namesOnly{};
     std::vector<std::string>* warnings{};
     std::unordered_set<uint32_t> broken;
-    std::unordered_map<std::string, Slot> slots;
-    uint32_t fullCount{}, lightCount{};
-    std::vector<Slot> masters;
     std::vector<uint8_t> scratch;
     std::unordered_map<uint32_t, EnumWorldState> worlds;
     std::string currentPlugin;
@@ -2709,13 +2821,6 @@ struct WorldEnumerator {
             out != uncompressed)
             throw std::runtime_error("zlib decompression failed");
         return scratch;
-    }
-
-    uint32_t resolve(uint32_t id) const {
-        if (!id) return 0;
-        const auto index = id >> 24;
-        const auto& slot = index < masters.size() ? masters[index] : masters.back();
-        return slot.prefix | (id & (slot.light ? 0xfffu : 0xffffffu));
     }
 
     void walk(Bytes bytes, uint32_t curWorld = 0, uint32_t curCell = 0, unsigned depth = 0) {
@@ -2751,12 +2856,10 @@ struct WorldEnumerator {
             }
             if (id == tag("WRLD")) {
                 const uint32_t key = resolve(form);
-                auto [it, created] = worlds.try_emplace(key);
-                auto& w = it->second;
-                if (created) {
-                    w.formId = key;
-                    w.ownerPlugin = currentPlugin;
-                }
+                auto& w = worlds[key];
+                w.formId = key;
+                // An override may be the first record we see for a later master.
+                w.ownerPlugin = pluginNames.at(ParentOwnerSlot(key));
                 w.deleted = (label & 0x20u) != 0;
                 if (!w.deleted) try {
                     // A winning override may remove the parent or small-world flag.
@@ -2833,29 +2936,14 @@ struct WorldEnumerator {
             if (!f.seekg(0).read(reinterpret_cast<char*>(file.data()), length)) throw std::runtime_error("Read failed");
         }
         auto bytes = mapping ? mapping->bytes() : Bytes(file);
-        if (bytes.size() < 24) throw std::runtime_error("Missing file or TES4 header");
-        if (field<uint32_t>(bytes) != tag("TES4")) throw std::runtime_error("Missing TES4");
-        const auto size = field<uint32_t>(bytes, 4);
-        const auto flags = field<uint32_t>(bytes, 8);
-        bytes = bytes.subspan(24);
-        if (size > bytes.size()) throw std::runtime_error("Truncated TES4");
-        const auto h = header(payload(bytes.first(size), flags));
-        const auto name = NormalizeVirtualPath(path.filename().string());
-        masters.clear();
-        for (const auto& master : h.masters) {
-            const auto it = slots.find(NormalizeVirtualPath(master));
-            if (it == slots.end()) throw std::runtime_error("Missing or out-of-order master " + master);
-            masters.push_back(it->second);
+        currentPlugin = utf8(path.filename());
+        const auto name = NormalizeVirtualPath(currentPlugin);
+        if (const auto problem = bind(name, bytes, scratch); !problem.empty()) {
+            if (warnings) warnings->push_back(problem);
+            return;
         }
-        const bool light = (flags & 0x200u) || name.ends_with(".esl");
-        if (masters.size() > 255 || (light ? lightCount >= 4096 : fullCount >= 254))
-            throw std::runtime_error("Plugin slot limit exceeded");
-        const Slot slot{light ? 0xfe000000u | (lightCount++ << 12) : fullCount++ << 24, light};
-        if (!slots.emplace(name, slot).second) throw std::runtime_error("Duplicate plugin");
-        masters.push_back(slot);
         if (std::ranges::find(omittedRecords, name) != omittedRecords.end()) return;
-        currentPlugin = path.filename().string();
-        walk(bytes.subspan(size));
+        walk(bytes);
     }
 };
 
@@ -2865,9 +2953,10 @@ std::vector<WorldspaceSummary> readWorlds(const std::vector<fs::path>& plugins,
     WorldEnumerator en;
     en.namesOnly = namesOnly;
     en.warnings = warnings;
+    en.registerSlots(plugins);
     for (const auto& path : plugins) {
         try { en.plugin(path, omittedRecords); }
-        catch (const std::exception& e) { throw std::runtime_error(path.string() + ": " + e.what()); }
+        catch (const std::exception& e) { throw std::runtime_error(utf8(path) + ": " + e.what()); }
     }
     std::vector<WorldspaceSummary> out;
     out.reserve(en.worlds.size());

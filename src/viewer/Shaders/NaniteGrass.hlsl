@@ -93,6 +93,7 @@ cbuffer GrassCB : register(b3)
     uint   GrassLeavingCount;
     uint   GrassMipBiasRow;
     uint4  GrassLeaving[8];   // cell << 16 | share of its plants still drawn
+    float  GrassBrightnessScale;
 };
 
 uint  GrassMeshIndex(uint packed)   { return packed & 0xFF; }
@@ -651,7 +652,7 @@ static const float3 kGrassMeanPaint = float3(0.68f, 0.66f, 0.58f);
 // diffuse is linear, paint the plant's painted vertex color in linear light.
 GrassPSOut ShadeGrass(float3 diffuse, float3 paint, uint packed, float4 position)
 {
-    const float3 albedo = diffuse * paint * GrassBrightness(packed);
+    const float3 albedo = diffuse * paint * GrassBrightness(packed) * GrassBrightnessScale;
     const float3 offset = GrassPixelOffset(position);
     const float3 ground = GrassGround(offset);
     // Short blades need a contact transition near the actual horizon.

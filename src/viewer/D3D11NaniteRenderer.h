@@ -292,10 +292,13 @@ namespace snan::viewer
         std::uint32_t hasDistantSun;
         DistantSun::Projection distantSun;
         float dissolveWeight;
-        float pad[3];
+        std::uint32_t inspectionMode; // final framebuffer palette, independent of culling
+        float distantSunBlend;        // from distantSunPrevious to distantSun, 1 = only the current map
+        float pad;
+        DistantSun::Projection distantSunPrevious;
     };
     static_assert(sizeof(NaniteFrameConstants) % 16 == 0);
-    static_assert(sizeof(NaniteFrameConstants) == 624);
+    static_assert(sizeof(NaniteFrameConstants) == 688);
 
     // Captured from the same frame's unmodified BSFogProperty and standard-Z
     // projection. Inputs only live across the synchronous late draw.
@@ -373,8 +376,11 @@ namespace snan::viewer
         std::uint32_t leavingCount;
         std::uint32_t mipBiasRow;
         std::uint32_t leaving[kMaxGrassLeaving]; // cell << 16 | share of its plants still drawn, 16 bit
+        float brightnessScale;
+        float pad[3];
     };
-    static_assert(sizeof(GrassConstants) == 192);
+    static_assert(offsetof(GrassConstants, brightnessScale) == 192);
+    static_assert(sizeof(GrassConstants) == 208);
 
     enum GrassStatIndex : std::uint32_t
     {
@@ -703,6 +709,12 @@ namespace snan::viewer
             const D3D11_QUERY_DATA_TIMESTAMP_DISJOINT& clock, const std::array<UINT64, 10>& ticks);
     };
 
+    // Upscalers store width / display width as a float and the game multiplies it back, so 626 rows can arrive as
+    // 625.99994. Every whole-pixel path (Hi-Z, software raster, grass reuse) then turned off and the last row was
+    // cut from the view size. The tolerance is below the rasterizer's own 1/256 pixel grid. A size that really is
+    // fractional stays as it is.
+    [[nodiscard]] D3D11_VIEWPORT WholePixelViewport(D3D11_VIEWPORT viewport) noexcept;
+
     // Everything SkyrimNanite.dll hands to the renderer for one distant-world (or water reflection) pass.
     // Matrices are row-major, row-vector convention (clip = float4(world - posAdjust, 1) * M), exactly as in
     // Skyrim's BSGraphics camera state. All views are borrowed for the duration of the call only.
@@ -737,7 +749,7 @@ namespace snan::viewer
         bool landSurface = false;
         bool smoothCellHandoff = false;
         std::uint64_t mainFrameNumber = 0;
-        double mainFrameSeconds = 0; // monotonic time supplied by the host for the handoff fade
+        double mainFrameSeconds = 0; // monotonic time for the handoff fade and inspection sweep
         bool repairWaterHorizon = false;
         std::optional<float> lodWaterHeight; // world-space Z of native LOD water when known
         bool blendNearFog = false; // Full-resolution deferred exterior fog only.
@@ -807,6 +819,10 @@ namespace snan::viewer
         float errorThresholdPx = 2.0f;
         float distantRenderScale = 1.0f;
         DebugMode debugMode = DebugMode::Lit;
+        // Live hosts call DrawInspection after their postprocessing. Offline callers
+        // keep the original immediate debug output in the supplied color target.
+        bool inspectAtPresent = false;
+        float debugSplit = 0.f, debugSplitFeatherPx = 0.f;
         bool enableGrass = true;                            // distant grass (when a grass cache is uploaded)
         // Private main-view comparisons. Neither option changes a reflection or a shadow pass.
         bool fullGeometry = false;
@@ -1006,6 +1022,7 @@ namespace snan::viewer
         void ClearGrass();
         void SetDistantGrass(bool enabled, float maxDistance, float nativeLimit = 0.0f, float fullDistance = 0.0f);
         void SetGrassLod(bool enabled) noexcept { m_useGrassLod = enabled; }
+        void SetGrassBrightness(float scale) noexcept;
         void SetGrassThinning(float pixels) noexcept { m_grassThinPixels = pixels; }
         [[nodiscard]] bool HasGrass() const noexcept { return m_grass.loaded; }
         [[nodiscard]] const GrassSummary& GrassInfo() const noexcept { return m_grassSummary; }
@@ -1026,6 +1043,8 @@ namespace snan::viewer
         [[nodiscard]] bool NativeLightingResolved() const noexcept { return m_native.resolved; }
         // Grass and effects over the finished host image. Only once, after a resolved main pass in the same frame.
         bool RenderOverlays(const ExternalRenderParams& params);
+        // Draw only the matching main view, after the host has finished shading and grading.
+        bool DrawInspection(ID3D11RenderTargetView* target, std::uint64_t frame);
         [[nodiscard]] std::uint32_t FullGeometryBatches() const noexcept {
             return m_sceneCommitted && !m_stream.enabled ? static_cast<std::uint32_t>(m_originalBatches.size()) : 0;
         }
@@ -1125,7 +1144,8 @@ namespace snan::viewer
         // Targets and fixed-function choices for one cull + draw execution.
         struct PassTargets
         {
-            ID3D11RenderTargetView* rtvs[5] = {};
+            ID3D11RenderTargetView* rtvs[6] = {};
+            DebugMode inspect = DebugMode::Lit;
             std::uint32_t rtvCount = 0;
             ID3D11DepthStencilView* dsv = nullptr;
             ID3D11ShaderResourceView* depthSrv = nullptr;
@@ -1186,7 +1206,8 @@ namespace snan::viewer
             GpuPassTimings timings{};
         };
 
-        bool RenderExternalView(const ExternalRenderParams& params, bool prewarm);
+        bool RenderExternalView(const ExternalRenderParams& params, bool prewarm, DebugMode inspect = DebugMode::Lit);
+        bool PrepareInspection(const ExternalRenderParams& params, const DirectX::XMFLOAT4X4& projection);
         bool CreateDevice(std::string* outError);
         bool CompileShaders(std::string* outError);
         bool CreateStaticResources(std::string* outError);
@@ -1412,6 +1433,14 @@ namespace snan::viewer
         ComPtr<ID3D11ComputeShader> m_csEmitTriangles;
         ComPtr<ID3D11ComputeShader> m_csHiZPair;
         ComPtr<ID3D11ComputeShader> m_csHybridCull, m_csHybridPrefix, m_csSwDepth, m_csSwPayload;
+        struct Inspection {
+            ComPtr<ID3D11RenderTargetView> rtv;
+            ComPtr<ID3D11ShaderResourceView> srv, scene;
+            NaniteCompositeConstants constants{};
+            std::uint64_t frame{};
+            bool ready{}, owned{};
+        } m_inspection;
+        ComPtr<ID3D11PixelShader> m_psInspect[2][2], m_psInspectResolve[2], m_psWipe;
         ComPtr<ID3D11PixelShader> m_psVisResolve[3]; // standalone, forward MRT, native material
         GpuBuffer m_swSurvivors, m_visDepth, m_visPayload;
         ComPtr<ID3D11ComputeShader> m_csSwPacked;
@@ -1435,6 +1464,7 @@ namespace snan::viewer
             ComPtr<ID3D11Buffer> constants, zeros;
             std::array<NativeTarget, 5> targets;
             std::uint32_t width{}, height{}, viewW{}, viewH{};
+            D3D11_VIEWPORT viewport{}; // of the pass these surfaces were drawn in
             NaniteFrameConstants frame{};
             DirectX::XMFLOAT4X4 viewProjRel{};
             UINT mipBiasRow = 36; // Developer shaders require c36.w.
@@ -1557,7 +1587,7 @@ namespace snan::viewer
         GpuBuffer m_sunCasterCells;
         ComPtr<ID3D11ComputeShader> m_csSunCount, m_csSunCull, m_csSunArgs;
         ComPtr<ID3D11VertexShader> m_vsSun;
-        ComPtr<ID3D11PixelShader> m_psSun;
+        ComPtr<ID3D11PixelShader> m_psSun, m_psSunRange;
         bool PrepareDistantSun(const ExternalRenderParams* view);
         void DrawDistantSun();
         ComPtr<ID3D11PixelShader> m_psNativeSun, m_psCoarseGround;
@@ -1655,6 +1685,7 @@ namespace snan::viewer
         GrassState m_grass;
         bool m_useGrassLod = true; // Standalone callers opt in by passing the companion at upload.
         float m_grassThinPixels = 5.f;
+        float m_grassBrightness = 1.f;
         GrassSummary m_grassSummary{};
         GpuBuffer m_grassVertices;
         GpuBuffer m_grassIndices;

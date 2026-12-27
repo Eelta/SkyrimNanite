@@ -11,6 +11,29 @@
 #include <vector>
 
 namespace snan::skse {
+enum class LodDraw { None, Objects, Trees };
+// The game's distant objects hang below its own LOD nodes and belong to no reference. A material alone proves
+// nothing: a full model can use one too, as the aqueduct of Northern Scenery does, and must stay visible.
+template <class Node, class Placed>
+LodDraw ClassifyLodDraw(const Node* geometry, bool lodMaterial, const Node* objects, const Node* trees, const Node* land,
+                        Placed placed) {
+    if (lodMaterial) {
+        for (unsigned depth = 0; geometry && depth < 128; ++depth, geometry = geometry->parent) {
+            if (geometry == objects || geometry == trees || geometry == land) break;
+            if (placed(*geometry)) return LodDraw::None;
+        }
+        return LodDraw::Objects;
+    }
+    if (!geometry || (!objects && !trees)) return LodDraw::None;
+    const Node* node = geometry->parent;
+    for (unsigned depth = 0; node && depth < 12; ++depth, node = node->parent) {
+        if (node == land) return LodDraw::None;
+        if (node == objects) return LodDraw::Objects;
+        if (node == trees) return LodDraw::Trees;
+    }
+    return LodDraw::None;
+}
+
 // Runs once per adaptive main view. No RE objects, handles or borrowed
 // storage survive this call. Entries are scoped to one committed scene.
 class ObjectHandoff {
@@ -24,13 +47,19 @@ class ObjectHandoff {
     };
     static constexpr double maxHoldSeconds = 1.0;
     static constexpr double watchSeconds = .5;
-    static constexpr unsigned maxProbes = 2048;
+    static constexpr unsigned maxProbes = 2048; // At uGridsToLoad=5. A larger grid gets as much for each cell.
     static constexpr unsigned fadeProbeFrames = 8; // A fading object is looked at again only this often.
     static constexpr double gatherSeconds = .15;   // Most objects of a cell get ready within this time.
 
     // Above zero: ours blends out over the ready native copy instead of vanishing in one frame. One fade runs
     // at a time, for every object that was ready when it began, so the renderer needs one weight and one bit.
     double dissolveSeconds = 0.;
+
+    // The cells that a diagonal step adds to the loaded square. As many leave it.
+    static unsigned EdgeCells(const ActiveCellMask& cells) {
+        return 2 * std::max(5u, static_cast<unsigned>(cells.loadedHalfExtentUnits / 2048.f)) - 1;
+    }
+    static unsigned ProbeBudget(const ActiveCellMask& cells) { return maxProbes * EdgeCells(cells) / 9; }
 
     void Reset() {
         frame_ = 0;
@@ -83,7 +112,7 @@ class ObjectHandoff {
         for (std::size_t i = 0; i < mask.size(); ++i) changes += std::popcount(before[i] ^ mask[i]);
         const bool valid = frame_ && frame == frame_ + 1 && cells.worldspaceFormId &&
                            previous_.worldspaceFormId == cells.worldspaceFormId && previous_.excludedCount &&
-                           cells.excludedCount && changes <= 18 && now >= time_ && now - time_ < 0.5;
+                           cells.excludedCount && changes <= 2 * EdgeCells(cells) && now >= time_ && now - time_ < 0.5;
         if (!valid) {
             waiting_.clear();
             leaving_.clear();
@@ -131,10 +160,11 @@ class ObjectHandoff {
                 ++s.held;
                 return false;
             });
+            const auto budget = ProbeBudget(cells);
             auto visit = [&](std::uint32_t cell, bool complete) {
                 const auto rows = candidates(cell);
                 for (std::size_t i = 0; i < rows.size();) {
-                    if (s.probes >= maxProbes) {
+                    if (s.probes >= budget) {
                         s.skipped += static_cast<unsigned>(rows.size() - i);
                         break;
                     }

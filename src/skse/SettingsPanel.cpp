@@ -220,6 +220,7 @@ void Contents(const SettingsPanel::View& v, SettingsPanel::Result& r) {
         ImGui::TextDisabled("%s", key.c_str());
     }
     Note(!enabled ? "Off. You see the game's own distance." :
+         !v.fallback.empty() ? "You see the game's own distance. " + v.fallback :
          v.ready ? "On" : !v.stale.empty() ? "Waiting for a new build. You see the game's own distance." :
          "Shows as soon as you are outside in a world that was built.");
 
@@ -233,6 +234,14 @@ void Contents(const SettingsPanel::View& v, SettingsPanel::Result& r) {
         if (ImGui::IsItemDeactivatedAfterEdit())
             r.changes.push_back({"SkyrimNanite", "GrassMaxDistance", std::format("{:.0f}", distance * 4096.f)});
         Hint("Shorter is faster.");
+
+        float brightness = s.grassBrightness;
+        ImGui::SetNextItemWidth(-ImGui::CalcTextSize("Grass brightness  ").x);
+        ImGui::SliderFloat("Grass brightness", &brightness, 0.25f, 2.f, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
+        if (ImGui::IsItemActive()) r.preview.grassBrightness = brightness;
+        if (ImGui::IsItemDeactivatedAfterEdit())
+            r.changes.push_back({"SkyrimNanite", "GrassBrightness", std::format("{:.2f}", brightness)});
+        Hint("Match distant grass brightness to your ENB, Community Shaders, or grass mods.");
     }
     toggle("Distant fires and waterfalls", s.enableDistantFx, "EnableDistantFX", "Fires, smoke and waterfalls on distant buildings and cliffs.");
     if (v.noiseFound) toggle("Even distant ground", s.evenGroundNoise, "EvenGroundNoise",
@@ -249,7 +258,7 @@ void Contents(const SettingsPanel::View& v, SettingsPanel::Result& r) {
     toggle("SoftwareRaster", s.softwareRaster, "SoftwareRaster",
            "Experimental. Draw small opaque clusters in compute. Large objects and foliage stay on hardware.");
     using Mode = RasterStatus::Mode;
-    if (!enabled || !v.ready) ImGui::TextDisabled("Inactive");
+    if (!enabled || !v.ready || !v.fallback.empty()) ImGui::TextDisabled("Inactive");
     else if (v.raster.mode == Mode::Waiting) ImGui::TextDisabled("Waiting for main view");
     else if (v.raster.mode == Mode::Hardware) ImGui::TextUnformatted("HW");
     else ImGui::Text("Hybrid (%s)   SW %u   HW %u", v.raster.mode == Mode::Nvapi ? "NVAPI 64-bit" : "SM5",
@@ -262,6 +271,26 @@ void Contents(const SettingsPanel::View& v, SettingsPanel::Result& r) {
     ImGui::SetNextItemWidth(ImGui::CalcTextSize("Heatmap (SW/HW)").x + ImGui::GetFrameHeight() * 2);
     if (ImGui::Combo("Debug view", &mode, views, int(std::size(views)))) r.debugMode = unsigned(mode);
     Hint("Session only. Heatmap shows software in orange and hardware in blue. LOD, normals, overdraw and wireframe use hardware.");
+    if (mode != 0) {
+        ImGui::BeginDisabled(s.debugSplitSweep);
+        float percent = 100.f * s.debugSplit;
+        ImGui::SetNextItemWidth(-ImGui::CalcTextSize("Split wipe  ").x);
+        ImGui::SliderFloat("Split wipe", &percent, 0.f, 100.f, "%.1f%%", ImGuiSliderFlags_AlwaysClamp);
+        if (ImGui::IsItemActive()) r.preview.debugSplit = percent / 100.f;
+        if (ImGui::IsItemDeactivatedAfterEdit())
+            r.changes.push_back({"SkyrimNanite", "DebugSplit", std::format("{:.3f}", percent / 100.f)});
+        Hint("0% shows the full debug view. Drag right to reveal Lit on the left. 100% is fully Lit.");
+        ImGui::EndDisabled();
+
+        float feather = s.debugSplitFeatherPx;
+        ImGui::SetNextItemWidth(-ImGui::CalcTextSize("Soft fade  ").x);
+        ImGui::SliderFloat("Soft fade", &feather, 0.f, 300.f, "%.0f px", ImGuiSliderFlags_AlwaysClamp);
+        if (ImGui::IsItemActive()) r.preview.debugSplitFeatherPx = feather;
+        if (ImGui::IsItemDeactivatedAfterEdit())
+            r.changes.push_back({"SkyrimNanite", "DebugSplitFeatherPx", std::format("{:.0f}", feather)});
+        Hint("0 px draws a crisp divider. Increase the width for a softer blend.");
+        toggle("Auto-sweep", s.debugSplitSweep, "DebugSplitSweep", "Sweep left and right every seven seconds.");
+    }
 
     ImGui::SeparatorText("Build");
     ImGui::PushTextWrapPos(0);

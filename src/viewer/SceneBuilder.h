@@ -83,6 +83,11 @@ namespace snan::viewer
         std::int16_t cellY = 0;
     };
 
+    struct UnresolvedParentSummary
+    {
+        std::uint32_t parentFormId{}, firstChildFormId{}, count{}, flags{}; // Flags of the first child.
+    };
+
     struct Scene
     {
         std::string name;
@@ -121,6 +126,7 @@ namespace snan::viewer
         std::uint32_t filteredInstances = 0;    // editor markers & FX (never part of the distant world)
         std::uint32_t conditionalInstances = 0; // ordinary XESP placements after mesh and path filtering
         std::uint32_t unresolvedParents = 0;    // linked placements missing a condition in an installed SPAR
+        std::vector<UnresolvedParentSummary> unresolvedParentDetails; // One entry per parent, sorted by FormID.
         std::uint32_t texturedMaterials = 0;    // materials resolved to a non-fallback atlas slice
         std::uint32_t totalMaterials = 0;
         std::uint64_t diskBytes = 0;
@@ -155,7 +161,7 @@ namespace snan::viewer
     [[nodiscard]] Scene BuildAssetGalleryScene(std::vector<SnanAsset> assets, std::vector<std::string> names);
 
     // Real cooked Skyrim world (Stage 2a .swld placements + Stage 2c .sman/.snan cache + optional .satl atlas).
-    // * Every WorldInstance becomes one SceneInstance with Skyrim's REFR transform (see MakeSkyrimRefTransform).
+    // * Surviving placements use Skyrim's REFR transform (see MakeSkyrimRefTransform).
     // * cellIndex = CellGridIndex(cellX, cellY), identical to the live ActiveCellMask bit layout.
     // * Separate SWLD v4 houses use kInvalidCell after source and ownership checks.
     // * Each material's diffusePath is resolved to its atlas slice (0 = white fallback).
@@ -171,9 +177,9 @@ namespace snan::viewer
         // Nonzero for live replacement and captured views. Require this world, a diffuse atlas, and every referenced
         // renderable mesh marked cooked in the manifest. Explicit cook failures remain skippable.
         std::uint32_t runtimeWorldspace = 0;
-        // Live replacement requires a present SPAR to cover every surviving
-        // link. Offline inspection can also reproduce incomplete old caches.
-        bool requireParentCoverage = false;
+        // Omit placements without a usable condition in an installed SPAR.
+        // Archived offline replays can opt into the old unconditional fallback.
+        bool requireParentCoverage = true;
         bool replayLegacyParentFlags = false;
     };
     bool BuildRealTamrielScene(const std::filesystem::path& swldPath, const std::filesystem::path& manifestPath,

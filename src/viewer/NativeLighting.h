@@ -4,6 +4,7 @@
 #include <d3d11.h>
 #include <wrl/client.h>
 #include <array>
+#include <cstddef>
 #include <DirectXMath.h>
 
 namespace snan::viewer
@@ -29,6 +30,9 @@ namespace snan::viewer
         float emissionScale;
         DirectX::XMFLOAT3 sunColor;
         float specularScale;
+        float grassBrightnessScale;
+        float pad[3];
     };
-    static_assert(sizeof(NativeResolveConstants) == 240);
+    static_assert(offsetof(NativeResolveConstants, grassBrightnessScale) == 240);
+    static_assert(sizeof(NativeResolveConstants) == 256);
 }

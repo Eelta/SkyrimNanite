@@ -1,10 +1,13 @@
 #include "Bake.h"
 #include "pipeline/ProfileSources.h"
+#include "skse/SessionDiagnostics.h"
+#include "skse/Startup.h"
 #include "world/EsmWorldScanner.h"
 #include <Windows.h>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <chrono>
+#include <format>
 #include <fstream>
 #include <random>
 #include <thread>
@@ -333,6 +336,29 @@ TEST_CASE("A build is current until something it used changes", "[synthetic][aut
     CHECK_FALSE(LoadRecord(folder));
 }
 
+TEST_CASE("Only this builder version remembers a failed build", "[synthetic][autocook]") {
+    Folder temp;
+    const auto game = makeGame(temp.path);
+    const auto plan = MakePlan(game, {});
+    const auto folder = temp.path / "cache";
+    const auto file = folder / "failed.ini";
+    const auto key = InputKey(game, plan);
+    const auto retry = [&] {
+        const auto check = Inspect(game, plan, folder);
+        CHECK_FALSE(check.Current());
+        CHECK(check.failed.empty());
+        CHECK(check.key == key);
+    };
+    const auto legacy = std::format("[Failed]\r\nKey={:016x}\r\nMessage=Missing master\r\n", key);
+    write(file, legacy); // 0.2.3 did not store a version.
+    retry();
+    write(file, legacy + "Version=0.2.2\r\n");
+    retry();
+    SaveFailure(folder, {key, "Missing master"});
+    CHECK(ReadText(file).contains("Version=" + skse::diagnostics::Version() + "\r\n"));
+    CHECK(Inspect(game, plan, folder).failed == "Missing master");
+}
+
 TEST_CASE("Upgrading a 0.2.0 cache rebuilds even an explicit world list once", "[synthetic][autocook]") {
     Folder temp;
     const auto game = makeGame(temp.path);
@@ -356,8 +382,10 @@ TEST_CASE("Upgrading a 0.2.0 cache rebuilds even an explicit world list once", "
     CHECK_FALSE(upgrade.Current());
     CHECK(upgrade.additions.empty());
     CHECK(upgrade.key != record->key);
-    record->key = upgrade.key;
+    // Published one-click-3 key for the same inputs. Old failures must not invalidate a working cache.
+    record->key = 0x3249e22270364347ull;
     SaveRecord(folder, *record);
+    write(folder / "failed.ini", "[Failed]\r\nKey=3249e22270364347\r\nMessage=Old failure\r\n");
     CHECK(Inspect(game, plan, folder).Current());
 }
 
@@ -435,6 +463,95 @@ TEST_CASE("Outside a virtual file system the real path is the path", "[synthetic
     CHECK(fs::equivalent(PhysicalPath(temp.path / "file.txt"), temp.path / "file.txt"));
     CHECK(fs::equivalent(PhysicalPath(temp.path), temp.path));
     CHECK(PhysicalPath(temp.path / "none").empty());
+}
+
+TEST_CASE("Startup sends players to the log for this launch only", "[synthetic][autocook][startup]") {
+    using Result = skse::BuilderResult;
+    const auto log = fs::path("Logs/build.log");
+    const auto missing = Result{Result::Missing, ERROR_FILE_NOT_FOUND}.Status(log);
+    CHECK(missing.contains("SkyrimNaniteBuilder.exe missing"));
+    CHECK_FALSE(missing.contains("build.log"));
+    const auto blocked = Result{Result::Blocked, ERROR_ACCESS_DENIED}.Status(log);
+    CHECK(blocked.contains("Windows blocked SkyrimNaniteBuilder.exe (error 5)"));
+    CHECK_FALSE(blocked.contains("build.log"));
+    const auto timeout = Result{Result::TimedOut}.Status(log);
+    CHECK(timeout.contains("timed out without progress"));
+    CHECK(timeout.contains("SkyrimNanite.log"));
+    CHECK_FALSE(timeout.contains("build.log"));
+    const Result failed{Result::Exited, Failed};
+    CHECK(failed.Status(log).contains("build.log"));
+    CHECK(failed.Status({}).contains("SkyrimNanite.log"));
+    CHECK_FALSE(failed.Status({}).contains("build.log"));
+    CHECK(Result{Result::Exited, Skipped}.Status(log).starts_with("Skipped"));
+    CHECK(Result{Result::Exited, Built}.Status(log).empty());
+    const skse::BuilderLog old{123, 10};
+    CHECK_FALSE(old.FreshSince(old));
+    CHECK_FALSE(skse::BuilderLog{}.FreshSince(old));
+    CHECK(skse::BuilderLog{123, 20}.FreshSince(old));
+    CHECK(skse::BuilderLog{321, 10}.FreshSince(old));
+}
+
+TEST_CASE("Startup times out only after ten continuous minutes without builder activity", "[synthetic][autocook][startup]") {
+    using namespace std::chrono_literals;
+    skse::BuilderWatchdog guard;
+    auto now = guard.lastProgress;
+    skse::BuilderActivity sample;
+    const auto idle = [&] {
+        for (int i = 0; i < 119; ++i) {
+            sample.cpu100ns += 156250; // One incidental UI tick per poll.
+            REQUIRE_FALSE(guard.Stalled(now += 5s, sample));
+        }
+    };
+    idle();
+    SECTION("A stuck worker with a ticking UI times out") {
+        CHECK(guard.Stalled(now += 5s, sample));
+    }
+    SECTION("A long cook can report work in different ways, even at the timeout boundary") {
+        sample.cpu100ns += 50'000'000;
+        REQUIRE_FALSE(guard.Stalled(now += 5s, sample));
+        idle();
+        ++sample.ioBytes;
+        REQUIRE_FALSE(guard.Stalled(now += 5s, sample));
+        idle();
+        ++sample.log.size;
+        REQUIRE_FALSE(guard.Stalled(now += 5s, sample));
+        idle();
+        CHECK(guard.Stalled(now += 5s, sample));
+    }
+    SECTION("Sleep does not consume the timeout") {
+        REQUIRE_FALSE(guard.Stalled(now += 1h, sample));
+        idle();
+        CHECK(guard.Stalled(now += 5s, sample));
+    }
+}
+
+TEST_CASE("Discovery names absent plugins and affected dependents in build.log", "[synthetic][autocook]") {
+    Folder temp;
+    BakeRequest r;
+    r.game = makeGame(temp.path);
+    write(r.game.pluginLists / "plugins.txt", "*Absent.esl\n*Mod.esp\n");
+    // Minimal TES4 records. Stop at the missing cooker after discovery.
+    const auto plugin = [](bool dependent) {
+        std::string header("TES4");
+        header.resize(24);
+        std::string data("HEDR\x0c");
+        data.resize(18);
+        if (dependent) data.append("MAST\x0b\0Absent.esl\0", 17);
+        header[4] = char(data.size());
+        return header + data;
+    };
+    write(r.game.data / "Skyrim.esm", plugin(false));
+    write(r.game.data / "Mod.esp", plugin(true));
+    r.plan = MakePlan(r.game, {});
+    r.tools = temp.path / "no tools";
+    r.folder = r.previous = temp.path / "cache";
+    r.log = temp.path / "build.log";
+    const auto result = Bake(r, [](const BakeProgress&) {}, {});
+    CHECK(result.temporary);
+    const auto log = ReadText(r.log);
+    CHECK(log.contains("[Warning] Missing active plugin: absent.esl"));
+    CHECK(log.contains("[Warning] Skipped Mod.esp (missing master Absent.esl)"));
+    CHECK(log.contains("snan_cook_world.exe"));
 }
 
 TEST_CASE("A damaged install is tried again and leaves nothing behind", "[synthetic][autocook]") {

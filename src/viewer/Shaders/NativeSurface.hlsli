@@ -13,6 +13,7 @@ cbuffer NaniteResolveCB : register(b0)
     float  EmissionScale;
     float3 NaniteSunColor;
     float  SpecularScale;
+    float  GrassBrightnessScale;
 };
 
 // Slots the static permutation declares but this wrapper never samples.

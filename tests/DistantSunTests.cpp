@@ -2,10 +2,14 @@
 #include "viewer/StandaloneD3D11.h"
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+#include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <limits>
+#include <vector>
 
 using namespace snan::viewer;
 using namespace snan;
@@ -376,4 +380,533 @@ TEST_CASE("Distant sun casts an off-camera cutout, respects ownership and caches
     ground.ground = false;
     CHECK(shade(0.f) == 0.f); // MIN never relights native shade
     for (const auto& message : renderer.DrainDebugMessages()) FAIL_CHECK(message);
+}
+
+namespace
+{
+    // A wide floor seen from straight above, and boards at any height and angle over it, a hundred thousand units
+    // from the world's origin like most of Skyrim. Gives the share of sunlight left at each pixel.
+    struct SunScene
+    {
+        static constexpr float eyeX = 101234.0f, eyeY = -87654.0f, eyeZ = 9000.0f;
+        ComPtr<ID3D11Device> dev;
+        ComPtr<ID3D11DeviceContext> ctx;
+        ComPtr<ID3D11Texture2D> color, staging, depth;
+        ComPtr<ID3D11RenderTargetView> rtv;
+        ComPtr<ID3D11DepthStencilView> dsv;
+        D3D11NaniteRenderer renderer;
+        ExternalRenderParams p;
+        UINT width{}, height{};
+        std::vector<float> open; // without the map
+
+        static bool Create(SunScene& s, UINT w, UINT h, float unitsPerPixel, UINT flags = D3D11_CREATE_DEVICE_DEBUG)
+        {
+            if (FAILED(CreateStandaloneDevice(flags, &s.dev, &s.ctx))) return false;
+            s.width = w;
+            s.height = h;
+            D3D11_TEXTURE2D_DESC d{};
+            d.Width = w;
+            d.Height = h;
+            d.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+            d.SampleDesc.Count = d.ArraySize = d.MipLevels = 1;
+            d.BindFlags = D3D11_BIND_RENDER_TARGET;
+            REQUIRE(SUCCEEDED(s.dev->CreateTexture2D(&d, nullptr, &s.color)));
+            REQUIRE(SUCCEEDED(s.dev->CreateRenderTargetView(s.color.Get(), nullptr, &s.rtv)));
+            d.BindFlags = 0;
+            d.Usage = D3D11_USAGE_STAGING;
+            d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            REQUIRE(SUCCEEDED(s.dev->CreateTexture2D(&d, nullptr, &s.staging)));
+            d.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+            d.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+            d.Usage = D3D11_USAGE_DEFAULT;
+            d.CPUAccessFlags = 0;
+            REQUIRE(SUCCEEDED(s.dev->CreateTexture2D(&d, nullptr, &s.depth)));
+            REQUIRE(SUCCEEDED(s.dev->CreateDepthStencilView(s.depth.Get(), nullptr, &s.dsv)));
+            RendererConfig cfg;
+            cfg.width = w;
+            cfg.height = h;
+            cfg.chunkCapacity = cfg.survivorCapacity = cfg.visibleTriangleCapacity = 4096;
+            cfg.candidateCapacity = 256;
+            cfg.geometryPoolMB = 1;
+            std::string err;
+            const bool ok = s.renderer.InitializeExternal(s.dev.Get(), s.ctx.Get(), cfg, StandaloneShaders(SNAN_SHADER_DIR), &err);
+            INFO(err);
+            REQUIRE(ok);
+            auto& p = s.p;
+            p.viewport = {0, 0, float(w), float(h), 0, 1};
+            p.rtWidth = w;
+            p.rtHeight = h;
+            p.mainRTV = s.rtv.Get();
+            p.skyrimDSV = s.dsv.Get();
+            p.cameraWorldPos = p.posAdjust = p.prevPosAdjust = {eyeX, eyeY, eyeZ};
+            p.zFar = 40000;
+            p.projY = 2 * eyeZ / (unitsPerPixel * h);
+            const auto view = XMMatrixLookToRH(XMVectorZero(), XMVectorSet(0, 0, -1, 0), XMVectorSet(0, 1, 0, 0));
+            XMStoreFloat4x4(&p.viewProj, view * XMMatrixPerspectiveFovRH(2 * std::atan(1.0f / p.projY), float(w) / h, p.zNear, p.zFar));
+            p.viewProjUnjittered = p.prevViewProj = p.prevViewProjUnjittered = p.viewProj;
+            p.enableHiZ = p.enableBackfaceCone = false;
+            p.sunColor = {1, 0, 0};
+            p.skyAmbient = p.groundAmbient = {0, 0.25f, 0};
+            return true;
+        }
+
+        void Board(float half, XMMATRIX rotation, float x, float y, float z, std::uint32_t cell = kInvalidCell)
+        {
+            SnanAsset asset;
+            auto& m = asset.materials.emplace_back();
+            m.flags = kMaterialFlagDoubleSided;
+            auto& g = asset.groups.emplace_back();
+            g.error = std::numeric_limits<float>::max();
+            g.clusterCount = 1;
+            auto& c = asset.clusters.emplace_back();
+            g.radius = c.radius = half * 1.5f;
+            c.refinedGroup = -1;
+            c.packedCone = 0x7f000000u;
+            c.packedCounts = PackClusterCounts(4, 2);
+            c.packedMeta = PackClusterMeta(0, 0, static_cast<std::uint8_t>(m.flags));
+            c.aabbMin[0] = c.aabbMin[1] = -half;
+            c.aabbMax[0] = c.aabbMax[1] = half;
+            for (const auto q : {XMFLOAT2{-half, -half}, XMFLOAT2{half, -half}, XMFLOAT2{half, half}, XMFLOAT2{-half, half}}) {
+                auto& v = asset.vertices.emplace_back();
+                v.pos[0] = q.x;
+                v.pos[1] = q.y;
+                v.colorRgba8 = 0xffffffffu;
+            }
+            asset.packedTriangles = {0x020100u, 0x030200u};
+            XMFLOAT4X4 world{};
+            XMStoreFloat4x4(&world, rotation * XMMatrixTranslation(eyeX + x, eyeY + y, z));
+            renderer.AddInstance(renderer.AddAsset(std::move(asset)), world, cell);
+        }
+
+        // Azimuth of the light and its height, in degrees.
+        void Sun(double azimuth, double elevation)
+        {
+            const double a = azimuth * XM_PI / 180, e = elevation * XM_PI / 180;
+            p.sunDir = {float(std::cos(a) * std::cos(e)), float(std::sin(a) * std::cos(e)), float(std::sin(e))};
+        }
+
+        std::vector<float> Red()
+        {
+            const float black[4]{};
+            ctx->ClearRenderTargetView(rtv.Get(), black);
+            ctx->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+            REQUIRE(renderer.RenderIntoExternalTargets(p));
+            ctx->CopyResource(staging.Get(), color.Get());
+            D3D11_MAPPED_SUBRESOURCE read{};
+            REQUIRE(SUCCEEDED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &read)));
+            std::vector<float> out(std::size_t(width) * height);
+            for (UINT y = 0; y < height; ++y) {
+                const auto* row = reinterpret_cast<const XMFLOAT4*>(static_cast<const char*>(read.pData) + y * read.RowPitch);
+                for (UINT x = 0; x < width; ++x) out[std::size_t(y) * width + x] = row[x].x;
+            }
+            ctx->Unmap(staging.Get(), 0);
+            return out;
+        }
+
+        std::vector<float> Light()
+        {
+            p.distantSunShadows = false;
+            open = Red();
+            p.distantSunShadows = true;
+            return Shadowed();
+        }
+        std::vector<float> Shadowed()
+        {
+            auto out = Red();
+            for (std::size_t i = 0; i < out.size(); ++i) out[i] = open[i] > 0.01f ? out[i] / open[i] : 1.0f;
+            return out;
+        }
+    };
+
+    float LargestStep(const std::vector<float>& a, const std::vector<float>& b)
+    {
+        float most = 0;
+        for (std::size_t i = 0; i < a.size(); ++i) most = std::max(most, std::abs(a[i] - b[i]));
+        return most;
+    }
+}
+
+TEST_CASE("Distant sun texels stay in place around the camera while the light turns", "[stage1][cpu][distant-sun]")
+{
+    const XMFLOAT3 eye{101234.0f, -87654.0f, 5000.0f};
+    const auto sun = [](int step) {
+        const float a = 0.3f + step * 0.0021f, e = 0.25f + step * 0.0007f;
+        return XMFLOAT3{std::cos(a) * std::cos(e), std::sin(a) * std::cos(e), std::sin(e)};
+    };
+    const auto dot = [](const XMFLOAT4& a, const XMFLOAT4& b) { return a.x * b.x + a.y * b.y + a.z * b.z; };
+    const auto at = [](const XMFLOAT4& row, const XMFLOAT3& p) { return row.x * p.x + row.y * p.y + row.z * p.z + row.w; };
+    DistantSun::Projection map{}, next{};
+    REQUIRE(DistantSun::Project(map, eye, sun(0), nullptr));
+    for (int i = 1; i < 400; ++i) {
+        CAPTURE(i);
+        REQUIRE(DistantSun::Project(next, eye, sun(i), &map));
+        REQUIRE(next.scale.y == 1.0f - map.scale.y); // each turn draws into the other map
+        for (const auto row : {&DistantSun::Projection::x, &DistantSun::Projection::y}) {
+            const float texels = (at(next.*row, eye) - at(map.*row, eye)) * DistantSun::resolution * 0.5f;
+            REQUIRE(std::abs(texels - std::round(texels)) < 0.02f);
+            REQUIRE(std::abs(std::sqrt(dot(next.*row, next.*row)) * DistantSun::halfWidth - 1.0f) < 1e-5f);
+            REQUIRE(std::abs(dot(next.*row, next.z)) * DistantSun::halfWidth * DistantSun::halfDepth * 2.0f < 1e-5f);
+        }
+        REQUIRE(std::abs(dot(next.x, next.y)) * DistantSun::halfWidth * DistantSun::halfWidth < 1e-5f);
+        // The camera never leaves the middle of the map.
+        REQUIRE(std::max(std::abs(at(next.x, eye)), std::abs(at(next.y, eye))) < 0.063f);
+        map = next;
+    }
+}
+
+TEST_CASE("Distant sun culls the same Y-edge casters on both shadow slices", "[stage1][gpu][distant-sun]")
+{
+    SunScene s;
+    if (!SunScene::Create(s, 64, 64, 8.f)) SKIP("No D3D11 adapter");
+    s.p.distantSunShadows = true;
+    s.p.sunDir = {0, 0, 1};
+    DistantSun::Projection map{};
+    REQUIRE(DistantSun::Project(map, s.p.cameraWorldPos, s.p.sunDir, nullptr));
+    // Locate the snapped +Y edge in Board's camera-relative coordinates.
+    const float edge = (1.f - map.y.w) / map.y.y - SunScene::eyeY;
+    s.Board(256, XMMatrixIdentity(), 0, edge + 128, 0, 7);
+    s.Board(256, XMMatrixIdentity(), 0, edge + 4096, 0, 8);
+    std::string err;
+    REQUIRE(s.renderer.CommitScene(&err));
+    for (unsigned slice : {0u, 1u}) {
+        CAPTURE(slice);
+        // A turn about Y switches maps without moving the Y edge.
+        s.p.sunDir.x = slice ? 0.01f : 0.f;
+        for (const bool overlap : {true, false}) {
+            CAPTURE(overlap);
+            s.renderer.SetCellVisible(7, overlap);
+            s.renderer.SetCellVisible(8, !overlap);
+            s.Red();
+            REQUIRE(s.renderer.DistantSunReady());
+            REQUIRE(s.renderer.SunMap().projection.scale.y == float(slice));
+            CHECK(s.renderer.ReadbackDistantSunChunks() == (overlap ? 1u : 0u));
+        }
+    }
+}
+
+TEST_CASE("Distant sun goes from one map to the next without a jump", "[stage1][gpu][distant-sun]")
+{
+    SunScene s;
+    if (!SunScene::Create(s, 256, 256, 8.0f)) SKIP("No D3D11 adapter");
+    std::string err;
+    s.Board(12000, XMMatrixIdentity(), 0, 0, 0);
+    // High up and far to the side, so a small turn moves its shadow by more than a texel. Only that is in view.
+    constexpr float height = 6000.0f, away = height * 1.7320508f;
+    s.Board(500, XMMatrixRotationZ(0.21f), away * std::cos(0.35f), away * std::sin(0.35f), height, 7);
+    REQUIRE(s.renderer.CommitScene(&err));
+    const double azimuth = 0.35 * 180 / XM_PI;
+    auto refreshes = [&] { return s.renderer.DistantSunRefreshes(); };
+    auto frame = [&](double seconds) {
+        s.p.mainFrameSeconds += seconds;
+        ++s.p.mainFrameNumber;
+        return s.Shadowed();
+    };
+    s.p.mainFrameSeconds = 5000;
+    s.Sun(azimuth, 30);
+    const auto before = s.Light();
+    REQUIRE(*std::min_element(before.begin(), before.end()) < 0.01f);
+    REQUIRE(refreshes() == 1);
+
+    // The first frame of a turn still shows the map before it, then every frame a little of the new one.
+    s.Sun(azimuth + 0.15, 30);
+    auto last = frame(1.0 / 60);
+    CHECK(refreshes() == 2);
+    CHECK(LargestStep(before, last) < 0.005f);
+    float most = 0;
+    for (int i = 0; i < 90; ++i) {
+        if (i == 40) s.Sun(azimuth + 0.3, 30); // the next turn waits for this one
+        const auto next = frame(1.0 / 60);
+        most = std::max(most, LargestStep(last, next));
+        last = next;
+        if (i == 60) CHECK(refreshes() == 2);
+    }
+    CHECK(refreshes() == 3);
+    CHECK(most < 0.02f);
+    last = frame(DistantSun::fadeSeconds);
+    CHECK(LargestStep(before, last) > 0.3f); // what a turn showed at once before
+    CHECK(frame(1) == last);
+
+    // A jump in time applies at once.
+    s.Sun(azimuth + 3, 30);
+    last = frame(1.0 / 60);
+    CHECK(refreshes() == 4);
+    CHECK(LargestStep(before, last) > 0.9f);
+    CHECK(frame(0.5) == last);
+    CHECK(refreshes() == 4);
+
+    // The map before the turn must not bring back a caster that has left since.
+    s.Sun(azimuth + 3.15, 30);
+    frame(1.0 / 60);
+    frame(0.5);
+    CHECK(refreshes() == 5);
+    s.renderer.SetCellVisible(7, false);
+    for (int i = 0; i < 2; ++i) {
+        const auto light = frame(1.0 / 60);
+        CHECK(*std::min_element(light.begin(), light.end()) > 0.99f);
+    }
+    for (const auto& message : s.renderer.DrainDebugMessages()) FAIL_CHECK(message);
+}
+
+TEST_CASE("Distant sun softens edges without shading the lit side of a plane", "[stage1][gpu][distant-sun]")
+{
+    SunScene s;
+    if (!SunScene::Create(s, 256, 256, 8.0f)) SKIP("No D3D11 adapter");
+    std::string err;
+    s.Board(12000, XMMatrixIdentity(), 0, 0, 0);
+    s.Board(500, XMMatrixRotationZ(0.21f), 5000, 0, 5000, 7);
+    REQUIRE(s.renderer.CommitScene(&err));
+    s.Sun(0, 45);
+    const auto light = s.Light();
+    // Crossing an edge takes more than two texels, and never all of it between two neighbours 8 units apart.
+    float sharpest = 0;
+    std::size_t partial = 0, dark = 0;
+    for (UINT y = 0; y + 1 < s.height; ++y)
+        for (UINT x = 0; x < s.width; ++x) {
+            const std::size_t i = std::size_t(y) * s.width + x;
+            sharpest = std::max(sharpest, std::abs(light[i] - light[i + s.width]));
+            partial += light[i] > 0.02f && light[i] < 0.98f;
+            dark += light[i] <= 0.02f;
+        }
+    CHECK(sharpest < 0.2f);
+    CHECK(partial > 4 * 1000 / 8 * 6); // the outline, at least six pixels wide
+    CHECK(dark > 8000);
+    s.renderer.SetCellVisible(7, false);
+    for (const double elevation : {80.0, 45.0, 25.0, 15.0}) {
+        CAPTURE(elevation);
+        s.Sun(33, elevation);
+        const auto open = s.Light();
+        CHECK(*std::min_element(open.begin(), open.end()) > 0.95f);
+    }
+    for (const auto& message : s.renderer.DrainDebugMessages()) FAIL_CHECK(message);
+}
+
+// Prints numbers for a comparison of two builds. Three parts, a few seconds each.
+TEST_CASE("Distant sun quality: edges, turns and self-shadowing", "[.][sun-quality]")
+{
+    SunScene s;
+    constexpr UINT side = 512;
+    constexpr float unit = 8.0f;
+    if (!SunScene::Create(s, side, side, unit, 0)) SKIP("No D3D11 adapter");
+    std::string err;
+    // One board, out of view, with the middle of its shadow at (x, y) for this light.
+    auto stage = [&](double azimuth, double elevation, float height, float angle, float x = 0, float y = 0) {
+        s.renderer.ClearScene();
+        s.Board(12000, XMMatrixIdentity(), 0, 0, 0);
+        const double a = azimuth * XM_PI / 180, away = height / std::tan(elevation * XM_PI / 180);
+        s.Board(700, XMMatrixRotationZ(angle), x + float(std::cos(a) * away), y + float(std::sin(a) * away), height);
+        REQUIRE(s.renderer.CommitScene(&err));
+    };
+
+    // Still light. How far the half-lit line strays from the straight edge, and how even the edge is along itself.
+    for (const double elevation : {50.0, 30.0, 14.0}) {
+        const float height = float(3200 * std::tan(elevation * XM_PI / 180));
+        double sum = 0, worst = 0, contrast = 0;
+        std::size_t n = 0;
+        for (int phase = 0; phase < 8; ++phase) {
+            const double azimuth = 8 + phase * 2.7;
+            const float angle = 0.12f + 0.09f * phase, x0 = phase * 3.3f, y0 = phase * -5.1f;
+            stage(azimuth, elevation, height, angle, x0, y0);
+            s.Sun(azimuth, elevation);
+            const auto light = s.Light();
+            const double c = std::cos(angle), q = std::sin(angle);
+            const auto at = [&](double u, double v) { // along and across the board
+                const double wx = u * c - v * q + x0, wy = u * q + v * c + y0;
+                const double fx = wx / unit + side / 2.0 - 0.5, fy = side / 2.0 - 0.5 - wy / unit;
+                const int ix = int(std::floor(fx)), iy = int(std::floor(fy));
+                const double tx = fx - ix, ty = fy - iy;
+                const auto v0 = [&](int px, int py) { return double(light[std::size_t(py) * side + px]); };
+                return std::lerp(std::lerp(v0(ix, iy), v0(ix + 1, iy), tx), std::lerp(v0(ix, iy + 1), v0(ix + 1, iy + 1), tx), ty);
+            };
+            for (const double sign : {1.0, -1.0})
+                for (double u = -560; u <= 560; u += 4) {
+                    double last = at(u, sign * 500);
+                    for (double v = 502; v <= 900; v += 2) {
+                        const double l = at(u, sign * v);
+                        if (v < 880) contrast = std::max(contrast, std::abs(at(u, sign * (v + unit)) - l));
+                        if ((last < 0.5) != (l < 0.5)) {
+                            const double off = v - 2 + 2 * (0.5 - last) / (l - last) - 700;
+                            sum += off * off;
+                            worst = std::max(worst, std::abs(off));
+                            ++n;
+                            break;
+                        }
+                        last = l;
+                    }
+                }
+        }
+        std::printf("edge elevation=%g rms=%.2f worst=%.2f units, largest change over %g units=%.3f, n=%zu\n", elevation,
+                    n ? std::sqrt(sum / double(n)) : -1.0, worst, unit, contrast, n);
+    }
+
+    // Moving light at the usual timescale of 20: the sun turns 0.0833 degrees a second. Sixty frames a second.
+    for (const double elevation : {45.0, 15.0}) {
+        const float height = float(5000 * std::tan(elevation * XM_PI / 180)); // sunlight travels 5000 / cos from it
+        stage(20.2, elevation, height, 0.3f);
+        s.renderer.InvalidateExternalHistory();
+        std::vector<double> steps;
+        std::vector<float> last;
+        float pixel = 0;
+        double total = 0;
+        std::uint64_t before = 0;
+        constexpr int count = 360;
+        for (int frame = 0; frame < count; ++frame) {
+            s.p.mainFrameSeconds = 1000 + (elevation > 20 ? 0 : 100) + frame / 60.0;
+            ++s.p.mainFrameNumber;
+            s.Sun(20 + frame / 60.0 * 0.0833 / std::cos(elevation * XM_PI / 180), elevation);
+            auto light = frame ? s.Shadowed() : s.Light();
+            if (frame) {
+                double sum = 0;
+                for (std::size_t i = 0; i < light.size(); ++i) {
+                    const float step = std::abs(light[i] - last[i]);
+                    if (step < 1e-4f) continue;
+                    sum += step;
+                    pixel = std::max(pixel, step);
+                }
+                steps.push_back(sum);
+                total += sum;
+            } else {
+                before = s.renderer.DistantSunRefreshes();
+            }
+            last = std::move(light);
+        }
+        const double most = *std::max_element(steps.begin(), steps.end()), mean = total / double(steps.size());
+        const auto still = std::count_if(steps.begin(), steps.end(), [&](double v) { return v < mean * 0.05; });
+        std::printf("turn elevation=%g redraws=%llu worst_frame=%.1f mean_frame=%.2f ratio=%.1f worst_pixel=%.3f still_frames=%lld/%zu total=%.0f\n",
+                    elevation, static_cast<unsigned long long>(s.renderer.DistantSunRefreshes() - before), most, mean, most / mean, pixel,
+                    static_cast<long long>(still), steps.size(), total);
+    }
+
+    // One plane tilted against the light shades itself only by mistake.
+    s.renderer.ClearScene();
+    s.Board(3000, XMMatrixIdentity(), 0, 0, 0);
+    REQUIRE(s.renderer.CommitScene(&err));
+    s.p.mainFrameSeconds = 0;
+    for (const double elevation : {75.0, 45.0, 30.0, 20.0, 14.0, 10.0}) {
+        s.renderer.InvalidateExternalHistory();
+        double sum = 0;
+        float least = 1;
+        std::size_t n = 0;
+        for (int phase = 0; phase < 6; ++phase) {
+            s.Sun(phase * 13.0, elevation);
+            for (const float v : s.Light()) sum += v, least = std::min(least, v), ++n;
+        }
+        std::printf("acne incidence=%g mean_light=%.4f least=%.3f\n", 90 - elevation, sum / double(n), least);
+    }
+
+    // The gap between the foot of a wall that faces the light and its shadow.
+    s.renderer.ClearScene();
+    s.Board(12000, XMMatrixIdentity(), 0, 0, 0);
+    s.Board(600, XMMatrixRotationY(XM_PIDIV2), 0, 0, 500);
+    REQUIRE(s.renderer.CommitScene(&err));
+    for (const double elevation : {60.0, 45.0, 20.0}) {
+        s.renderer.InvalidateExternalHistory();
+        s.Sun(0, elevation);
+        const auto light = s.Light();
+        float gap = -1;
+        for (UINT x = side / 2 - 1; x > 0 && gap < 0; --x)
+            if (light[std::size_t(side / 2) * side + x] < 0.5f) gap = (side / 2 - 0.5f - x) * unit;
+        std::printf("contact elevation=%g half_shaded_after=%.0f units foot_light=%.2f\n", elevation, gap,
+                    light[std::size_t(side / 2) * side + side / 2 - 3]);
+    }
+}
+
+TEST_CASE("Distant sun cost", "[.][sun-cost]")
+{
+    SunScene s;
+    const UINT w = GENERATE(5120u, 2560u), h = 1440;
+    if (!SunScene::Create(s, w, h, 6.0f, 0)) SKIP("No D3D11 adapter");
+    std::string err;
+    s.Board(20000, XMMatrixIdentity(), 0, 0, 0);
+    for (int i = 0; i < 40; ++i)
+        s.Board(500, XMMatrixRotationZ(i * 0.3f), (i % 10 - 4.5f) * 2600, (i / 10 - 1.5f) * 2000, 900.0f + i * 40);
+    REQUIRE(s.renderer.CommitScene(&err));
+    const D3D11_QUERY_DESC stampDesc{D3D11_QUERY_TIMESTAMP, 0}, disjointDesc{D3D11_QUERY_TIMESTAMP_DISJOINT, 0};
+    ComPtr<ID3D11Query> begin, end, disjoint;
+    REQUIRE(SUCCEEDED(s.dev->CreateQuery(&stampDesc, &begin)));
+    REQUIRE(SUCCEEDED(s.dev->CreateQuery(&stampDesc, &end)));
+    REQUIRE(SUCCEEDED(s.dev->CreateQuery(&disjointDesc, &disjoint)));
+    D3D11_TEXTURE2D_DESC d{};
+    d.Width = w;
+    d.Height = h;
+    d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    d.SampleDesc.Count = d.ArraySize = d.MipLevels = 1;
+    d.BindFlags = D3D11_BIND_RENDER_TARGET;
+    ComPtr<ID3D11Texture2D> mask, flat;
+    ComPtr<ID3D11RenderTargetView> maskRtv;
+    ComPtr<ID3D11ShaderResourceView> flatSrv;
+    REQUIRE(SUCCEEDED(s.dev->CreateTexture2D(&d, nullptr, &mask)));
+    REQUIRE(SUCCEEDED(s.dev->CreateRenderTargetView(mask.Get(), nullptr, &maskRtv)));
+    d.Format = DXGI_FORMAT_R32_FLOAT;
+    d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    const auto& vp = s.p.viewProj;
+    const float w0 = SunScene::eyeZ, z0 = (-SunScene::eyeZ * vp._33 + vp._43) / w0; // the floor
+    const std::vector<float> z(std::size_t(w) * h, z0);
+    const D3D11_SUBRESOURCE_DATA init{z.data(), w * sizeof(float), 0};
+    REQUIRE(SUCCEEDED(s.dev->CreateTexture2D(&d, &init, &flat)));
+    REQUIRE(SUCCEEDED(s.dev->CreateShaderResourceView(flat.Get(), nullptr, &flatSrv)));
+    auto time = [&](auto&& work) {
+        std::vector<double> ms;
+        for (int i = 0; i < 120; ++i) {
+            s.ctx->Begin(disjoint.Get());
+            s.ctx->End(begin.Get());
+            work(i);
+            s.ctx->End(end.Get());
+            s.ctx->End(disjoint.Get());
+            D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj{};
+            UINT64 a{}, b{};
+            while (s.ctx->GetData(disjoint.Get(), &dj, sizeof(dj), 0) != S_OK) {}
+            while (s.ctx->GetData(begin.Get(), &a, sizeof(a), 0) != S_OK) {}
+            while (s.ctx->GetData(end.Get(), &b, sizeof(b), 0) != S_OK) {}
+            if (!dj.Disjoint && i > 20) ms.push_back(double(b - a) / double(dj.Frequency) * 1000);
+        }
+        std::sort(ms.begin(), ms.end());
+        return ms[ms.size() / 2];
+    };
+    double clock = 5000;
+    auto view = [&](int) {
+        const float black[4]{};
+        s.ctx->ClearRenderTargetView(s.rtv.Get(), black);
+        s.ctx->ClearDepthStencilView(s.dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+        ++s.p.mainFrameNumber;
+        s.p.mainFrameSeconds = clock;
+        REQUIRE(s.renderer.RenderIntoExternalTargets(s.p));
+    };
+    NativeSunView sun;
+    sun.target = maskRtv.Get();
+    sun.depth = flatSrv.Get();
+    sun.viewport = s.p.viewport;
+    sun.viewProj = vp;
+    sun.eye = s.p.cameraWorldPos;
+    sun.nativeRange = 8000.f;
+    auto native = [&](int) { REQUIRE(s.renderer.ShadeNativeSun(sun)); };
+    // The floor casts into the map like a cliff does. The ground of the game does not, so once more without it.
+    for (const bool floor : {true, false}) {
+        if (!floor) {
+            s.renderer.ClearScene();
+            for (int i = 0; i < 40; ++i)
+                s.Board(500, XMMatrixRotationZ(i * 0.3f), (i % 10 - 4.5f) * 2600, (i / 10 - 1.5f) * 2000, 900.0f + i * 40);
+            REQUIRE(s.renderer.CommitScene(&err));
+        }
+        for (int repeat = 0; repeat < 2; ++repeat) {
+            s.Sun(25 + 0.3 * repeat, 40);
+            s.p.distantSunShadows = s.p.groundShadows = false;
+            const double off = time(view);
+            s.p.distantSunShadows = s.p.groundShadows = true;
+            clock += 100;
+            const double still = time(view), nativeStill = time(native);
+            const auto before = s.renderer.DistantSunRefreshes();
+            s.Sun(25.15 + 0.3 * repeat, 40);
+            view(0); // a turn. The clock then stands halfway through the fade.
+            REQUIRE(s.renderer.DistantSunRefreshes() == before + 1);
+            clock += 0.6;
+            const double turning = time(view), nativeTurning = time(native);
+            std::printf("cost width=%u floor_casts=%d surfaces: off=%.3f still=+%.3f turning=+%.3f ms, native mask: still=%.3f turning=%.3f ms\n",
+                        w, floor, off, still - off, turning - off, nativeStill, nativeTurning);
+        }
+        // Redrawing the map itself.
+        s.p.mainFrameSeconds = 0;
+        const double still = time(view);
+        const double redraw = time([&](int i) { s.Sun(40 + i % 2 * 5, 40); view(i); });
+        std::printf("cost width=%u floor_casts=%d redraw of the map with %d casters=+%.3f ms\n", w, floor, floor ? 41 : 40, redraw - still);
+    }
 }

@@ -2,6 +2,7 @@
 #include "Startup.h"
 #include "RasterStatus.h"
 #include <d3d11.h>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -15,8 +16,13 @@ class SettingsPanel {
         const char* key;
         std::string value; // Empty goes back to the mod's own setting.
     };
+    // Drags affect the next frame. Only released values reach the player's INI.
+    struct Preview {
+        std::optional<float> grassBrightness, debugSplit, debugSplitFeatherPx;
+    };
     struct Result {
         std::vector<Change> changes;
+        Preview preview;
         bool toggle{}, rebuild{}, keepBuild{}, reset{};
         std::optional<std::uint32_t> debugMode;
     };
@@ -29,6 +35,7 @@ class SettingsPanel {
         bool groundShadows{}; // As the game was started
         std::string stale;  // The build does not match the loaded game
         RasterStatus raster;
+        std::string fallback; // Why the distance stays with the game although a build is there
     };
     // Once, before other mods read input. False if the game has no input devices yet.
     static bool ListenToInput();

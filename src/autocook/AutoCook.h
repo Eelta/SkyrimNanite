@@ -131,7 +131,7 @@ struct Record {
 std::optional<Record> LoadRecord(const fs::path& profileFolder);
 void SaveRecord(const fs::path& profileFolder, const Record& record);
 
-// A build that failed is not repeated until its inputs change or the user asks.
+// Retry a failure when the builder version or inputs change, or when the user asks.
 struct Failure {
     std::uint64_t key{};
     std::string message;

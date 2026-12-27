@@ -65,8 +65,11 @@ PSOut VisResolvePS(float4 pos : SV_Position, out float depth : SV_Depth)
     const float3 wy = w + float3(r.x-q.x, p.x-r.x, q.x-p.x) * iw * stepXY.y;
     VSOut v = Interpolate(a,b,c,w);
     v.position = pos;
+#if NANITE_INSPECT
+    v.position.z = depth;
+#endif
     PSOut o = ShadeVisible(v, front, Interpolate(a,b,c,wx), Interpolate(a,b,c,wy), stepXY, uint3(key, (id - 1u) & 255u));
-#if !NANITE_MATERIAL
+#if !NANITE_MATERIAL && !NANITE_INSPECT
     if (DebugMode == DEBUG_RASTER)
         o.color.rgb = float3(1.f, 0.42f, 0.035f) * (0.65f + 0.35f * saturate(dot(normalize(v.normal.xyz), SunDir)));
 #endif

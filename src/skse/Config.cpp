@@ -13,6 +13,29 @@
 #include <vector>
 
 namespace snan::skse {
+EnbFrame EnbFrame::Read(GetParameter parameter, GetState time) {
+    static_assert(sizeof(Parameter) == 24);
+    constexpr std::uint32_t enbBool = 4;
+    Parameter effect{};
+    if (!parameter || !parameter("enbseries.ini", "GLOBAL", "UseEffect", &effect) ||
+        effect.type != enbBool || effect.size != sizeof(effect.data[0]) || !effect.data[0])
+        return {};
+    EnbFrame frame;
+    frame.active = true;
+    if (time) {
+        for (unsigned i = 0; i < frame.weights.size(); ++i)
+            frame.weights[i] = std::bit_cast<float>(time(12 + i)); // Dawn through night.
+    }
+    return frame;
+}
+
+float Config::DebugPosition(double seconds) const noexcept {
+    if (!debugMode) return 0.f;
+    if (!debugSplitSweep) return debugSplit;
+    // One seven-second round trip, independent of frame rate and the number of passes.
+    return static_cast<float>(0.5 - 0.42 * std::cos(std::fmod(seconds, 7.0) * (6.283185307179586 / 7.0)));
+}
+
 std::uint64_t Config::BenchmarkPreset() const noexcept {
     // Explicit, versioned field order. Avoid hashing padding or string pointers.
     const std::uint32_t words[]{
@@ -46,12 +69,18 @@ std::uint64_t Config::BenchmarkPreset() const noexcept {
     if (softwareRaster && forceSm5Raster) hash = (hash ^ 0x534D3500u) * 1099511628211ull;
     if (nearFeatures) hash = (hash ^ (0x4E440000u | nearFeatures)) * 1099511628211ull;
     if (grassFullDistance != 0.f) hash = (hash ^ std::bit_cast<std::uint32_t>(grassFullDistance)) * 1099511628211ull;
+    if (grassBrightness != 1.f) hash = (hash ^ std::bit_cast<std::uint32_t>(grassBrightness)) * 1099511628211ull;
     // Legacy presets have full projected snow and no canopy fade.
     if (directionalSnowStrength != 1.f || treeCanopyFadeDistance != 0.f) {
         hash = (hash ^ std::bit_cast<std::uint32_t>(directionalSnowStrength)) * 1099511628211ull;
         hash = (hash ^ std::bit_cast<std::uint32_t>(treeCanopyFadeDistance)) * 1099511628211ull;
     }
     if (halfTextures != HalfTextures::SmallCards) hash = (hash ^ (0x48540000u | std::uint32_t(halfTextures))) * 1099511628211ull;
+    if (debugMode && (debugSplit > 0.f || debugSplitSweep)) {
+        for (auto value : {std::bit_cast<std::uint32_t>(debugSplit), std::bit_cast<std::uint32_t>(debugSplitFeatherPx),
+                           std::uint32_t(debugSplitSweep)})
+            hash = (hash ^ value) * 1099511628211ull;
+    }
     return hash;
 }
 
@@ -385,6 +414,8 @@ std::optional<Config> Config::Load(const std::filesystem::path& file, const std:
     c.landSurface = ini.GetBoolValue(section, "LandSurface", c.landSurface);
     c.distantSunShadows = ini.GetBoolValue(section, "DistantSunShadows", c.distantSunShadows);
     c.groundShadows = ini.GetBoolValue(section, "GroundShadows", c.groundShadows);
+    // A saved per-player override can outlive the renderer that exposed it.
+    c.ApplyEnbAvailability(environment.enb);
     c.smoothCellHandoff = ini.GetBoolValue(section, "SmoothCellHandoff", c.smoothCellHandoff);
     c.nativeLighting = ini.GetBoolValue(section, "NativeLighting", c.nativeLighting);
     c.shadowOverlap = ini.GetBoolValue(section, "ShadowOverlap", c.shadowOverlap);
@@ -417,6 +448,9 @@ std::optional<Config> Config::Load(const std::filesystem::path& file, const std:
     const auto grassDistance = ini.GetDoubleValue(section, "GrassMaxDistance", c.grassMaxDistance);
     if (std::isfinite(grassDistance) && grassDistance >= 1024.0 && grassDistance <= 200000.0)
         c.grassMaxDistance = static_cast<float>(grassDistance);
+    const auto brightness = ini.GetDoubleValue(section, "GrassBrightness", c.grassBrightness);
+    if (std::isfinite(brightness) && brightness >= 0.25 && brightness <= 2.0)
+        c.grassBrightness = static_cast<float>(brightness);
     const auto nativeLimit = ini.GetDoubleValue(section, "NativeGrassLimit", 0.0);
     if (std::isfinite(nativeLimit) && nativeLimit >= 1024.0 && nativeLimit < c.grassMaxDistance)
         c.nativeGrassLimit = static_cast<float>(nativeLimit);
@@ -428,6 +462,13 @@ std::optional<Config> Config::Load(const std::filesystem::path& file, const std:
     const auto mode = ini.GetLongValue(section, "DebugMode", c.debugMode);
     if (mode >= 0 && static_cast<unsigned long>(mode) < debugModeCount)
         c.debugMode = static_cast<std::uint32_t>(mode);
+    const auto bounded = [&](const char* key, double maximum) {
+        const double value = ini.GetDoubleValue(section, key, 0.0);
+        return std::isfinite(value) ? static_cast<float>(std::clamp(value, 0.0, maximum)) : 0.f;
+    };
+    c.debugSplit = bounded("DebugSplit", 1.0);
+    c.debugSplitFeatherPx = bounded("DebugSplitFeatherPx", 400.0);
+    c.debugSplitSweep = ini.GetBoolValue(section, "DebugSplitSweep", false);
     return c;
 }
 } // namespace snan::skse

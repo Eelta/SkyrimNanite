@@ -64,6 +64,7 @@ TEST_CASE("A photo spot is a complete, same-frame pair or stays unpublished", "[
     f.frameNumber = 41;
     f.worldspaceFormId = 0x3c;
     f.settings.directionalSnowStrength = 0.3f;
+    f.settings.grassBrightness = 1.25f;
     f.settings.treeCanopyFadeDistance = 8145.f;
     f.context = context.Get();
     f.mainRTV = rtv.Get();
@@ -159,6 +160,7 @@ TEST_CASE("A photo spot is a complete, same-frame pair or stays unpublished", "[
         CHECK(metadata.contains(R"("wideDetail": true)"));
         CHECK(metadata.contains(R"("predictiveStreaming": false)"));
         CHECK(metadata.contains(R"("directionalSnowStrength": 0.3,)"));
+        CHECK(metadata.contains(R"("grassBrightness": 1.25,)"));
         CHECK(metadata.contains(R"("treeCanopyFadeDistance": 8145,)"));
         CHECK(metadata.contains(R"("frame": 42)"));
         CHECK(metadata.contains(R"("parentMask": true)"));

@@ -21,6 +21,8 @@ struct ParentCatalog;
 struct QuestTreePlan;
 struct LandSurface;
 enum class FormType : uint32_t { Static, Tree, MovableStatic, Activator, Door, Furniture, Container };
+// Normalized virtual NIF path. Shared by the scanner and older SWLD readers.
+bool IsAmbientFlightMesh(std::string_view path) noexcept;
 struct WorldMesh {
     std::string path;
     FormType type{}; // First placement's type when different base types share a NIF.
@@ -74,6 +76,7 @@ struct BaseModel {
     float maxAngle{};
     uint32_t recordFlags{};
     bool customAppearance{};
+    bool ambientFlight{};
     uint32_t winningSlot{};
     // Only populated on explicit city or landscape scans after TXST and STAT overrides.
     // Generic matches must continue to reject customAppearance.
@@ -144,10 +147,16 @@ struct ParentLinkStats {
         ++count;
     }
 };
+struct UnresolvedParentLink {
+    uint32_t parentFormId{}, flags{}, count{}, firstChildFormId{};
+    std::string_view reason;
+    std::string ownerPlugin, winningPlugin;
+};
 struct ScanStats {
     uint64_t plugins{}, refsSeen{}, deleted{}, disabled{}, editorMarkers{}, active{}, uniqueNifs{}, trees{}, statics{};
     double parseMs{};
     ParentLinkStats noncanonicalMarker, temporaryParent;
+    std::vector<UnresolvedParentLink> unresolvedParents; // Grouped by parent, flags and reason. Scan only.
     uint64_t swapped{}, swapRules{}, swapUnresolved{};
     // Seasons of Skyrim. Hidden objects have a season model with nothing in it.
     uint64_t seasonSwapped{}, seasonHidden{}, seasonLand{}, seasonSnow{}, seasonRules{}, seasonUnresolved{};
@@ -195,8 +204,8 @@ struct WorldspaceSummary {
     bool outOfActiveCellWindow{};
     bool hasLodCandidate{};
 };
-// With warnings, skip malformed individual WRLDs whose record/group boundaries
-// are known. A broken load order or unreadable plugin still fails the scan.
+// Missing masters suppress the affected plugin's records, preserving its slot.
+// With warnings, also skip malformed individual WRLDs with known record/group boundaries.
 std::vector<WorldspaceSummary> EnumerateWorldspaces(const std::vector<std::filesystem::path>& plugins,
                                                     std::span<const std::string> omittedRecords = {},
                                                     std::vector<std::string>* warnings = nullptr);
@@ -207,12 +216,12 @@ uint32_t FindWorldspaceId(const std::vector<std::filesystem::path>& plugins, std
 // Returns 0 for "all", or throws std::runtime_error if unrecognized or ambiguous.
 uint32_t ResolveWorldspaceSpec(const std::vector<WorldspaceSummary>& worlds, std::string_view spec,
                                bool allowAll = false);
-// Plugins must be in game load order with every master present. Zero selects all exterior worlds.
+// Supply plugins in game load order. A master may occupy a later slot. Zero selects all exterior worlds.
 // Optional terrain is emitted for one selected exterior world only. No LAND,
 // unsupported bounds or an all-world scan return an empty heightfield.
 // Optional enable parents include persistent references outside the selected
 // world. Only the explicit quest trial can propose additional conditional tree states.
-// Throws std::runtime_error on malformed inputs or unresolved masters.
+// Missing masters suppress the affected plugin's records. Malformed files still throw.
 ScannedWorldspace ScanWorldspace(const std::vector<std::filesystem::path>& plugins,
                                  uint32_t worldspaceFormId = 0x3c,
                                  std::span<const std::string> omittedRecords = {},

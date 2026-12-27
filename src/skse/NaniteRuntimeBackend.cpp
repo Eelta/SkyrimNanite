@@ -1,4 +1,5 @@
 #include "NaniteRuntimeBackend.h"
+#include "autocook/AutoCook.h"
 #include "FrameHitch.h"
 #include "PhotoCapture.h"
 #include "PhotoControls.h"
@@ -28,6 +29,17 @@
 namespace snan::skse {
 namespace {
 using namespace DirectX;
+GameSurface ViewSize(ID3D11View* view, const void* expected) {
+    Microsoft::WRL::ComPtr<ID3D11Resource> resource;
+    view->GetResource(&resource);
+    if (!resource || resource.Get() != expected) return {};
+    // All callers checked the view dimension before requesting its resource.
+    D3D11_TEXTURE2D_DESC desc{};
+    static_cast<ID3D11Texture2D*>(resource.Get())->GetDesc(&desc);
+    if (desc.ArraySize != 1 || desc.SampleDesc.Count != 1) return {};
+    return {desc.Width, desc.Height};
+}
+
 bool IsZero(const XMFLOAT3& v) {
     return v.x == 0 && v.y == 0 && v.z == 0;
 }
@@ -158,6 +170,37 @@ void LogFrameDiagnostic(const SkyrimFrameSnapshot& f, const viewer::ExternalRend
 }
 } // namespace
 
+GameSurface GameSurface::Inspect(ID3D11RenderTargetView* view, const void* texture) {
+    if (!view || !texture) return {};
+    D3D11_RENDER_TARGET_VIEW_DESC desc{};
+    view->GetDesc(&desc);
+    if (desc.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D || desc.Texture2D.MipSlice) return {};
+    return ViewSize(view, texture);
+}
+
+GameSurface GameSurface::Inspect(ID3D11DepthStencilView* view, const void* texture) {
+    if (!view || !texture) return {};
+    D3D11_DEPTH_STENCIL_VIEW_DESC desc{};
+    view->GetDesc(&desc);
+    if (desc.ViewDimension != D3D11_DSV_DIMENSION_TEXTURE2D || desc.Texture2D.MipSlice ||
+        (desc.Flags & D3D11_DSV_READ_ONLY_DEPTH)) return {};
+    return ViewSize(view, texture);
+}
+
+GameSurface GameSurface::Inspect(ID3D11ShaderResourceView* view, const void* texture) {
+    if (!view || !texture) return {};
+    D3D11_SHADER_RESOURCE_VIEW_DESC desc{};
+    view->GetDesc(&desc);
+    if (desc.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D || desc.Texture2D.MostDetailedMip) return {};
+    return ViewSize(view, texture);
+}
+
+bool GameSurface::Contains(const D3D11_VIEWPORT& v) const noexcept {
+    return v.TopLeftX >= 0 && v.TopLeftY >= 0 && v.Width >= 1 && v.Height >= 1 &&
+           v.TopLeftX + v.Width <= width && v.TopLeftY + v.Height <= height &&
+           v.MinDepth >= 0 && v.MinDepth < v.MaxDepth && v.MaxDepth <= 1;
+}
+
 struct NaniteRuntimeBackend::ExteriorUpload {
     static constexpr std::array kRequiredTopFiles{"world.ssrc", "world.swld", "world.sman", "diffuse.satl"};
     static constexpr std::array kOptionalTopFiles{"build.json", "world.spar", "world.smtl", "normal.satl",
@@ -260,12 +303,22 @@ std::filesystem::path NaniteRuntimeBackend::SeasonDirectory(std::uint32_t id) co
     return season_.empty() ? dir : dir / season_;
 }
 
-bool NaniteRuntimeBackend::HasWorld(std::uint32_t id) const {
+// Both parent-world discovery and the loader can be the first to notice an
+// incomplete package. A world without any cached geometry is normal.
+static bool HasWorldFiles(const std::filesystem::path& dir, std::uint32_t id) {
     std::error_code ec;
-    const auto dir = WorldDirectory(id);
-    return std::filesystem::is_regular_file(dir / "world.swld", ec) &&
-           std::filesystem::is_regular_file(dir / "world.sman", ec) &&
-           std::filesystem::is_regular_file(dir / "diffuse.satl", ec);
+    if (!std::filesystem::is_regular_file(dir / "world.swld", ec) ||
+        !std::filesystem::is_regular_file(dir / "world.sman", ec)) return false;
+    const auto file = dir / "diffuse.satl";
+    const bool regular = std::filesystem::is_regular_file(file, ec);
+    if (regular && std::filesystem::file_size(file, ec) > 0 && !ec) return true;
+    spdlog::error("[Error] {:08X} Cannot use diffuse.satl ({}). Rebuild the cache. Keeping vanilla LOD.",
+                  id, ec ? ec.message() : regular ? "empty" : "missing or not a file");
+    return false;
+}
+
+bool NaniteRuntimeBackend::HasWorld(std::uint32_t id) const {
+    return HasWorldFiles(WorldDirectory(id), id);
 }
 
 void NaniteRuntimeBackend::OnGridWorldChanged() {
@@ -301,15 +354,15 @@ viewer::ExternalRenderParams NaniteRuntimeBackend::MakeRenderParams(const Skyrim
         p.lodWaterHeight = f.lodWaterHeight;
     }
     p.repairWaterHorizon = f.settings.repairWaterHorizon && p.postZCopyDSV && p.skyrimDSV && f.depthSRV &&
-                           f.settings.debugMode == 0;
-    p.sceneDepthHiZ = f.settings.sceneDepthHiZ;
+                           f.settings.UsesLitView();
+    p.sceneDepthHiZ = f.settings.sceneDepthHiZ && !reflection && !f.isWaterReflectionPass && f.depthSRV;
     p.blendNearFog = f.blendNearFog && p.repairWaterHorizon && !reflection;
     p.terrainShadows = f.settings.terrainShadows;
     p.preserveNativeDepthTies = f.settings.preserveNativeDepthTies && !reflection && !f.isWaterReflectionPass &&
-                                f.settings.syncMainCopies && f.settings.debugMode == 0 && f.settings.distantRenderScale == 1.f &&
+                                f.settings.syncMainCopies && f.settings.UsesLitView() && f.settings.distantRenderScale == 1.f &&
                                 p.mainRTV && p.skyrimDSV && f.mainColorSRV && f.depthSRV &&
                                 p.mainCopyRTV && p.mainCopyDSV && p.postZCopyDSV;
-    const bool mainLit = !reflection && !f.isWaterReflectionPass && f.settings.debugMode == 0;
+    const bool mainLit = !reflection && !f.isWaterReflectionPass && f.settings.UsesLitView();
     p.nativeDetail = mainLit && f.settings.nativeDetail;
     p.wideDetail = mainLit && f.settings.wideDetail;
     p.predictiveStreaming = mainLit && f.settings.predictiveStreaming;
@@ -320,7 +373,11 @@ viewer::ExternalRenderParams NaniteRuntimeBackend::MakeRenderParams(const Skyrim
     p.reuseGrass = !f.parentLod && mainLit && f.settings.reuseDistantGrass && !f.settings.benchmarkRun && !f.settings.captureFrame;
     p.staticLights = mainLit && f.settings.staticLights;
     p.surfaceMasks = p.nativeDetail && f.settings.surfaceMasks;
-    if (mainLit) p.screenShadow = f.screenShadow, p.screenOcclusion = f.screenOcclusion, p.skyCover = p.groundShadows ? f.skyCover : 0.f;
+    if (mainLit && f.depthSRV) {
+        p.screenShadow = f.screenShadow;
+        p.screenOcclusion = f.screenOcclusion;
+    }
+    if (p.groundShadows) p.skyCover = f.skyCover;
     p.landSurface = mainLit && f.settings.landSurface;
     p.smoothCellHandoff = !f.parentLod && mainLit && f.settings.smoothCellHandoff && p.repairWaterHorizon &&
         f.settings.syncMainCopies && f.settings.distantRenderScale == 1.f;
@@ -333,7 +390,8 @@ viewer::ExternalRenderParams NaniteRuntimeBackend::MakeRenderParams(const Skyrim
     if (!f.parentLod && mainLit && f.settings.objectHandoff && !f.fullGeometry)
         p.objectHandoff = f.objectHandoff;
     if (p.nativeShadowRange > 0.f && !f.fullGeometry) p.objectDissolve = f.objectDissolve, p.dissolveWeight = f.dissolveWeight;
-    if (p.smoothCellHandoff)
+    const bool inspect = f.settings.debugMode && !reflection && !f.isWaterReflectionPass;
+    if (p.smoothCellHandoff || p.distantSunShadows || (inspect && f.settings.debugSplitSweep))
         p.mainFrameSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     p.mainColorSRV = (p.preserveNativeDepthTies || p.smoothCellHandoff) ? f.mainColorSRV : nullptr;
     p.skyrimDepthSRV = (p.repairWaterHorizon || p.sceneDepthHiZ || p.preserveNativeDepthTies || p.screenShadow > 0.f || p.screenOcclusion > 0.f) ? f.depthSRV : nullptr;
@@ -403,7 +461,7 @@ viewer::ExternalRenderParams NaniteRuntimeBackend::MakeRenderParams(const Skyrim
     p.fogFar = f.fogFar;
     p.fogPower = f.fogPower > 0 ? f.fogPower : 1.0f;
     p.fogClamp = f.fogClamp > 0 ? f.fogClamp : 1.0f;
-    const float glowFactor = f.settings.debugMode == 0
+    const float glowFactor = f.settings.UsesLitView()
         ? SkyrimFrameSnapshot::ComputeWindowGlowFactor(f.gameHour) : 0.0f;
     const float glowStrength = 1.90f * glowFactor * std::clamp(f.windowGlowScale, 0.0f, 2.0f);
     p.windowGlowColor = { 1.00f * glowStrength, 0.58f * glowStrength, 0.20f * glowStrength };
@@ -426,13 +484,85 @@ viewer::ExternalRenderParams NaniteRuntimeBackend::MakeRenderParams(const Skyrim
     p.errorThresholdPx = f.settings.errorThresholdPx;
     p.distantRenderScale = f.settings.distantRenderScale;
     static_assert(Config::debugModeCount == unsigned(viewer::DebugMode::Triangles) + 1);
-    p.debugMode = f.settings.debugMode < Config::debugModeCount
-        ? static_cast<viewer::DebugMode>(f.settings.debugMode) : viewer::DebugMode::Wireframe;
+    if (inspect) {
+        p.debugSplit = f.settings.DebugPosition(p.mainFrameSeconds);
+        if (p.debugSplit < 1.f) {
+            p.debugMode = f.settings.debugMode < Config::debugModeCount
+                ? static_cast<viewer::DebugMode>(f.settings.debugMode) : viewer::DebugMode::Wireframe;
+            p.inspectAtPresent = true;
+            p.debugSplitFeatherPx = f.settings.debugSplitFeatherPx;
+            p.skyrimDepthSRV = f.depthSRV;
+        }
+    }
     p.enableGrass = f.settings.enableDistantGrass && !reflection;
     p.enableDistantFx = f.settings.enableDistantFx;
     p.fullGeometry = !reflection && f.fullGeometry;
     p.finerNeedles = !reflection && f.finerNeedles;
     return p;
+}
+
+std::string PluginName(std::string_view name) {
+    const auto size = static_cast<int>(name.size());
+    // Text in a Windows code page is almost never valid UTF-8, plain ASCII always is.
+    if (size && !::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name.data(), size, nullptr, 0)) {
+        std::wstring wide(static_cast<std::size_t>(::MultiByteToWideChar(CP_ACP, 0, name.data(), size, nullptr, 0)), L'\0');
+        ::MultiByteToWideChar(CP_ACP, 0, name.data(), size, wide.data(), static_cast<int>(wide.size()));
+        if (!wide.empty()) return world::NormalizeVirtualPath(autocook::Utf8(wide));
+    }
+    return world::NormalizeVirtualPath(name);
+}
+
+void LightingFallback::Update(const Config& settings, bool lightingLoaded) {
+    lightingLoaded_ = lightingLoaded;
+    fixed_ = !CommunityShaders()                    ? Reason::None
+             : !settings.nativeLighting             ? host_.enb ? Reason::WithEnb : Reason::Setting
+             : !lightingLoaded                      ? Reason::Unavailable
+             : !host_.hooked                        ? Reason::NoHook
+             : settings.distantRenderScale != 1.f   ? Reason::RenderScale
+             : unresolved_ >= maxUnresolved         ? Reason::Unresolved
+                                                    : Reason::None;
+}
+
+void LightingFallback::Drawn(std::uint64_t frame) {
+    drawnFrame_ = frame;
+    missed_ = unresolved_ = 0;
+}
+
+void LightingFallback::Missed(std::uint64_t frame, Reason reason) {
+    // The game can finish several world passes in a frame. One good one is enough, and the first bad one tells why.
+    if (reason == Reason::None || !CommunityShaders() || drawnFrame_ == frame || missedFrame_ == frame) return;
+    missedFrame_ = frame;
+    missedReason_ = reason;
+    if (missed_ < maxMissed) ++missed_;
+}
+
+LightingFallback::Reason LightingFallback::TakeReport() {
+    const auto reason = Current();
+    const auto bit = 1u << static_cast<unsigned>(reason);
+    if (reason == Reason::None || (reported_ & bit)) return Reason::None;
+    reported_ |= bit;
+    return reason;
+}
+
+std::string LightingFallback::Describe(Reason reason, std::string_view error) {
+    switch (reason) {
+    case Reason::None: return {};
+    case Reason::WithEnb: return "ENB and Community Shaders are both running. Use only one of them.";
+    case Reason::Setting: return "NativeLighting is off, and the built-in lighting is far too bright under Community Shaders.";
+    case Reason::Unavailable: {
+        // It is loaded once, with the game, and only if the setting was on then.
+        if (error.empty()) return "Restart the game to use the lighting of Community Shaders.";
+        // A compiler lists every error on its own line.
+        error = error.substr(0, std::min<std::size_t>(error.find_first_of("\r\n"), 240));
+        return std::format("The lighting of the installed Community Shaders could not be used: {}", error);
+    }
+    case Reason::NoHook: return "The lighting pass belongs to another mod or to an unknown version of Community Shaders.";
+    case Reason::RenderScale: return "DistantRenderScale has to be 1 under Community Shaders.";
+    case Reason::Unresolved: return "The surfaces for the lighting of Community Shaders could not be drawn.";
+    case Reason::Pass: return "Community Shaders is switched off, or its lighting pass has an unknown layout.";
+    case Reason::DepthRange: return "The depth range of the game's own picture was not recognised.";
+    }
+    return {};
 }
 
 void NaniteRuntimeBackend::OnDeviceReady(ID3D11Device* device, ID3D11DeviceContext* context, const Config& settings) try {
@@ -446,22 +576,28 @@ void NaniteRuntimeBackend::OnDeviceReady(ID3D11Device* device, ID3D11DeviceConte
     cfg.height = 1080;
     std::string error;
     const auto shaders = dataDir_ / "Shaders";
+    nativeLightingError_.clear();
     initialized_ = renderer_.InitializeExternal(device, context, cfg, shaders, &error);
     if (initialized_)
-        spdlog::info("Nanite renderer ready on {} (shaders {})", renderer_.AdapterName(), shaders.string());
+        spdlog::info("Nanite renderer ready on {} (shaders {})", renderer_.AdapterName(), autocook::Utf8(shaders));
     else
-        spdlog::error("Nanite renderer initialization failed: {}", error);
+        spdlog::error("Nanite renderer initialization failed: {}", nativeLightingError_ = error.empty() ? "unknown error" : error);
     if (initialized_ && settings.nativeLighting) {
         // <Data>/SKSE/Plugins/SkyrimNanite holds this plugin's files. The renderer keeps its own in <Data>/Shaders.
-        if (renderer_.LoadNativeLighting(dataDir_, dataDir_.parent_path().parent_path().parent_path() / "Shaders", &error))
-            spdlog::info("[NativeLighting] ready");
-        else
-            spdlog::warn("[NativeLighting] unavailable, using the built-in lighting: {}", error);
+        error.clear();
+        if (renderer_.LoadNativeLighting(dataDir_, dataDir_.parent_path().parent_path().parent_path() / "Shaders", &error)) {
+            if (!error.empty())
+                spdlog::warn("[NativeLighting] ready (degraded): {}", error);
+            else
+                spdlog::info("[NativeLighting] ready");
+        } else {
+            spdlog::warn("[NativeLighting] unavailable: {}", nativeLightingError_ = error.empty() ? "unknown error" : error);
+        }
     }
     std::string shadowError;
     shadowInitialized_ = shadowBatcher_.Initialize(device, context, shaders, &shadowError);
     if (shadowInitialized_)
-        spdlog::info("Stage 3a shadow cascade batcher ready (shaders {})", shaders.string());
+        spdlog::info("Stage 3a shadow cascade batcher ready (shaders {})", autocook::Utf8(shaders));
     else
         spdlog::warn("Stage 3a shadow cascade batcher unavailable (vanilla shadows stay active): {}", shadowError);
     ready_.store(false);
@@ -591,11 +727,8 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
         -> std::unique_ptr<Dataset> {
         const auto start = std::chrono::steady_clock::now();
         const auto started = pipeline::ProfileTimestamp();
-        std::error_code ec;
-        if (!std::filesystem::is_regular_file(dir / "world.swld", ec) ||
-            !std::filesystem::is_regular_file(dir / "world.sman", ec) ||
-            !std::filesystem::is_regular_file(dir / "diffuse.satl", ec)) {
-            spdlog::info("No SkyrimNanite cache in {} - vanilla LOD stays active", dir.filename().string());
+        if (!HasWorldFiles(dir, id)) {
+            spdlog::info("No SkyrimNanite cache in {} - vanilla LOD stays active", autocook::Utf8(dir.filename()));
             return {};
         }
         auto dataset = std::make_unique<Dataset>(settings);
@@ -714,7 +847,7 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
                 spdlog::info("[Terrain] {:08X} {}x{} samples", id, dataset->terrain.width, dataset->terrain.height);
             } catch (const std::exception& e) {
                 complete = false;
-                spdlog::warn("Ignoring optional terrain {}: {}", terrainFile.filename().string(), e.what());
+                spdlog::warn("Ignoring optional terrain {}: {}", autocook::Utf8(terrainFile.filename()), e.what());
             }
         }
         const auto mountainFile = dir / "mountains.sthf";
@@ -724,7 +857,7 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
                 spdlog::info("[Terrain] {:08X} using verified mountain casters", id);
             } catch (const std::exception& e) {
                 complete = false;
-                spdlog::warn("Ignoring optional mountain casters {}: {}", mountainFile.filename().string(), e.what());
+                spdlog::warn("Ignoring optional mountain casters {}: {}", autocook::Utf8(mountainFile.filename()), e.what());
             }
         }
         const auto normalFile = dir / "normal.satl";
@@ -735,7 +868,7 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
                 normalSource = std::move(normals);
             } catch (const std::exception& e) {
                 complete = false;
-                spdlog::warn("Ignoring optional normal atlas {}: {}", normalFile.filename().string(), e.what());
+                spdlog::warn("Ignoring optional normal atlas {}: {}", autocook::Utf8(normalFile.filename()), e.what());
             }
         }
         if (ok && !viewer::HasCompleteLandscapeNormals(dataset->scene, normalSource)) {
@@ -758,18 +891,18 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
                         dataset->grassLod = pipeline::LoadGrassLod(lodFile, dataset->grass, diffuseSource, dataset->grassSlices);
                     } catch (const std::exception& e) {
                         complete = false;
-                        spdlog::warn("Ignoring optional grass LOD {}: {}", lodFile.filename().string(), e.what());
+                        spdlog::warn("Ignoring optional grass LOD {}: {}", autocook::Utf8(lodFile.filename()), e.what());
                     }
                 }
             } else {
                 complete = false;
-                spdlog::warn("Distant grass {} not loaded: {}", grassFile.filename().string(), grassError);
+                spdlog::warn("Distant grass {} not loaded: {}", autocook::Utf8(grassFile.filename()), grassError);
             }
         }
         if (stop.stop_requested() || generation != generation_.load())
             return {};
         if (!ok) {
-            spdlog::error("Loading {} failed: {}", dir.filename().string(), error);
+            spdlog::error("[Error] Loading {:08X} failed. Keeping vanilla LOD. {}", id, error);
             return {};
         }
         if (settings.staticLights) {
@@ -792,7 +925,12 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
         }
         dataset->normals = pipeline::AtlasUpload(std::move(normalSource));
         if (stop.stop_requested()) return {};
-        dataset->atlas = viewer::PrepareDiffuseUpload(std::move(diffuseSource), dataset->scene, dataset->grassSlices, dataset->grassLod);
+        try {
+            dataset->atlas = viewer::PrepareDiffuseUpload(std::move(diffuseSource), dataset->scene, dataset->grassSlices, dataset->grassLod);
+        } catch (const std::exception& e) {
+            spdlog::error("[Error] {:08X} cannot prepare diffuse.satl. Keeping vanilla LOD. {}", id, e.what());
+            return {};
+        }
         if (stop.stop_requested()) return {};
         // Load the small set of unique exterior window glow maps (*_g.dds) from Data/ + BSAs so
         // night emission follows exact author glow masks without requiring a cache re-cook.
@@ -921,6 +1059,20 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
             if (!upload->files.empty()) dataset->upload = std::move(upload);
         }
         if (const auto count = dataset->scene.conditionalInstances) {
+            if (const auto omitted = dataset->scene.unresolvedParents) {
+                const auto& details = dataset->scene.unresolvedParentDetails;
+                spdlog::warn("[ParentCoverage] world={:08X} {} of {} conditional links unresolved. "
+                             "Omitting affected placements from distant LOD and keeping the worldspace active.",
+                             id, omitted, count);
+                const auto shown = std::min<std::size_t>(details.size(), 64);
+                for (std::size_t i = 0; i < shown; ++i) {
+                    const auto& p = details[i];
+                    spdlog::warn("[ParentCoverage] parent={:08X} refs={} first REFR={:08X} flags={:02X}",
+                                 p.parentFormId, p.count, p.firstChildFormId, p.flags);
+                }
+                if (details.size() > shown)
+                    spdlog::warn("[ParentCoverage] +{} more unresolved parents", details.size() - shown);
+            }
             if (dataset->scene.parents)
                 spdlog::info("[ParentCoverage] world={:08X} ordinaryLinks={} catalog={} tracking={}", id, count,
                              dataset->scene.parents->parents.size(), settings.trackEnableParents);
@@ -1044,25 +1196,29 @@ bool NaniteRuntimeBackend::Dataset::Prepare(viewer::D3D11NaniteRenderer& target,
     normals = {};
     const auto normalsDone = std::chrono::steady_clock::now();
     if (stop.stop_requested()) return false;
-    if (!atlas.Paths().empty()) {
-        try {
-            diffuseViews = atlas.Upload(target.Device(), half);
-            atlasSlices.reserve(atlas.Paths().size());
-            for (std::size_t i = 0; i < atlas.Paths().size(); ++i) {
-                // Shadow registration can encounter an alpha-tested native mesh
-                // that shares a diffuse map with an opaque distant mesh.
-                if (atlas.DroppedAlpha(static_cast<std::uint32_t>(i))) continue;
-                std::string key = atlas.Paths()[i];
-                for (char& ch : key) {
-                    if (ch == '/') ch = '\\';
-                    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-                }
-                atlasSlices.emplace(std::move(key), atlas.DeviceSlice(static_cast<std::uint32_t>(i)));
+    try {
+        if (atlas.Paths().size() < 2) throw std::runtime_error("No non-fallback texture");
+        diffuseViews = atlas.Upload(target.Device(), half);
+        atlasSlices.reserve(atlas.Paths().size());
+        for (std::size_t i = 0; i < atlas.Paths().size(); ++i) {
+            // BC1 packing can require bank 1 even with fewer than 2048 slices.
+            const auto slice = atlas.DeviceSlice(static_cast<std::uint32_t>(i));
+            if (!diffuseViews.at(slice / pipeline::kAtlasBankSize))
+                throw std::runtime_error("Missing texture array SRV");
+            // Shadow registration can encounter an alpha-tested native mesh
+            // that shares a diffuse map with an opaque distant mesh.
+            if (atlas.DroppedAlpha(static_cast<std::uint32_t>(i))) continue;
+            std::string key = atlas.Paths()[i];
+            for (char& ch : key) {
+                if (ch == '/') ch = '\\';
+                ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
             }
-        } catch (const std::exception& e) {
-            spdlog::error("Diffuse atlas upload failed, keeping vanilla LOD: {}", e.what());
-            return false;
+            atlasSlices.emplace(std::move(key), slice);
         }
+    } catch (const std::exception& e) {
+        spdlog::error("[Error] {:08X} diffuse.satl upload failed ({} slices, {:.1f} MiB). Keeping vanilla LOD. {}",
+                      worldspaceFormId, atlas.Paths().size(), atlas.TexelBytes() / 1048576.0, e.what());
+        return false;
     }
     atlas = {};
     const auto diffuseDone = std::chrono::steady_clock::now();
@@ -1297,6 +1453,7 @@ void NaniteRuntimeBackend::Render(const SkyrimFrameSnapshot& frame, bool reflect
     renderer_.SetDistantGrass(frame.settings.enableDistantGrass, frame.settings.grassMaxDistance,
                               frame.parentLod ? 0.f : frame.settings.nativeGrassLimit, frame.settings.grassFullDistance);
     renderer_.SetGrassLod(frame.settings.enableGrassLod);
+    renderer_.SetGrassBrightness(frame.settings.grassBrightness);
     renderer_.SetMaterialDetail(frame.settings.enableDistantNormals, frame.settings.enableDirectionalSnow,
                                 frame.settings.opaqueDetail, frame.settings.directionalSnowStrength,
                                 frame.settings.treeCanopyFadeDistance);
@@ -1307,7 +1464,7 @@ void NaniteRuntimeBackend::Render(const SkyrimFrameSnapshot& frame, bool reflect
     if (privatePass && (reflection || handoff_.warmed))
         return;
     auto params = MakeRenderParams(frame, reflection);
-    if (emittance_ && !emittance_->sources.empty() && frame.settings.debugMode == 0) {
+    if (emittance_ && !emittance_->sources.empty() && frame.settings.UsesLitView()) {
         emittancePalette_.fill(DirectX::XMFLOAT4{0.0f, 0.0f, 0.0f, 0.0f});
         // Slot 0 stays black when world.semi is active (retail rule: External_Emittance with no XEMI stays unlit).
         const float scale = 1.90f * std::clamp(frame.windowGlowScale, 0.0f, 2.0f);
@@ -1355,7 +1512,7 @@ void NaniteRuntimeBackend::Render(const SkyrimFrameSnapshot& frame, bool reflect
                     auto color = captureDir_ / file;
                     color.replace_extension(".rgba16f");
                     viewer::CaptureSceneColor(color, *frame.context, params);
-                    spdlog::info("[Capture] id={} scene={}", lastCapture_, color.filename().string());
+                    spdlog::info("[Capture] id={} scene={}", lastCapture_, autocook::Utf8(color.filename()));
                     if (trace != ImageTraceMode::Off)
                         imageTraceId_ = lastCapture_;
                 }

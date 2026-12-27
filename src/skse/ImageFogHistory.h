@@ -22,7 +22,7 @@ struct ImageFogHistory {
             v.Width > 0 && v.Height > 0 && v.Width <= float(f.rtWidth) && v.Height <= float(f.rtHeight) :
             v.Width == float(f.rtWidth) && v.Height == float(f.rtHeight);
         if (!dry || !validFog || f.isWaterReflectionPass || !f.settings.enabled || !f.settings.matchImageFog ||
-            !f.settings.repairWaterHorizon || !f.settings.syncMainCopies || f.settings.debugMode != 0 ||
+            !f.settings.repairWaterHorizon || !f.settings.syncMainCopies || !f.settings.UsesLitView() ||
             !f.mainRTV || !f.mainDSV || !f.depthSRV || !f.postZCopyDSV || !f.worldspaceFormId ||
             !f.rtWidth || !f.rtHeight || v.TopLeftX != 0 || v.TopLeftY != 0 || v.MinDepth != 0 || v.MaxDepth != 1 ||
             !validSize)

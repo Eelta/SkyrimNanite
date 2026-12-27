@@ -2619,6 +2619,57 @@ TEST_CASE("Skipping large DDS levels preserves the selected mip and every BC3 bl
             CHECK(limited.pixels[limited.pixels.size() / 2 + 1] == 255);
     }
 }
+TEST_CASE("Unicode atlas paths preserve diffuse and normal data and reject damaged files", "[synthetic][atlas]")
+{
+    Scratch temp;
+    const auto cache = temp.path / L"Été-Игрок-天空";
+    REQUIRE(fs::create_directory(cache));
+    writeDds(temp.path / "red.dds", true);
+    world::VirtualFileSystem vfs;
+    vfs.MountLooseRoot(temp.path);
+    const std::vector<std::string> paths{"red.dds"};
+    for (auto kind : {AtlasKind::Diffuse, AtlasKind::Normal}) {
+        const auto path = cache / (kind == AtlasKind::Diffuse ? L"地形_diffuse.satl" : L"地形_normal.satl");
+        auto atlas = BakeDistantTextureAtlas(vfs, paths, {16, 4, kind, AtlasFormat::BC3});
+        REQUIRE(atlas.paths.size() == 2);
+        CHECK_THROWS(SnanTextureAtlas::Load(path));
+        atlas.Save(path);
+        auto restored = SnanTextureAtlas::Load(path);
+        REQUIRE(restored.kind == kind);
+        CHECK(restored.paths == atlas.paths);
+        CHECK(restored.pixels == atlas.pixels);
+        AtlasUpload upload(std::move(restored));
+        CHECK_THROWS_AS(upload.Upload(nullptr), std::invalid_argument);
+        const auto views = upload.Upload(CreateAtlasDevice().Get());
+        REQUIRE(views[0]);
+        fs::resize_file(path, fs::file_size(path) - 1);
+        CHECK_THROWS(SnanTextureAtlas::Load(path));
+        fs::resize_file(path, 0);
+        CHECK_THROWS(SnanTextureAtlas::Load(path));
+    }
+}
+
+TEST_CASE("An unsupported diffuse array reports the CreateTexture2D failure", "[synthetic][atlas]")
+{
+    // WARP feature level 9_3 has no texture arrays. Exercise the actual HRESULT
+    // path with eight bytes of texels instead of deliberately exhausting VRAM.
+    const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_9_3;
+    ComPtr<ID3D11Device> device;
+    REQUIRE(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, &level, 1,
+                                        D3D11_SDK_VERSION, &device, nullptr, nullptr)));
+    SnanTextureAtlas atlas;
+    atlas.sliceSize = 1;
+    atlas.paths = {"", "textures\\rock.dds"};
+    atlas.pixels.resize(8, 255);
+    AtlasUpload upload(std::move(atlas));
+    try {
+        (void)upload.Upload(device.Get());
+        FAIL("An unsupported array cannot produce usable diffuse views");
+    } catch (const std::runtime_error &e) {
+        CHECK(std::string_view(e.what()).starts_with("Upload texture array failed (HRESULT 0x"));
+    }
+}
+
 TEST_CASE("DDS blit, fallback, generated mips and array round trip", "[synthetic]")
 {
     Scratch temp;

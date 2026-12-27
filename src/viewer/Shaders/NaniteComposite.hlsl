@@ -111,6 +111,46 @@ float4 Reproject(float2 center, float revZ, out float3 rel)
     return mul(float4(rel, 1.0f), SkyViewProjRel);
 }
 
+#if INSPECTION_WIPE
+// Final framebuffer pixels, after host lighting, AO, image fog and temporal filtering.
+// Inspection uses its own CB upload. ScreenShade.xy = split and feather in output pixels,
+// ScreenShade.zw = ownership and overdraw flags, ScreenSun.xy = reciprocal output size.
+float4 PSInspection(float4 pos : SV_Position) : SV_Target0
+{
+    const float x = pos.x - ScreenShade.x;
+    const float width = ScreenShade.y;
+    float weight = 1.f;
+    if (ScreenShade.x > 0.f)
+    {
+        if (width <= 0.f && x >= -1.f && x < 1.f)
+            return float4(0.92f, 0.95f, 1.f, 0.65f);
+        weight = width > 0.f ? smoothstep(-width * 0.5f, width * 0.5f, x) : step(0.f, x);
+        if (weight <= 0.f) discard;
+    }
+    const float2 center = floor(ViewportOrigin + pos.xy * ScreenSun.xy * ViewportSize) + 0.5f;
+    const int3 pixel = int3(center, 0);
+    const int3 texel = int3(center * float2(SourceScaleX, SourceScaleY), 0);
+    const float4 marked = DistantColor.Load(texel);
+    const float z = DistantDepth.Load(texel);
+    // Land and grass run after meshlets. Only display the actual private winner.
+    // SV_Position and the stored hardware depth can differ by a few ulps.
+    if (z <= 0.f || marked.a <= 0.f || (ScreenShade.w == 0.f && abs(marked.a - z) > z * 1.e-6f)) discard;
+    if (ScreenShade.z != 0.f)
+    {
+        if (OwnedDepth.Load(pixel) <= 0.f) discard;
+    }
+    else
+    {
+        // The native material resolve has no spare ownership attachment.
+        float3 rel;
+        const float4 clip = Reproject(center, z, rel);
+        const float projected = clamp(clip.z / clip.w, MinDepth, MaxDepth);
+        if (abs(CurrentDepth.Load(pixel) - projected) > 1.f / 16777215.f) discard;
+    }
+    return float4(marked.rgb, weight);
+}
+#endif
+
 #if SCREEN_SHADE
 #define DISTANT_SUN_FILTER_ONLY
 #define DISTANT_SUN_ROWS ShadeSun

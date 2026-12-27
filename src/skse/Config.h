@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -22,6 +23,19 @@ struct Environment {
     bool enb{};      // ENBSeries runs the picture
     bool balanced{}; // The distance was built for a card below 10 GB
     bool communityShaders{};
+};
+
+// ENB SDK 1.002. The DLL stays loaded when the player turns effects off.
+// Sample once on the render thread before any shadow or world pass.
+struct EnbFrame {
+    struct Parameter {
+        std::uint32_t data[4]{}, size{}, type{};
+    };
+    using GetParameter = bool (*)(const char*, const char*, const char*, Parameter*);
+    using GetState = long (*)(long);
+    bool active{};
+    std::array<float, 6> weights{};
+    static EnbFrame Read(GetParameter parameter, GetState time);
 };
 
 struct Config {
@@ -52,6 +66,11 @@ struct Config {
     bool enableReverseZ = true;
     bool enableWaterReflections = true;
     std::uint32_t debugMode = 0;
+    float debugSplit = 0.f;
+    float debugSplitFeatherPx = 0.f;
+    bool debugSplitSweep = false;
+    bool UsesLitView() const noexcept { return !debugMode || debugSplit > 0.f || debugSplitSweep; }
+    float DebugPosition(double seconds) const noexcept;
     bool hotkeysRequireCtrlShift = true;
     bool freezeHandoffOnLoad = false; // Opt-in free camera for disposable exterior comparison profiles.
     // Debug: suppress vanilla LOD even while no SkyrimNanite dataset is ready (empty horizon).
@@ -86,6 +105,10 @@ struct Config {
     bool landSurface = false;
     bool distantSunShadows = false;
     bool groundShadows = false; // Distant trees and buildings also shade what the game draws.
+    void ApplyEnbAvailability(bool active) noexcept {
+        if (!active) enbLighting = enbShading = groundShadows = false;
+        if (!enbLighting) enbShading = false;
+    }
     float groundFadeSeconds = 4.0f; // Fade the game's switch from distant to detailed ground. 0 leaves it alone.
     bool smoothCellHandoff = false;
     bool nativeLighting = false;
@@ -109,6 +132,7 @@ struct Config {
     float directionalSnowStrength = 1.f;
     float treeCanopyFadeDistance = 0.f;
     float grassMaxDistance = 36000.0f;
+    float grassBrightness = 1.0f;
     float nativeGrassLimit = 0.0f;
     float grassFullDistance = 0.0f; // Beyond it, thin gradually to a third. 0 keeps the baked density.
     bool enableShadowCascadeBatching = false;

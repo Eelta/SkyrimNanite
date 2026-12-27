@@ -63,6 +63,7 @@ struct Options {
     bool photo{}, finerNeedles{}, spotParents{};
     UINT questBit{}; // Single synthetic state for offline inspection only.
     float nativeGrassLimit{}, grassFullDistance{}, grassThinPixels{-1};
+    float grassBrightness{1.f};
     float errorThresholdPx{2.f};
     float screenShadow{}, screenOcclusion{};
     UINT motionFrames{};
@@ -221,13 +222,16 @@ Options Parse(int argc, wchar_t** argv) {
         else if (a == L"--rebuild-hiz") o.rebuildHiZ = true;
         else if (a == L"--chunk-grass") o.chunkGrass = true;
         else if (a == L"--no-snow") o.snow = false;
-        else if (a == L"--snow-strength" || a == L"--tree-canopy-fade-distance") {
+        else if (a == L"--snow-strength" || a == L"--tree-canopy-fade-distance" || a == L"--grass-brightness") {
             const auto text = value();
             std::size_t n{};
             const float amount = std::stof(text, &n);
             if (n != text.size() || !std::isfinite(amount))
                 throw std::runtime_error("Invalid material setting");
-            if (a == L"--snow-strength") {
+            if (a == L"--grass-brightness") {
+                if (amount < 0.25f || amount > 2.f) throw std::runtime_error("Grass brightness must be in [0.25,2]");
+                o.grassBrightness = amount;
+            } else if (a == L"--snow-strength") {
                 if (amount < 0.f || amount > 1.f) throw std::runtime_error("Snow strength must be in [0,1]");
                 o.snowStrength = amount;
             } else {
@@ -320,7 +324,7 @@ Options Parse(int argc, wchar_t** argv) {
                                  "[--snow-strength N] [--tree-canopy-fade-distance N] [--screen-shadow N] [--screen-occlusion N] "
                                  "[--reuse] [--motion-frames N [--capture-at I ...]] "
                                  "[--all-parents | --quest-stage dead|alive|sapling|growth2|growth3|growth4] [--legacy-parent-flags] "
-                                 "[--wide-detail] [--native-grass-limit N] [--static | --pool-mb N --stream-mb N --predictive-streaming "
+                                 "[--wide-detail] [--native-grass-limit N] [--grass-brightness N] [--static | --pool-mb N --stream-mb N --predictive-streaming "
                                  "--stream-stress [--prewarm-limit N | --turn-degrees DEG --turn-frames N]] [--repair] [--chunk-grass] "
                                  "[--pre-color] [--pre-normal] [--preserve-native-depth-ties] [--unindexed] [--rebuild-hiz] "
                                  "[--hide-form XXXXXXXX] [--probe-post-z] [--lod-water-height Z] "
@@ -520,7 +524,9 @@ UINT LoadCache(D3D11NaniteRenderer& r, const Options& opt, UINT world, PhotoCata
                     scene.conditionalInstances, scene.unresolvedParents,
                     opt.legacyParentFlags ? "legacy" : "current",
                     opt.spotParents ? "verified recorded spot" : "supplied cache, no live save state in capture");
-        if (scene.unresolvedParents)
+        if (scene.unresolvedParents && load.requireParentCoverage)
+            std::printf("[ParentCoverage] Omitted untracked placements from distant LOD.\n");
+        else if (scene.unresolvedParents)
             std::printf("[ParentCoverage] Offline fallback treats untracked links as unconditional. "
                         "Use --legacy-parent-flags with old caches to reproduce pre-Pop In handling.\n");
         if (opt.ignoreParents) {
@@ -791,6 +797,7 @@ void Run(D3D11NaniteRenderer& r, ID3D11DeviceContext* ctx, const Options& opt, c
     const auto previousUpdates = r.GrassInfo().windowUpdates;
     Require(opt.nativeGrassLimit < f.grassDistance, "Native limit must be below the captured grass distance");
     r.SetDistantGrass(opt.grass, f.grassDistance, opt.nativeGrassLimit, opt.grassFullDistance);
+    r.SetGrassBrightness(opt.grassBrightness);
     if (opt.grassThinPixels >= 0) r.SetGrassThinning(opt.grassThinPixels);
     r.InvalidateHiZHistory();
     const auto before = r.StreamingStats();

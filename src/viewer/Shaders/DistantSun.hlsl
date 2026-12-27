@@ -45,7 +45,7 @@ void Cast(uint3 gid, uint lane, bool count)
     if (!SunAllCast && InstanceMaskWordOffset &&
         (SunMask[InstanceMaskWordOffset + (i >> 5)] & (1u << (i & 31))) == 0u) return;
     const float3 p = SunClip(b.worldSphere.xyz);
-    if (any(abs(p - float3(0,0,0.5f)) > float3(1,1,0.5f) + b.worldSphere.w * SunScale.xyz)) return;
+    if (any(abs(p - float3(0,0,0.5f)) > float3(1,1,0.5f) + b.worldSphere.w * SunScale.xxz)) return;
     // Smaller than the filter: no shadow to see, yet a few hundred dense flowers could fill the whole queue.
     if (b.worldSphere.w * SunScale.x * SunScale.w < 4.0f) return; // two texels of radius
     const NaniteInstance inst = SunInstances[i];
@@ -163,4 +163,28 @@ void PSSun(CasterVertex v)
             a = DiffuseAtlas.SampleGrad(LinearWrap, float3(uv, slice), dx, dy).a;
         clip(a * v.uvAlpha.z - asfloat(v.cutout.y));
     }
+}
+
+// The second mip holds no smaller copy. On its left the nearest and on its right the farthest depth of all texels
+// the soft filter can read from a block of 4 x 4, so that it only has to read them near an edge.
+Texture2DArray<float> SunRangeSource : register(t0);
+
+float PSSunRange(float4 pos : SV_Position) : SV_Depth
+{
+    // Not from the constants. ENB can leave slot 4 of the pixel stage empty.
+    uint3 size;
+    SunRangeSource.GetDimensions(size.x, size.y, size.z);
+    const uint side = size.x / 4u;
+    const uint2 at = (uint2)pos.xy;
+    const bool farthest = at.x >= side;
+    const float2 first = float2(at.x - (farthest ? side : 0u), at.y) * 4.0f - 2.0f; // reads 9 texels from here, 10 are taken
+    float range = farthest ? 0.0f : 1.0f;
+    [unroll] for (uint y = 0u; y < 5u; ++y)
+        [unroll] for (uint x = 0u; x < 5u; ++x)
+        {
+            const float4 z = SunRangeSource.GatherRed(LinearWrap, float3((first + float2(x, y) * 2.0f + 1.0f) / size.x, 0.0f));
+            const float2 near = min(z.xy, z.zw), away = max(z.xy, z.zw);
+            range = farthest ? max(range, max(away.x, away.y)) : min(range, min(near.x, near.y));
+        }
+    return range;
 }
