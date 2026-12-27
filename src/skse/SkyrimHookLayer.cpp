@@ -4208,7 +4208,8 @@ void InstallNativeLightingHook() {
     // The end of the game's opaque pass. To light our surfaces there, the renderer's own hook must
     // already be there: without it nothing would light what is written to its G-buffer.
     const auto site = REL::RelocationID(99938, 106583).address() + REL::Relocate(0x319, 0x308);
-    auto target = safe_hook::DirectCallTarget(site);
+    const auto rawTarget = safe_hook::DirectCallTarget(site);
+    auto target = rawTarget;
     HMODULE owner{};
     for (int hop = 0; target && hop < 4; ++hop) {
         ::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -4217,11 +4218,23 @@ void InstallNativeLightingHook() {
         target = safe_hook::EntryJumpTarget(target);
     }
     const auto renderer = ::GetModuleHandleW(L"CommunityShaders.dll");
-    const bool wanted = renderer ? runtime.settings.nativeLighting && owner == renderer : runtime.settings.groundShadows;
+    const bool ownedByRenderer = renderer && owner == renderer;
+    // Community Shaders 2.0.8 installs this call through SKSE's trampoline. The direct
+    // E8 target is then a relay stub (FF 25 [rip+0]) living in private executable memory,
+    // not inside CommunityShaders.dll, so the old module-ownership test rejects a hook that
+    // is actually installed and working. The relay forwards to CS's Main_RenderWorld_BlendedDecals
+    // thunk, which still runs EndDeferred after our surfaces are dispatched. Chain onto the
+    // existing call target (InstallSafeCall5 saves it in origBlendedDecals), exactly as the
+    // supported call-site chaining path already does for other renderer hooks. Keep requiring
+    // the renderer module and a readable direct call target so we never install into an
+    // unrelated or uninitialized call site.
+    const bool wanted = renderer ? runtime.settings.nativeLighting && rawTarget != 0u : runtime.settings.groundShadows;
     const bool ok = wanted && safe_hook::InstallSafeCall5(site, &BlendedDecals, origBlendedDecals);
     shadeCoarseGround = ok && !renderer;
-    spdlog::info("[NativeLighting] deferred pass hook installed={} rendererFound={} ownsCall={}", ok, renderer != nullptr,
-                 renderer && owner == renderer);
+    spdlog::info("[NativeLighting] deferred pass hook installed={} rendererFound={} ownsCall={} ownedByRenderer={} "
+                 "site={:#x} rawTarget={:#x} resolvedTarget={:#x} siteBytes={}",
+                 ok, renderer != nullptr, renderer && owner == renderer, ownedByRenderer, site, rawTarget, target,
+                 safe_hook::FormatEntryBytesHex(site, 8u));
 }
 
 std::uint64_t shadowMaskFrame = UINT64_MAX;
