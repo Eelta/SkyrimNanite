@@ -8,6 +8,8 @@
 #include <format>
 #include <fstream>
 #include <iterator>
+#include <optional>
+#include <spdlog/spdlog.h>
 #include <utility>
 
 namespace snan::viewer
@@ -65,6 +67,38 @@ namespace snan::viewer
 
             const auto settings = ReadFile(directory.parent_path() / "CommunityShaders/SettingsUser.json");
             const std::string_view json = settings ? std::string_view(settings->data(), settings->size()) : std::string_view{};
+            auto jsonString = [](std::string_view text, std::string_view name) -> std::string {
+                const auto key = text.find(std::format("\"{}\"", name));
+                if (key == text.npos) return {};
+                const auto colon = text.find(':', key);
+                if (colon == text.npos) return {};
+                auto value = text.find_first_not_of(" \t\r\n", colon + 1);
+                if (value == text.npos || text[value] != '"') return {};
+                std::string out;
+                for (auto i = value + 1; i < text.size(); ++i) {
+                    if (text[i] == '"') return out;
+                    if (text[i] == '\\' && i + 1 < text.size()) {
+                        ++i;
+                        if (text[i] == 'n') out.push_back('\n');
+                        else if (text[i] == 't') out.push_back('\t');
+                        else out.push_back(text[i]);
+                    } else {
+                        out.push_back(text[i]);
+                    }
+                }
+                return {};
+            };
+            auto jsonBool = [](std::string_view text, std::string_view name) -> std::optional<bool> {
+                const auto key = text.find(std::format("\"{}\"", name));
+                if (key == text.npos) return std::nullopt;
+                const auto colon = text.find(':', key);
+                if (colon == text.npos) return std::nullopt;
+                const auto value = text.find_first_not_of(" \t\r\n", colon + 1);
+                if (value == text.npos) return std::nullopt;
+                if (text.substr(value).starts_with("true") || text[value] == '1') return true;
+                if (text.substr(value).starts_with("false") || text[value] == '0') return false;
+                return std::nullopt;
+            };
             auto flag = [&](std::string_view section, std::string_view name) {
                 const auto start = json.find(section);
                 if (start == json.npos) return false;
@@ -98,7 +132,28 @@ namespace snan::viewer
                     feature("GrassLighting", "GRASS_LIGHTING", "GrassLighting/GrassLighting.hlsli");
                 if (enabled("LinearLighting") && enabled("PostProcessing")) {
                     feature("", "ENABLE_LL", "Common/ColorManagement.hlsli");
-                    if (flag("\"Linear Lighting\"", "enableACEScg")) macros.push_back({"ENABLE_ACESCG", "1"});
+                    // CS 2.x stores feature tuning in the active preset's Baseline/*.json or in a
+                    // user override section, not exclusively under a "Linear Lighting" section of
+                    // SettingsUser.json. Compile with the work-space gamut the host actually uses;
+                    // omitting ENABLE_ACESCG leaves Nanite materials in linear sRGB while CS
+                    // composites in ACEScg/AP1, producing a visible color shift.
+                    auto acescg = jsonBool(json, "enableACEScg");
+                    std::string preset;
+                    bool baselineFound = false;
+                    if (!acescg) {
+                        preset = jsonString(json, "activePackId");
+                        if (!preset.empty() && preset.find_first_of("/\\") == preset.npos) {
+                            const auto baseline = ReadFile(directory.parent_path() / "CommunityShaders/Presets" / preset /
+                                                            "Baseline/LinearLighting.json");
+                            if (baseline) {
+                                baselineFound = true;
+                                acescg = jsonBool(std::string_view(baseline->data(), baseline->size()), "enableACEScg");
+                            }
+                        }
+                    }
+                    if (acescg.value_or(false)) macros.push_back({"ENABLE_ACESCG", "1"});
+                    spdlog::info("[NativeLighting] color space: ACEScg={} (activePreset='{}' baselineFound={} baseAcescg={})",
+                                 acescg.value_or(false), preset, baselineFound, acescg.has_value());
                 }
             } else {
                 feature("LinearLighting", "ENABLE_LL", "Common/ColorManagement.hlsli");
