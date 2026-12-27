@@ -2,8 +2,15 @@
 #include "BaseSwaps.h"
 #include "BsaReader.h"
 #include "SeasonSwaps.h"
+#include <string>
+#include <vector>
 
 namespace snan::world {
+struct ModRoot {
+    std::string name; // MO2 mod folder name; empty for stock data.
+    std::filesystem::path path;
+};
+
 struct Mo2Options {
     std::filesystem::path directory, profile, stockData;
     bool includeDynDolod{};
@@ -31,6 +38,10 @@ struct Mo2Profile {
     std::string seasonWarning;
     std::vector<Mo2Season> moreSeasons; // One for each asked for.
     std::vector<std::filesystem::path> archives; // Actual mount order, including the base archives.
+    // Enabled loose roots in priority order, highest first (overwrite, then
+    // enabled mods in modlist order, then stock data). PBRNifPatcher rules use
+    // the same order and names as PGLite's MO2 priority model.
+    std::vector<ModRoot> modRoots;
 };
 
 // `ready` gets the profile as soon as its plugins, swaps and seasons are known, before the archives are open.

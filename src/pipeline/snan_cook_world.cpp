@@ -4,6 +4,7 @@
 #include "pipeline/ProfileSources.h"
 #include "pipeline/LandscapeMaterials.h"
 #include "pipeline/MountainCasters.h"
+#include "pipeline/PbrMaterials.h"
 #include "pipeline/QuestTrees.h"
 #include "pipeline/GrassCacheBuilder.h"
 #include "pipeline/GrassLod.h"
@@ -62,7 +63,7 @@ void usage()
     std::cout << "snan_cook_world --check-profile CACHE --mo2-dir DIR --mo2-profile NAME [--stock-data DIR]\n"
                  "snan_cook_world (--swld FILE | [--world 0x0000003C|EditorID] [--track-parents] [--static-lights | --lights-only] [--city-buildings [--quest-tree]] [--terrain-shadows [--mountain-shadows] [--land-surface]] [--landscape-textures [--projected-snow]] [--ground-noise | --dark-ground-noise]) "
                  "(--data DIR | (--mo2-dir DIR --mo2-profile NAME [--stock-data DIR] | --game-data DIR --plugin-lists DIR) [--lenient] [--include-dyndolod] [--stock-object-lod [--native-city-lod]]) [--extra-data DIR] --out DIR "
-                 "[--grass-dir DIR] [--grass-worldspace NAME] [--grass-stride 1..16] [--grass-season win|spr|sum|aut] [--season win|spr|sum|aut] [--threads N] [--atlas-size N] [--max-atlas-slices 1..4096] [--format bc3|rgba8] [--package [--with-grass-lod] [--with-season win|spr|sum|aut]...] [--force | --reuse-cache DIR [--fast-reuse] [--link-reuse]]\n";
+                 "[--grass-dir DIR] [--grass-worldspace NAME] [--grass-stride 1..16] [--grass-season win|spr|sum|aut] [--season win|spr|sum|aut] [--threads N] [--atlas-size N] [--max-atlas-slices 1..4096] [--format bc3|rgba8] [--pbr auto|on|off] [--package [--with-grass-lod] [--with-season win|spr|sum|aut]...] [--force | --reuse-cache DIR [--fast-reuse] [--link-reuse]]\n";
 }
 std::optional<uint32_t> tryParseHexOrDecWorld(std::string_view s)
 {
@@ -89,6 +90,7 @@ struct Settings
     bool trackParents = false, questTree = false, landscapeTextures = false, mountainShadows = false, projectedSnow = false;
     bool fastReuse = false, cityBuildings = false, terrainShadows = false, stockObjects = false, nativeCity = false;
     bool groundNoise = false, onlyDarkNoise = false, showProgress = false, grassLod = false;
+    std::string pbrMode = "auto"; // auto: PGLite installed; on: force rules; off: no PBR texture swaps
     AtlasOptions atlasOpts{.maxSlices = 2048, .format = AtlasFormat::BC3};
 };
 // Several parts of a bake talk at the same time. This keeps the lines of each thread whole.
@@ -217,7 +219,7 @@ try
     Settings settings;
     auto &[swld, data, extra, out, grassDir, checkProfile, grassWorld, worldSpec, grassOpts, mo2, landSurface, staticLights,
            lightsOnly, opts, trackParents, questTree, landscapeTextures, mountainShadows, projectedSnow, fastReuse, cityBuildings,
-           terrainShadows, stockObjects, nativeCity, groundNoise, onlyDarkNoise, showProgress, grassLod, atlasOpts] = settings;
+           terrainShadows, stockObjects, nativeCity, groundNoise, onlyDarkNoise, showProgress, grassLod, pbrMode, atlasOpts] = settings;
     for (int i = 1; i < argc; ++i)
     {
         std::string key = argv[i];
@@ -311,6 +313,12 @@ try
                 atlasOpts.format = AtlasFormat::RGBA8;
             else
                 throw std::invalid_argument("Expected bc3 or rgba8 for --format, got " + value);
+        }
+        else if (key == "--pbr")
+        {
+            if (value != "auto" && value != "on" && value != "off")
+                throw std::invalid_argument("--pbr must be auto, on or off");
+            pbrMode = value;
         }
         else
             throw std::invalid_argument("Unknown option " + key);
@@ -512,7 +520,7 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
 {
     auto &[swld, data, extra, out, grassDir, checkProfile, grassWorld, worldSpec, grassOpts, mo2, landSurface, staticLights,
            lightsOnly, opts, trackParents, questTree, landscapeTextures, mountainShadows, projectedSnow, fastReuse, cityBuildings,
-           terrainShadows, stockObjects, nativeCity, groundNoise, onlyDarkNoise, showProgress, grassLod, atlasOpts] = settings;
+           terrainShadows, stockObjects, nativeCity, groundNoise, onlyDarkNoise, showProgress, grassLod, pbrMode, atlasOpts] = settings;
     const bool profileMode = !mo2.directory.empty() || !mo2.profile.empty() || !mo2.gameData.empty();
     const bool integratedScan = profileMode && swld.empty();
     const std::string scope = seasonal ? mo2.season + " " : "";
@@ -535,6 +543,7 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
     world::VirtualFileSystem textures;
     if (!integratedScan) world = world::LoadSwldFile(swld);
     std::unique_ptr<PreviousGeometry> previousGeometry;
+    std::unique_ptr<PbrMaterialRules> pbrRules;
     const world::SeasonFiles *rules = &shared.profile.season;
     const std::string *rulesWarning = &shared.profile.seasonWarning;
     struct Scanned
@@ -607,6 +616,25 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
             }
         }
         const auto &profile = shared.profile;
+        {
+            const auto mode = pbrMode == "on" ? PbrMaterialRules::Mode::On
+                : pbrMode == "off" ? PbrMaterialRules::Mode::Off : PbrMaterialRules::Mode::Auto;
+            std::string pbrError, pbrReport;
+            std::vector<PbrModRoot> pbrRoots;
+            pbrRoots.reserve(profile.modRoots.size());
+            for (const auto &root : profile.modRoots)
+                pbrRoots.push_back({root.name, root.path});
+            pbrRules = PbrMaterialRules::Create(meshes, pbrRoots, mode, &pbrError, &pbrReport);
+            if (pbrRules)
+                opts.pbr = pbrRules.get();
+            if (!seasonal)
+            {
+                if (!pbrError.empty())
+                    log << "PBR materials warning: " << pbrError << '\n';
+                if (!pbrReport.empty())
+                    log << pbrReport;
+            }
+        }
         // The generated plugins can supply an independent exterior tree even
         // when their ordinary object and tree LOD have been suppressed.
         if (questTree && std::ranges::any_of(profile.omittedRecords, [](const auto& name) {
@@ -852,6 +880,8 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
               << first.cooked << " cooked, " << first.cacheHits << " cached, " << first.skippedNonRenderable
               << " skipped, " << first.strippedAlphaBlended << " pure alpha-blended submeshes stripped, " << first.failed << " failed\n"
               << first.totalClusters << " clusters, " << first.totalDiskBytes / 1e6 << " MB of SNAN\n";
+    if (pbrRules)
+        log << pbrRules->summary();
     for (size_t i = 0; i < manifest.meshes.size(); ++i)
         if (manifest.meshes[i].status == CookStatus::Failed)
             err << world.meshes[i].path << " - " << manifest.meshes[i].error << '\n';

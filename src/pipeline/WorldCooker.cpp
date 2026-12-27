@@ -2,6 +2,7 @@
 #include "pipeline/ModelGeometryCache.h"
 #include "pipeline/CityHouse.h"
 #include "pipeline/DistantTextureAtlas.h"
+#include "pipeline/PbrMaterials.h"
 #include "core/NifLoader.h"
 #include "pipeline/BinaryFile.h"
 #include "core/Parallel.h"
@@ -107,17 +108,22 @@ bool allowsSkinned(const world::WorldMesh &mesh)
     return mesh.type == world::FormType::Tree || path.contains("\\trees\\") ||
            path.contains("\\flora\\") || path.contains("\\plants\\");
 }
-uint64_t recipeHash(const DagBuildConfig &cfg, bool allowSkinned)
+uint64_t recipeHash(const DagBuildConfig &cfg, bool allowSkinned, uint64_t pbrKey)
 {
-    // v9 distinguishes projected vertex masks from ordinary color and tree wind.
-    std::array<uint32_t, 9> fields{9, allowSkinned,
+    // v10 folds the active PBR rule key into the recipe. A cache built with
+    // different PBRNifPatcher configs must not be reused under the new paths.
+    const uint32_t pbrLow = static_cast<uint32_t>(pbrKey);
+    const uint32_t pbrHigh = static_cast<uint32_t>(pbrKey >> 32u);
+    std::array<uint32_t, 11> fields{10, allowSkinned,
                                    cfg.maxVertices,
                                    cfg.maxTriangles,
                                    cfg.partitionSize,
                                    std::bit_cast<uint32_t>(cfg.simplifyRatio),
                                    std::bit_cast<uint32_t>(cfg.normalWeight),
                                    std::bit_cast<uint32_t>(cfg.uvWeight),
-                                   cfg.foliageBorderDilation};
+                                   cfg.foliageBorderDilation,
+                                   pbrLow,
+                                   pbrHigh};
     return ComputeFnv1a64(fields.data(), sizeof(fields));
 }
 void texture(std::vector<std::string> &list, const std::string &path)
@@ -377,7 +383,7 @@ CookedMesh cook(const world::WorldMesh &mesh, const Input &input, const fs::path
     CookedMesh result;
     result.sourceHash = input.hash;
     const bool allowSkinned = allowsSkinned(mesh);
-    result.recipe = recipeHash(config, allowSkinned);
+    result.recipe = recipeHash(config, allowSkinned, opts.pbr ? opts.pbr->key() : 0u);
     const auto relative = relativePath(input.hash, allowSkinned);
     const auto path = root / relative;
     if (!force && previous && previous->recipe == result.recipe && previous->status == CookStatus::SkippedNonRenderable)
@@ -440,6 +446,8 @@ CookedMesh cook(const world::WorldMesh &mesh, const Input &input, const fs::path
                 result.status = CookStatus::SkippedNonRenderable;
             return result;
         }
+        if (opts.pbr)
+            opts.pbr->Apply(mesh.path, subs);
         // A few stock rubble and architecture meshes contain NaN half-UVs.
         // Use the loader's missing-UV default for only the affected components.
         for (auto &sub : subs)
@@ -951,11 +959,15 @@ std::string ApplyCityBuildings(SwldWorldData &world, std::span<world::CityBuildi
                 if (world.meshes[index].path != alternatePath(expected) || it == world.alternateMeshes.end() ||
                     it->second.path != part.path || it->second.textures != part.alternateTextures)
                     return "unavailable alternate model " + part.path;
-                for (const auto &swap : part.alternateTextures)
-                    if (!std::ranges::binary_search(mesh.diffusePaths, swap.diffuse) ||
-                        !std::ranges::binary_search(mesh.normalPaths, swap.normal) ||
-                        !normal || normal->kind != AtlasKind::Normal || !normal->FindSlice(swap.normal))
-                        return "missing swapped material " + swap.diffuse;
+                // PBR rules can replace the swapped diffuse/normal, so the
+                // manifest lists the resolved paths rather than the original
+                // swap names. Every resolved texture still has to be in the
+                // source atlas before a city replacement can commit.
+                if (!normal || normal->kind != AtlasKind::Normal)
+                    return std::string("missing normal atlas for swapped material");
+                for (const auto &path : mesh.normalPaths)
+                    if (!normal->FindSlice(path))
+                        return "missing swapped normal slice " + path;
             }
             else if (world.meshes[index].path != part.path)
                 return "unavailable model " + part.path;
@@ -1185,7 +1197,8 @@ WorldCookStats CookWorld(const SwldWorldData &world, const world::VirtualFileSys
                 }
                 if (shared)
                 {
-                    const auto found = std::as_const(opts.memo->meshes).find({input.hash, recipeHash(cfg, restPose)});
+                    const auto found = std::as_const(opts.memo->meshes).find(
+                        {input.hash, recipeHash(cfg, restPose, opts.pbr ? opts.pbr->key() : 0u)});
                     if (found != opts.memo->meshes.end())
                     {
                         next.meshes[i] = found->second;
@@ -1193,7 +1206,8 @@ WorldCookStats CookWorld(const SwldWorldData &world, const world::VirtualFileSys
                         return;
                     }
                 }
-                const auto it = std::as_const(records).find({input.hash, recipeHash(cfg, restPose)});
+                const auto it = std::as_const(records).find(
+                    {input.hash, recipeHash(cfg, restPose, opts.pbr ? opts.pbr->key() : 0u)});
                 const auto *previous = it == records.end() ? nullptr : it->second;
                 next.meshes[i] = cook(world.meshes[i], input, root, cfg, opts, previous, geometry,
                                       verified[i], stripped[i], models ? &*models : nullptr);

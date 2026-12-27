@@ -15,6 +15,7 @@ namespace snan::pipeline
 using SwldWorldData = world::ScannedWorldspace;
 struct CookMemo;
 struct CookedMesh;
+class PbrMaterialRules;
 class PreviousGeometry;
 struct CookWorldOptions
 {
@@ -40,6 +41,10 @@ struct CookWorldOptions
     CookMemo *memo{};
     // Know an unchanged source by its file, without reading it. Its cooked geometry is still verified.
     bool fastSources = false;
+    // Optional cook-time PBR material resolver (PGLite TruePBR rules). Its key
+    // is folded into the geometry recipe, so caches from another rule state
+    // are rebuilt instead of silently reusing a different material set.
+    const PbrMaterialRules *pbr = nullptr;
     size_t geometryCacheBytes{}; // Per pass, for models with identical geometry but different materials.
     uint64_t started{}; // FILETIME clock. Sources changed later are read again by the next build.
 };

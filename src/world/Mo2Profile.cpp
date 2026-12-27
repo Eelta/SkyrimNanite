@@ -230,13 +230,17 @@ Mo2Profile MountMo2Profile(VirtualFileSystem& vfs, const Mo2Options& o, const st
         if (o.pluginLists.empty() || !o.directory.empty() || !o.profile.empty())
             throw std::invalid_argument("The game's Data folder needs the folder with plugins.txt and no MO2 profile");
         roots.push_back(o.gameData);
+        result.modRoots.push_back({"", o.gameData});
     } else {
         if (o.directory.empty() || o.profile.empty() || o.profile.has_parent_path() ||
             o.profile == "." || o.profile == "..") throw std::invalid_argument("Supply --mo2-dir and --mo2-profile NAME");
         // Resolve the shared roots once. MO2 instances with junction-backed mod directories
         // can otherwise exceed Win32 path limits just by adding the instance prefix.
         const auto mods = fs::weakly_canonical(o.directory / "mods");
-        if (fs::is_directory(o.directory / "overwrite")) roots.push_back(fs::canonical(o.directory / "overwrite"));
+        if (fs::is_directory(o.directory / "overwrite")) {
+            roots.push_back(fs::canonical(o.directory / "overwrite"));
+            result.modRoots.push_back({"overwrite", roots.back()});
+        }
         for (const auto& line : lines(profile / "modlist.txt")) {
             if (!line.starts_with('+')) continue;
             auto name = line.substr(1);
@@ -249,9 +253,12 @@ Mo2Profile MountMo2Profile(VirtualFileSystem& vfs, const Mo2Options& o, const st
                 continue;
             }
             roots.push_back(mods / path);
+            result.modRoots.push_back({name, roots.back()});
             ++result.modCount;
         }
-        roots.push_back(stockPath(o));
+        const auto stock = stockPath(o);
+        roots.push_back(stock);
+        result.modRoots.push_back({"", stock});
     }
     constexpr std::array<std::string_view, 4> folders{"meshes", "textures", "grass", "seasons"};
     std::vector<std::string> mounted;

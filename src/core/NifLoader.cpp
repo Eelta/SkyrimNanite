@@ -38,12 +38,14 @@ struct VertexSettings
 SnanMaterialRecord materialFor(NifFile &file, NiShape *shape, VertexSettings &vertex)
 {
     SnanMaterialRecord m;
-    file.GetTextureSlot(shape, m.diffusePath, 0);
-    file.GetTextureSlot(shape, m.normalPath, 1);
-    file.GetTextureSlot(shape, m.maskOrGlowPath, 2);
-    file.GetTextureSlot(shape, m.envMapPath, 4);
+    for (int slot = 0; slot < 9; ++slot)
+        file.GetTextureSlot(shape, m.textureSlots[slot], slot);
+    m.diffusePath = m.textureSlots[0];
+    m.normalPath = m.textureSlots[1];
+    m.maskOrGlowPath = m.textureSlots[2];
+    m.envMapPath = m.textureSlots[4];
     if (m.envMapPath.empty())
-        file.GetTextureSlot(shape, m.envMapPath, 5);
+        m.envMapPath = m.textureSlots[5];
     const auto *alpha = file.GetAlphaProperty(shape);
     if (alpha)
     {
@@ -127,7 +129,10 @@ SnanMaterialRecord materialFor(NifFile &file, NiShape *shape, VertexSettings &ve
     else if (effect)
     {
         if (m.maskOrGlowPath.empty())
+        {
             m.maskOrGlowPath = effect->greyscaleTexture.get();
+            m.textureSlots[2] = m.maskOrGlowPath;
+        }
         auto c = effect->baseColor;
         m.baseColor[0] = c.r;
         m.baseColor[1] = c.g;
@@ -392,6 +397,11 @@ void applyAlternateTextures(NifFile &file, const snan::NifLoadOptions &opts,
         m.normalPath = swap.normal;
         m.maskOrGlowPath = swap.mask;
         m.envMapPath = swap.environment;
+        m.textureSlots[0] = swap.diffuse;
+        m.textureSlots[1] = swap.normal;
+        m.textureSlots[2] = swap.mask;
+        m.textureSlots[4] = swap.environment;
+        m.textureSlots[5].clear();
         applied = true;
     }
     if (!applied) fail("only dropped shapes");

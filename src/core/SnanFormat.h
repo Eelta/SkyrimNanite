@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <iosfwd>
@@ -179,6 +180,10 @@ namespace snan
         std::string normalPath;
         std::string maskOrGlowPath;
         std::string envMapPath;
+        // CPU-only, filled by NifLoader so the PBR resolver can match and
+        // patch all nine texture-set slots before serialization. Never
+        // written to DiskMaterialEntry; old SNAN files leave it empty.
+        std::array<std::string, 9> textureSlots;
         // CPU only, resolved from the active normal atlas. Never written to DiskMaterialEntry.
         float normalMaskMean = 0.0f;
     };
