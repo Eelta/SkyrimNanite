@@ -1524,15 +1524,20 @@ namespace snan::viewer
             SetError(outError, "Work buffer capacities must be non-zero.");
             return false;
         }
-        // Retain the 64M logical maximum and 384 MiB physical maximum.
+        // Keep each index window within 32M triangles (384 MiB) while allowing the
+        // logical budget to span all supported compact windows. External rendering
+        // uses 8 windows for the expanded 4x budget (128M logical, 192 MiB physical).
         constexpr auto maxWindow = 32u << 20;
         const bool requestedWindows = c.indexedObjects && c.compactWorkBuffers;
         if (requestedWindows && c.compactIndexWindows != 2 && c.compactIndexWindows != 4 && c.compactIndexWindows != 8) {
             SetError(outError, "Expected 2, 4 or 8 index windows.");
             return false;
         }
+        const auto logicalCapacity = requestedWindows
+            ? static_cast<std::uint64_t>(c.compactIndexWindows) * maxWindow
+            : static_cast<std::uint64_t>(maxWindow);
         m_config.indexedObjects = c.indexedObjects && c.survivorCapacity <= (1u << 21) &&
-            c.visibleTriangleCapacity <= 2u * maxWindow && c.PhysicalTriangleCapacity() <= maxWindow &&
+            c.visibleTriangleCapacity <= logicalCapacity && c.PhysicalTriangleCapacity() <= maxWindow &&
             CreateRawBuffer(m_visibleTris, 12u * c.PhysicalTriangleCapacity(), true, false, false, nullptr, true);
         if (!c.indexedObjects) {
             m_config.compactWorkBuffers = false;

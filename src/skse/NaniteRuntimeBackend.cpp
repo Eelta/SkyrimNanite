@@ -438,7 +438,15 @@ viewer::ExternalRenderParams NaniteRuntimeBackend::MakeRenderParams(const Skyrim
 void NaniteRuntimeBackend::OnDeviceReady(ID3D11Device* device, ID3D11DeviceContext* context, const Config& settings) try {
     viewer::RendererConfig cfg;
     cfg.compactWorkBuffers = settings.compactWorkBuffers || settings.doubleTriangleCapacity;
-    if (settings.doubleTriangleCapacity) cfg.visibleTriangleCapacity *= 2u;
+    if (settings.doubleTriangleCapacity) {
+        // A 2x logical budget (64M) is not enough for dense native-lit exteriors:
+        // observed peaks above 74M triangles overflowed and made the plugin drop
+        // back to vanilla LOD. Use eight reusable windows for four times the
+        // default logical budget (128M triangles, 16M / 192 MiB per window).
+        // Compact index windows are already supported by the culler and draw path.
+        cfg.visibleTriangleCapacity *= 4u;
+        cfg.compactIndexWindows = viewer::args::kMaxIndexWindows;
+    }
     cfg.reuseGrass = settings.reuseDistantGrass;
     cfg.collectGrassStats = false; // the plugin only consumes asynchronous timings and CPU window metadata
     cfg.nonblockingReadback = true;
@@ -1226,7 +1234,7 @@ void NaniteRuntimeBackend::UploadPendingDataset(const Config& settings) {
     const auto& s = renderer_.Summary();
     spdlog::info("[WorkBuffers] MiB visibleTriangles={:.1f} candidates={:.1f} clusterScratch={:.1f} indexed={} windows={} capacity={}",
                  s.visibleTriangleBytes / 1048576.0, s.candidateBytes / 1048576.0, s.clusterScratchBytes / 1048576.0,
-                 renderer_.IndexedObjects(), renderer_.CompactWorkBuffers() ? 2 : 1, renderer_.VisibleTriangleCapacity());
+                 renderer_.IndexedObjects(), renderer_.IndexWindowCount(), renderer_.VisibleTriangleCapacity());
     spdlog::info("Dataset {:08X} on GPU: {} instances, {} clusters, {} buckets, {:.1f} MB",
                  uploadedWorld_, s.instanceCount, s.clusterCount, s.bucketCount,
                  static_cast<double>(s.gpuBytes) / 1048576.0);
