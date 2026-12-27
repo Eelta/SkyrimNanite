@@ -174,13 +174,23 @@ std::vector<std::string> selectFiles(Mo2Profile& result, const Mo2Options& o, co
         return it != files.end() && master(it->second, name);
     });
     std::vector<std::string> stems;
+    std::unordered_set<std::string> included;
     for (const auto& name : order) {
-        if (!active.erase(name)) continue;
+        if (included.contains(name)) continue;
         auto it = files.find(name);
+        const bool listed = active.erase(name) != 0;
+        // MO2/the engine loads master-flagged .esp files as masters even when
+        // plugins.txt omits them (USSEP is the common example). loadorder.txt
+        // still names them; a non-flagged .esp or a disabled plugin in the
+        // load order must keep the old behaviour and stay inactive.
+        const bool autoMasterEsp = name.ends_with(".esp") && it != files.end() && master(it->second, name);
+        if (!listed && !autoMasterEsp) continue;
         if (it == files.end()) {
+            included.insert(name);
             if (o.lenient) { result.skipped.push_back("Missing active plugin: " + name); continue; }
             throw std::runtime_error("Missing active plugin: " + name);
         }
+        included.insert(name);
         result.plugins.push_back(it->second);
         if (!o.includeDynDolod && (name == "dyndolod.esm" || name == "dyndolod.esp" || name == "occlusion.esp"))
             result.omittedRecords.push_back(name);

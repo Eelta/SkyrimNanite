@@ -5,10 +5,12 @@
 #include "pipeline/PbrMaterials.h"
 #include "pipeline/DistantTextureAtlas.h"
 #include "pipeline/WorldCooker.h"
+#include "autocook/AutoCook.h"
 #include "core/NifLoader.h"
 #include "core/SnanFormat.h"
 #include "viewer/SceneBuilder.h"
 #include "world/BsaReader.h"
+#include "world/Mo2Profile.h"
 
 #pragma warning(push, 0)
 #include <NifFile.hpp>
@@ -17,9 +19,11 @@
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <Windows.h>
 #include <d3dcompiler.h>
 #include <filesystem>
 #include <fstream>
+#include <format>
 #include <initializer_list>
 #include <random>
 #include <sstream>
@@ -50,6 +54,128 @@ void check(bool condition, const char *what, int line)
 fs::path scratchRoot()
 {
     return fs::current_path() / ("pbr-selftest-" + std::to_string(std::random_device{}()));
+}
+
+fs::path utf8Path(const char *text)
+{
+    return fs::path(std::u8string(reinterpret_cast<const char8_t *>(text), std::char_traits<char>::length(text)));
+}
+
+int writeBuilderRecord(const fs::path &ini, const fs::path &keyViewRoot, const fs::path &folder,
+                       const std::string &buildName, std::uint64_t bytes, std::uint32_t seconds,
+                       std::uint32_t missingMeshes, std::uint32_t missingPlacements)
+{
+    snan::autocook::Game game;
+    game.data = keyViewRoot / "Data";
+    game.pluginLists = keyViewRoot / "pluginLists";
+    // Empty prefs mirrors FindGame when Documents\My Games\Skyrim Special Edition\SkyrimPrefs.ini is absent.
+    const auto settings = snan::autocook::Settings::Load(ini, {});
+    const auto plan = snan::autocook::MakePlan(game, settings);
+    const auto key = snan::autocook::InputKey(game, plan);
+    snan::autocook::Record record;
+    record.build = buildName;
+    record.key = key;
+    record.detail = snan::autocook::Detail::High;
+    record.bytes = bytes;
+    record.seconds = seconds;
+    record.failedMeshes = missingMeshes;
+    record.failedPlacements = missingPlacements;
+    SYSTEMTIME now{};
+    GetLocalTime(&now);
+    record.finished = std::format("{:04}-{:02}-{:02} {:02}:{:02}", now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute);
+    snan::autocook::SaveRecord(folder, record);
+    std::printf("Builder-equivalent record: build=%s key=%016llx detail=high worlds=%zu seasons=%zu discover=%d visited=%d snow=%d bytes=%llu\n",
+                buildName.c_str(), static_cast<unsigned long long>(key), plan.worlds.size(), plan.seasons.size(),
+                int(plan.discover), int(plan.visited), int(plan.snow), static_cast<unsigned long long>(bytes));
+    for (const auto &w : plan.worlds)
+        std::printf("  world=%s\n", w.c_str());
+    return 0;
+}
+
+int verifyCandidateWorld(const fs::path &worldDir, const fs::path &liveDir)
+{
+    try
+    {
+        const auto manifest = LoadWorldCookManifest(worldDir / "world.sman");
+        const auto pbrAtlas = SnanTextureAtlas::Load(worldDir / "pbr.satl");
+        const auto diffuseAtlas = SnanTextureAtlas::Load(worldDir / "diffuse.satl");
+        const auto normalAtlas = SnanTextureAtlas::Load(worldDir / "normal.satl");
+        std::unordered_map<std::uint64_t, std::uint64_t> liveRecipes;
+        if (!liveDir.empty())
+        {
+            const auto live = LoadWorldCookManifest(liveDir / "world.sman");
+            for (const auto &m : live.meshes)
+                liveRecipes.emplace(m.sourceHash, m.recipe);
+        }
+        size_t ready = 0, version2 = 0, badVersion = 0, missingSnan = 0, materials = 0, pbrMaterials = 0;
+        size_t missingPbrSlices = 0, recipeCompared = 0, recipeDifferent = 0;
+        std::unordered_set<std::string> pbrPathsUsed;
+        for (const auto &mesh : manifest.meshes)
+        {
+            if (mesh.status != CookStatus::Cooked && mesh.status != CookStatus::CacheHit)
+                continue;
+            ++ready;
+            if (const auto it = liveRecipes.find(mesh.sourceHash); it != liveRecipes.end())
+            {
+                ++recipeCompared;
+                if (it->second != mesh.recipe)
+                    ++recipeDifferent;
+            }
+            const auto path = worldDir / mesh.snanRelPath;
+            std::ifstream in(path, std::ios::binary);
+            std::array<std::uint32_t, 2> head{};
+            if (!in.read(reinterpret_cast<char *>(head.data()), sizeof(head)) || head[0] != kSnanMagic)
+            {
+                ++missingSnan;
+                continue;
+            }
+            if (head[1] == kSnanVersion)
+                ++version2;
+            else
+                ++badVersion;
+            SnanAsset asset;
+            if (!LoadSnanFile(path, asset))
+            {
+                ++missingSnan;
+                continue;
+            }
+            for (const auto &m : asset.materials)
+            {
+                ++materials;
+                if (!m.pbrMaskPath.empty())
+                {
+                    ++pbrMaterials;
+                    pbrPathsUsed.insert(m.pbrMaskPath);
+                    if (!pbrAtlas.FindSlice(m.pbrMaskPath))
+                        ++missingPbrSlices;
+                }
+            }
+        }
+        std::printf("Verify %s: meshes=%zu ready=%zu cooked=%zu cacheHits=%zu failed=%zu skipped=%zu\n",
+                    worldDir.filename().string().c_str(), manifest.meshes.size(), ready,
+                    std::ranges::count(manifest.meshes, CookStatus::Cooked, &CookedMesh::status),
+                    std::ranges::count(manifest.meshes, CookStatus::CacheHit, &CookedMesh::status),
+                    std::ranges::count(manifest.meshes, CookStatus::Failed, &CookedMesh::status),
+                    std::ranges::count(manifest.meshes, CookStatus::SkippedNonRenderable, &CookedMesh::status));
+        std::printf("  SMAN v2 tables: diffusePaths=%zu normalPaths=%zu pbrPaths=%zu; atlases kinds=%u/%u/%u sizes=%u/%u/%u paths=%zu/%zu/%zu\n",
+                    manifest.diffusePaths.size(), manifest.normalPaths.size(), manifest.pbrPaths.size(),
+                    unsigned(diffuseAtlas.kind), unsigned(normalAtlas.kind), unsigned(pbrAtlas.kind),
+                    diffuseAtlas.sliceSize, normalAtlas.sliceSize, pbrAtlas.sliceSize,
+                    diffuseAtlas.paths.size(), normalAtlas.paths.size(), pbrAtlas.paths.size());
+        std::printf("  SNAN v2=%zu badVersion=%zu missingOrBad=%zu; materials=%zu pbrMaterials=%zu uniquePbrPaths=%zu missingPbrSlices=%zu\n",
+                    version2, badVersion, missingSnan, materials, pbrMaterials, pbrPathsUsed.size(), missingPbrSlices);
+        if (!liveRecipes.empty())
+            std::printf("  recipes compared against live=%zu different=%zu\n", recipeCompared, recipeDifferent);
+        const auto ok = ready > 0 && badVersion == 0 && missingSnan == 0 && !manifest.pbrPaths.empty() &&
+                        pbrAtlas.kind == AtlasKind::PbrMask && diffuseAtlas.kind == AtlasKind::Diffuse &&
+                        normalAtlas.kind == AtlasKind::Normal && pbrMaterials > 0 && missingPbrSlices == 0;
+        return ok ? 0 : 1;
+    }
+    catch (const std::exception &e)
+    {
+        std::printf("Verify failed: %s\n", e.what());
+        return 1;
+    }
 }
 
 void writeFile(const fs::path &path, std::string_view bytes = "x")
@@ -502,6 +628,52 @@ void testPbrShaders()
     CHECK(compilePbrShader(dir / "NaniteVisResolve.hlsl", "VisResolvePS",
                            {{"NANITE_GBUFFER", "1"}, {"NANITE_MATERIAL", "1"}, {"NANITE_INDEXED", "1"}}));
 }
+
+void testMo2AutoMaster()
+{
+    const auto temp = scratchRoot();
+    const auto overwrite = temp / "overwrite";
+    const auto mod = temp / "mods" / "AutoMasterMod";
+    const auto stock = temp / "stock";
+    const auto profile = temp / "profiles" / "AutoProfile";
+    fs::create_directories(overwrite);
+    fs::create_directories(mod);
+    fs::create_directories(stock);
+    fs::create_directories(profile);
+    writeFile(stock / "Skyrim.esm", "esm");
+    auto writeEsp = [&](const fs::path &path, bool esmFlag) {
+        std::array<std::uint32_t, 3> header{0x34534554u, 0u, esmFlag ? 1u : 0u};
+        writeFile(path, std::string_view(reinterpret_cast<const char *>(header.data()), sizeof(header)));
+    };
+    writeEsp(mod / "AutoMaster.esp", true);
+    writeEsp(mod / "ActiveMaster.esp", true);
+    writeEsp(mod / "Plain.esp", false);
+    writeFile(profile / "modlist.txt", "+AutoMasterMod\n");
+    writeFile(profile / "plugins.txt", "# test\r\n*Skyrim.esm\r\n*ActiveMaster.esp\r\n");
+    writeFile(profile / "loadorder.txt", "Skyrim.esm\r\nAutoMaster.esp\r\nActiveMaster.esp\r\nPlain.esp\r\n");
+    world::VirtualFileSystem vfs;
+    world::Mo2Options options;
+    options.directory = temp;
+    options.profile = "AutoProfile";
+    options.stockData = stock;
+    const auto mounted = world::MountMo2Profile(vfs, options);
+    bool hasAuto = false, hasPlain = false;
+    int activeMasterCount = 0;
+    for (const auto &plugin : mounted.plugins) {
+        const auto lower = [](std::string s) {
+            for (char &c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            return s;
+        }(plugin.filename().string());
+        if (lower == "automaster.esp") hasAuto = true;
+        if (lower == "plain.esp") hasPlain = true;
+        if (lower == "activemaster.esp") ++activeMasterCount;
+    }
+    CHECK(hasAuto);  // ESM-flagged .esp in loadorder.txt is auto-loaded despite missing from plugins.txt
+    CHECK(!hasPlain); // unflagged .esp missing from plugins.txt stays inactive
+    CHECK(activeMasterCount == 1); // listed ESM-flagged .esp must not be emitted twice by the auto-master path
+    std::error_code ec;
+    fs::remove_all(temp, ec);
+}
 std::vector<PbrModRoot> collectProfileRoots(const fs::path &root, const std::string &profile,
                                             const fs::path &stockData = {}, world::VirtualFileSystem *mountTo = nullptr)
 {
@@ -746,6 +918,13 @@ int main(int argc, char **argv)
             argv[3],
             fs::path(std::u8string(reinterpret_cast<const char8_t *>(argv[4]), std::char_traits<char>::length(argv[4]))),
             argv[5]);
+    if (argc == 10 && std::string_view(argv[1]) == "--builder-record")
+        return writeBuilderRecord(utf8Path(argv[2]), utf8Path(argv[3]), utf8Path(argv[4]), argv[5],
+                                  std::stoull(argv[6]), static_cast<std::uint32_t>(std::stoul(argv[7])),
+                                  static_cast<std::uint32_t>(std::stoul(argv[8])),
+                                  static_cast<std::uint32_t>(std::stoul(argv[9])));
+    if ((argc == 3 || argc == 4) && std::string_view(argv[1]) == "--verify-cache")
+        return verifyCandidateWorld(utf8Path(argv[2]), argc == 4 ? utf8Path(argv[3]) : fs::path{});
     std::printf("selftest: basic\n");
     testBasic();
     std::printf("selftest: matcher edges\n");
@@ -762,6 +941,8 @@ int main(int argc, char **argv)
     testPbrAtlasBake();
     std::printf("selftest: shader compile\n");
     testPbrShaders();
+    std::printf("selftest: MO2 ESM-flagged ESP auto master\n");
+    testMo2AutoMaster();
     std::printf("PBR selftest: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }
