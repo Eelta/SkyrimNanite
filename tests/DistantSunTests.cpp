@@ -1,5 +1,5 @@
 #include "viewer/D3D11NaniteRenderer.h"
-#include "viewer/StandaloneD3D11.h"
+#include "TestDevice.h"
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -96,8 +96,7 @@ TEST_CASE("Distant sun casts an off-camera cutout, respects ownership and caches
 {
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
-    UINT flags = D3D11_CREATE_DEVICE_DEBUG;
-    if (FAILED(CreateStandaloneDevice(flags, &dev, &ctx))) SKIP("No D3D11 adapter");
+    test::MakeDevice(dev, ctx);
     constexpr UINT side = 128;
     D3D11_TEXTURE2D_DESC d{};
     d.Width = d.Height = side;
@@ -399,9 +398,9 @@ namespace
         UINT width{}, height{};
         std::vector<float> open; // without the map
 
-        static bool Create(SunScene& s, UINT w, UINT h, float unitsPerPixel, UINT flags = D3D11_CREATE_DEVICE_DEBUG)
+        static void Create(SunScene& s, UINT w, UINT h, float unitsPerPixel, UINT flags = D3D11_CREATE_DEVICE_DEBUG)
         {
-            if (FAILED(CreateStandaloneDevice(flags, &s.dev, &s.ctx))) return false;
+            test::MakeDevice(s.dev, s.ctx, flags);
             s.width = w;
             s.height = h;
             D3D11_TEXTURE2D_DESC d{};
@@ -447,7 +446,6 @@ namespace
             p.enableHiZ = p.enableBackfaceCone = false;
             p.sunColor = {1, 0, 0};
             p.skyAmbient = p.groundAmbient = {0, 0.25f, 0};
-            return true;
         }
 
         void Board(float half, XMMATRIX rotation, float x, float y, float z, std::uint32_t cell = kInvalidCell)
@@ -557,7 +555,7 @@ TEST_CASE("Distant sun texels stay in place around the camera while the light tu
 TEST_CASE("Distant sun culls the same Y-edge casters on both shadow slices", "[stage1][gpu][distant-sun]")
 {
     SunScene s;
-    if (!SunScene::Create(s, 64, 64, 8.f)) SKIP("No D3D11 adapter");
+    SunScene::Create(s, 64, 64, 8.f);
     s.p.distantSunShadows = true;
     s.p.sunDir = {0, 0, 1};
     DistantSun::Projection map{};
@@ -587,7 +585,7 @@ TEST_CASE("Distant sun culls the same Y-edge casters on both shadow slices", "[s
 TEST_CASE("Distant sun goes from one map to the next without a jump", "[stage1][gpu][distant-sun]")
 {
     SunScene s;
-    if (!SunScene::Create(s, 256, 256, 8.0f)) SKIP("No D3D11 adapter");
+    SunScene::Create(s, 256, 256, 8.0f);
     std::string err;
     s.Board(12000, XMMatrixIdentity(), 0, 0, 0);
     // High up and far to the side, so a small turn moves its shadow by more than a texel. Only that is in view.
@@ -650,7 +648,7 @@ TEST_CASE("Distant sun goes from one map to the next without a jump", "[stage1][
 TEST_CASE("Distant sun softens edges without shading the lit side of a plane", "[stage1][gpu][distant-sun]")
 {
     SunScene s;
-    if (!SunScene::Create(s, 256, 256, 8.0f)) SKIP("No D3D11 adapter");
+    SunScene::Create(s, 256, 256, 8.0f);
     std::string err;
     s.Board(12000, XMMatrixIdentity(), 0, 0, 0);
     s.Board(500, XMMatrixRotationZ(0.21f), 5000, 0, 5000, 7);
@@ -686,7 +684,7 @@ TEST_CASE("Distant sun quality: edges, turns and self-shadowing", "[.][sun-quali
     SunScene s;
     constexpr UINT side = 512;
     constexpr float unit = 8.0f;
-    if (!SunScene::Create(s, side, side, unit, 0)) SKIP("No D3D11 adapter");
+    SunScene::Create(s, side, side, unit, 0);
     std::string err;
     // One board, out of view, with the middle of its shadow at (x, y) for this light.
     auto stage = [&](double azimuth, double elevation, float height, float angle, float x = 0, float y = 0) {
@@ -814,7 +812,7 @@ TEST_CASE("Distant sun cost", "[.][sun-cost]")
 {
     SunScene s;
     const UINT w = GENERATE(5120u, 2560u), h = 1440;
-    if (!SunScene::Create(s, w, h, 6.0f, 0)) SKIP("No D3D11 adapter");
+    SunScene::Create(s, w, h, 6.0f, 0);
     std::string err;
     s.Board(20000, XMMatrixIdentity(), 0, 0, 0);
     for (int i = 0; i < 40; ++i)

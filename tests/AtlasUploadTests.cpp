@@ -2,7 +2,7 @@
 #include "pipeline/DistantTextureAtlas.h"
 #include "pipeline/GrassLod.h"
 #include "viewer/SceneBuilder.h"
-#include "viewer/StandaloneD3D11.h"
+#include "TestDevice.h"
 #include "viewer/PhotoTextures.h"
 #include "world/BsaReader.h"
 
@@ -145,8 +145,7 @@ TEST_CASE("Atlas upload keeps every decoded mip across both banks", "[gpu][atlas
 {
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
-    UINT flags{};
-    REQUIRE(SUCCEEDED(snan::viewer::CreateStandaloneDevice(flags, &device, &context)));
+    test::MakeDevice(device, context, 0);
     for (const auto kind : {AtlasKind::Diffuse, AtlasKind::Normal}) {
         const bool normal = kind == AtlasKind::Normal;
         constexpr auto count = kAtlasBankSize + 3;
@@ -181,8 +180,7 @@ TEST_CASE("Source photos upload the original DDS tail and retain the atlas for u
     namespace fs = std::filesystem;
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
-    UINT flags{};
-    REQUIRE(SUCCEEDED(viewer::CreateStandaloneDevice(flags, &device, &context)));
+    test::MakeDevice(device, context, 0);
     const auto shaders = viewer::StandaloneShaders(fs::path(PROJECT_ROOT) / "src/viewer/Shaders");
     const auto root = fs::temp_directory_path() /
         ("snan-photo-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(GetTickCount64()));
@@ -356,8 +354,7 @@ TEST_CASE("Only exclusively opaque diffuse consumers can drop nontrivial alpha",
     std::memcpy(source.pixels.data() + 12 * stride + 8, &ascending, sizeof(ascending));
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
-    UINT flags{};
-    REQUIRE(SUCCEEDED(viewer::CreateStandaloneDevice(flags, &device, &context)));
+    test::MakeDevice(device, context, 0);
     const auto original = source.UploadToD3D11TextureArrays(device.Get());
     const auto upload = viewer::PrepareDiffuseUpload(std::move(source), scene, grass, lod);
     REQUIRE(upload.BytesSaved() == 8 * stride / 2);
@@ -410,8 +407,7 @@ TEST_CASE("Check actual world diffuse atlas against every sampled mip", "[.][gpu
     const auto width = source.sliceSize;
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
-    UINT flags{};
-    REQUIRE(SUCCEEDED(viewer::CreateStandaloneDevice(flags, &device, &context)));
+    test::MakeDevice(device, context, 0);
     const auto original = source.UploadToD3D11TextureArrays(device.Get());
     const auto layout = viewer::PrepareDiffuseUpload(std::move(source), scene, slices, lod);
     const auto uploaded = layout.Upload(device.Get());

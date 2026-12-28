@@ -12,6 +12,7 @@
 #include "RuntimeBackend.h"
 #include "WorldLoader.h"
 #include "DistantHandoff.h"
+#include "ObjectHandoff.h"
 #include "PhotoSourceSession.h"
 #include "pipeline/DistantTextureAtlas.h"
 #include "pipeline/ProfileSources.h"
@@ -69,6 +70,22 @@ struct GameSurface {
 // The name of a loaded plugin as the cache stores it. The game keeps the bytes of its load order, which are
 // UTF-8 or the system's code page. The cache was built from the UTF-8 names of the files.
 std::string PluginName(std::string_view name);
+
+// DynDOLOD can replace a temporary MSTT with an XMarker and move the
+// original model to a different, persistent FullLOD REFR. Only plain
+// placement data crosses from DataLoaded to the scene loader.
+struct DynamicLodPlacement {
+    std::uint32_t world{}, form{};
+    DirectX::XMFLOAT4X4 transform{};
+};
+struct SpinBindings {
+    std::vector<std::uint32_t> originals;
+    std::vector<SpinReplacement> replacements;
+
+    bool Spinning(std::uint32_t form) const { return std::ranges::binary_search(originals, form); }
+};
+SpinBindings BindSpins(std::uint32_t world, std::span<const viewer::SceneInstance> placements,
+                       std::span<const DynamicLodPlacement> generated);
 
 // Community Shaders lights a G-buffer in its own colour space, where the built-in lighting comes out white.
 // Without the installed lighting the distance therefore stays with the game. Game thread only.
@@ -139,6 +156,8 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
     NaniteRuntimeBackend(const NaniteRuntimeBackend&) = delete;
     NaniteRuntimeBackend& operator=(const NaniteRuntimeBackend&) = delete;
     void SetLoadedPlugins(std::vector<std::string> full, std::vector<std::string> light) override;
+    void SetDynamicLod(std::vector<DynamicLodPlacement> placements) { dynamicLod_ = std::move(placements); }
+    const SpinBindings* Spins(std::uint32_t world) const { return world && uploadedWorld_ == world ? &spins_ : nullptr; }
 
     void OnDeviceReady(ID3D11Device* device, ID3D11DeviceContext* context, const Config& settings = {}) override;
     bool SetSeason(std::uint32_t worldspaceFormId, std::string_view season) override;
@@ -251,6 +270,7 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
         std::uint32_t worldspaceFormId{};
         std::uint64_t generation{};
         viewer::Scene scene;
+        SpinBindings spins;
         world::TerrainHeightfield terrain, mountainCasters;
         std::unique_ptr<viewer::LandPass> land;
         pipeline::AtlasUpload atlas, normals;
@@ -287,6 +307,8 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
     std::filesystem::path cacheRoot_; // Empty reads <dataDir>/Cache.
     std::function<void(const std::string&)> stale_;
     std::vector<std::string> fullPlugins_, lightPlugins_;
+    std::vector<DynamicLodPlacement> dynamicLod_;
+    SpinBindings spins_;
     std::filesystem::path captureDir_;
     std::uint32_t lastCapture_{};
     std::uint32_t imageTraceId_{};

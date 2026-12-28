@@ -1,9 +1,10 @@
 // SkyrimNanite Stage 3a-A - headless D3D11 GPU tests for the static shadow cascade batcher.
 //
-// Correctness tests request the D3D11 debug layer. The opt-in CPU submission benchmark uses a retail device.
+// They run on the software device unless TestDevice.h is told otherwise. Correctness tests check the messages of the
+// debug layer when SNAN_TEST_D3D11_DEBUG=1 turns it on. The opt-in CPU submission benchmark never uses that layer.
 
 #include "viewer/ShadowCascadeBatcher.h"
-#include "viewer/StandaloneD3D11.h"
+#include "TestDevice.h"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -63,12 +64,7 @@ namespace
     Gpu MakeGpu(bool requestDebug = true)
     {
         Gpu g;
-        UINT flags = requestDebug ? D3D11_CREATE_DEVICE_DEBUG : 0u;
-        const HRESULT hr = CreateStandaloneDevice(flags, g.device.GetAddressOf(), g.ctx.GetAddressOf());
-        REQUIRE(hr != DXGI_ERROR_NOT_FOUND);
-        if (FAILED(hr)) {
-            SKIP("No hardware D3D11 adapter available.");
-        }
+        const UINT flags = test::MakeDevice(g.device, g.ctx, requestDebug ? D3D11_CREATE_DEVICE_DEBUG : 0u);
         g.debugLayer = (flags & D3D11_CREATE_DEVICE_DEBUG) != 0;
         if (g.debugLayer && SUCCEEDED(g.device.As(&g.infoQueue))) {
             g.infoQueue->SetMessageCountLimit(4096);
@@ -84,7 +80,7 @@ namespace
                 g.adapter = name;
             }
         }
-        std::printf("[gpu] adapter: %s, debug layer: %s\n", g.adapter.c_str(), g.debugLayer ? "ON" : (requestDebug ? "UNAVAILABLE" : "OFF"));
+        std::printf("[gpu] adapter: %s, debug layer: %s\n", g.adapter.c_str(), g.debugLayer ? "ON" : "OFF");
         return g;
     }
 
@@ -123,6 +119,7 @@ namespace
 
     void RequireCleanDebugLayer(Gpu& g, const char* label)
     {
+        if (!g.infoQueue) return;
         const DebugCounts c = DrainDebug(g);
         for (const std::string& t : c.text) {
             std::printf("[debug-layer] %s\n", t.c_str());
@@ -611,10 +608,7 @@ float4 VSRef(float3 pos : POSITION) : SV_Position
 TEST_CASE("Stage3a: debug layer canary captures a deliberate SRV/UAV hazard", "[stage3a][gpu][shadow][canary]")
 {
     Gpu g = MakeGpu();
-    if (!g.infoQueue) {
-        WARN("D3D11 debug layer unavailable: debug-message assertions in this suite are vacuous.");
-        return;
-    }
+    if (!g.infoQueue) SKIP("The debug layer is off, so this suite checks no D3D11 messages. Set SNAN_TEST_D3D11_DEBUG=1.");
     D3D11_BUFFER_DESC bd{};
     bd.ByteWidth = 64;
     bd.Usage = D3D11_USAGE_DEFAULT;

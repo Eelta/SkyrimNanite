@@ -312,12 +312,32 @@ std::string Hotkey::Text() const {
     return s + static_cast<char>(key);
 }
 
+std::string Config::MenuKeys() const {
+    std::string text;
+    for (const auto& key : {menuKey, compactMenuKey})
+        if (key.key) text += (text.empty() ? "" : " or ") + key.Text();
+    return text;
+}
+
+bool Config::Save(const std::filesystem::path& own, std::span<const Change> changes, bool reset) {
+    CSimpleIniA ini;
+    if (!reset) (void)ini.LoadFile(own.c_str());
+    for (const auto& change : changes)
+        if (change.value.empty()) ini.Delete(change.section, change.key);
+        else ini.SetValue(change.section, change.key, change.value.c_str());
+    std::error_code ec;
+    std::filesystem::create_directories(own.parent_path(), ec);
+    return ini.SaveFile(own.c_str()) >= 0;
+}
+
 std::optional<Config> Config::Load(const std::filesystem::path& file, const std::filesystem::path& own,
                                    const Environment& environment) {
     CSimpleIniA ini;
     if (ini.LoadFile(file.c_str()) < 0)
         return {};
-    if (!own.empty()) (void)ini.LoadFile(own.c_str()); // Later values replace earlier ones.
+    // Later values replace earlier ones.
+    (void)ini.LoadFile(CustomIni(file).c_str());
+    if (!own.empty()) (void)ini.LoadFile(own.c_str());
     constexpr auto section = "SkyrimNanite";
     const auto on = [](bool yes) { return yes ? "true" : "false"; };
     // The settings of the profiles that were compared with the game at close range.
@@ -337,7 +357,10 @@ std::optional<Config> Config::Load(const std::filesystem::path& file, const std:
     }
     Config c;
     if (const auto key = Hotkey::Parse(ini.GetValue(section, "MenuKey", ""))) c.menuKey = *key;
+    if (const auto key = Hotkey::Parse(ini.GetValue(section, "CompactMenuKey", ""))) c.compactMenuKey = *key;
     if (const auto key = Hotkey::Parse(ini.GetValue(section, "ToggleKey", ""))) c.toggleKey = *key;
+    // One press must not do two things. The second key for the settings gives way to a key that was there before it.
+    if (c.compactMenuKey == c.menuKey || c.compactMenuKey == c.toggleKey) c.compactMenuKey = {};
     c.evenGroundNoise = ini.GetBoolValue(section, "EvenGroundNoise", c.evenGroundNoise);
     c.enabled = ini.GetBoolValue(section, "Enabled", c.enabled);
     c.suppressVanillaObjectLOD = ini.GetBoolValue(section, "SuppressVanillaObjectLOD", c.suppressVanillaObjectLOD);

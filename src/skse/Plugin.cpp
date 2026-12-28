@@ -38,6 +38,9 @@ void Message(SKSE::MessagingInterface::Message* message) {
         InstallEarlyHooks(std::move(startup), std::move(backend));
         break;
     }
+    case SKSE::MessagingInterface::kPostPostLoad:
+        ObserveNativeLightingHook();
+        break;
     case SKSE::MessagingInterface::kDataLoaded:
         InstallLateHooks();
         break;

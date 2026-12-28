@@ -1,6 +1,7 @@
 #pragma once
 #include "Config.h"
 #include "autocook/AutoCook.h"
+#include <Windows.h>
 #include <chrono>
 #include <format>
 
@@ -54,6 +55,31 @@ struct BuilderResult {
         return {};
     }
 };
+
+// A child outside MO2's USVFS needs the backing folder. With Vortex, Windows
+// may allow execution under Data but block the same file in staging. Compare
+// path names only: resolving links here would collapse those two choices.
+// create returns ERROR_SUCCESS once it owns a suspended child, or GetLastError().
+template<class Create>
+std::optional<BuilderResult> TryBuilderPaths(const std::filesystem::path& virtualExe,
+                                             const std::filesystem::path& physicalExe, bool usvfs, Create create) {
+    const auto& first = usvfs && !physicalExe.empty() ? physicalExe : virtualExe;
+    const auto& second = usvfs ? virtualExe : physicalExe;
+    const auto attempt = [&](const std::filesystem::path& exe) -> std::optional<BuilderResult> {
+        const auto error = create(exe);
+        if (!error) return {};
+        const bool missing = error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND || error == ERROR_DIRECTORY;
+        return BuilderResult{missing ? BuilderResult::Missing : BuilderResult::Blocked, error};
+    };
+    const auto failure = attempt(first);
+    if (!failure || second.empty() ||
+        ::CompareStringOrdinal(first.lexically_normal().c_str(), -1, second.lexically_normal().c_str(), -1, TRUE) == CSTR_EQUAL)
+        return failure;
+    const auto fallback = attempt(second);
+    // A missing alternate path must not bury an access-denied diagnostic.
+    if (fallback && failure->state == BuilderResult::Blocked) return failure;
+    return fallback;
+}
 
 // Decided once, before the game creates its window.
 struct Startup {

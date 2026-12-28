@@ -60,7 +60,14 @@ OpaqueSurface Resolve(float4 position : SV_Position)
     const float3 viewNormal = mul((float3x3)FrameBuffer::CameraView, n);
 #endif
     float vertexAO = max(tint.r, max(tint.g, tint.b));
-#ifdef SNAN_COLOR_MANAGEMENT
+#if defined(SNAN_DYNAMIC_LL)
+    // Open Shaders selects linear lighting inside these functions, per frame. Like its RunGrass.hlsl, keep the
+    // occlusion of Masks2 as authored and convert only the tint that is left.
+    float3 albedo = Color::Diffuse(p.albedo.rgb);
+    float normalization = Color::VanillaNormalization();
+    if (grass) tint /= max(vertexAO, EPSILON_DIVISION);
+    tint = Color::AuthoredColor(tint);
+#elif defined(SNAN_COLOR_MANAGEMENT)
     // On CS 2.x the same installation can render in Vanilla, Effects 11 or
     // Post Processing mode. Only the last uses linear materials and a 1/pi BRDF.
 #if !defined(ENABLE_LL)

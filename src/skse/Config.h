@@ -3,8 +3,10 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace snan::skse {
 enum class RibbonProbe : std::uint8_t { Off, Trace, DepthOnly, MainOnly, PostZOnly, HideNamed };
@@ -16,8 +18,23 @@ struct Hotkey {
     bool ctrl{}, shift{}, alt{};
     static std::optional<Hotkey> Parse(std::string_view text);
     std::string Text() const;
+    // Once for each press, with exactly these modifiers. `down` tells whether a virtual key is down, and `held`
+    // keeps the state between two calls.
+    template <class Down> bool Pressed(const Down& down, bool& held) const {
+        const bool now = key && down(key);
+        return !std::exchange(held, now) && now && down(0x11) == ctrl && down(0x10) == shift && down(0x12) == alt;
+    }
     bool operator==(const Hotkey&) const = default;
 };
+// The user's own file next to the mod's INI, SkyrimNanite_Custom.ini. No release contains it, so updates leave it
+// alone. Every reader of the INI has to read it right after the INI.
+inline std::filesystem::path CustomIni(const std::filesystem::path& ini) {
+    if (ini.empty()) return {};
+    auto name = ini.stem();
+    name += L"_Custom";
+    name += ini.extension();
+    return ini.parent_path() / name;
+}
 // What "auto" stands for in the INI.
 struct Environment {
     bool enb{};      // ENBSeries runs the picture
@@ -117,7 +134,10 @@ struct Config {
     bool evenGroundNoise = true; // Use noise.dds of the build, which exists if the mods' own darkens distant ground.
     // Large lists use most F keys, and those mods rarely look at Shift.
     Hotkey menuKey{0x24, false, true, false};   // Shift+Home
+    Hotkey compactMenuKey{'N', true, true, false}; // Ctrl+Shift+N, for keyboards without Home
     Hotkey toggleKey{0x78, true, true, false};  // Ctrl+Shift+F9
+    // "Shift+Home or Ctrl+Shift+N". Empty if no key opens the settings.
+    std::string MenuKeys() const;
     bool seasons = true; // Follow Seasons of Skyrim where the data has the season.
     bool shadowOverlap = false;
     bool staticLights = false;
@@ -172,8 +192,16 @@ struct Config {
         captureImageStages = ImageTraceMode::Off;
         ribbonProbe = RibbonProbe::Off;
     }
-    // The second file holds what the player chose in the game and wins over the first.
+    // Later files win: the mod's INI, the user's CustomIni() next to it, and `own` with what the player chose in the game.
     static std::optional<Config> Load(const std::filesystem::path& file, const std::filesystem::path& own = {},
                                       const Environment& environment = {});
+    struct Change {
+        const char* section;
+        const char* key;
+        std::string value; // Empty goes back to the INI files.
+    };
+    // Keeps choices from the settings panel in `own`, and drops all earlier ones first on a reset. Neither INI in the
+    // mod folder is written: below Mod Organizer, new files there would end up in Overwrite.
+    static bool Save(const std::filesystem::path& own, std::span<const Change> changes, bool reset = false);
 };
 } // namespace snan::skse

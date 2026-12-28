@@ -1733,6 +1733,27 @@ TEST_CASE("Only a verified interior round trip can reactivate the same exterior 
     }
     if (sourceRun) {
         using photo::TextureState;
+        // A request is Loading from its first frame, but its own load only begins once the last loader thread has
+        // exited. Until then a changed view has nothing to cancel. The log tells when a load has begun.
+        const auto logs = std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(256);
+        spdlog::default_logger()->sinks().push_back(logs);
+        struct CleanupLogs {
+            NaniteRuntimeBackend& backend;
+            ~CleanupLogs() {
+                backend.OnShutdown();
+                spdlog::default_logger()->sinks().pop_back();
+            }
+        } cleanupLogs{backend};
+        const auto begun = [&] {
+            return std::ranges::count_if(logs->last_formatted(),
+                                         [](const auto& line) { return line.contains("[PhotoDDS] requesting"); });
+        };
+        const auto load = [&] {
+            const auto before = begun();
+            frame.sourceTextures = true;
+            waitFor([&] { return begun() > before; });
+            REQUIRE(backend.PhotoTextureStatus().state == TextureState::Loading);
+        };
         frame.settings.geometryPoolMB = 0;
         frame.settings.sceneDepthHiZ = true;
         frame.depthSRV = sceneDepth.Get();
@@ -1757,9 +1778,7 @@ TEST_CASE("Only a verified interior round trip can reactivate the same exterior 
         clearDepth = 1.f;
         frame.sourceTextures = false;
         draw();
-        frame.sourceTextures = true;
-        draw();
-        REQUIRE(backend.PhotoTextureStatus().state == TextureState::Loading);
+        load();
         waitFor([&] {return backend.PhotoTextureStatus().state != TextureState::Loading;});
         const auto ready = backend.PhotoTextureStatus();
         INFO(ready.error);
@@ -1802,9 +1821,7 @@ TEST_CASE("Only a verified interior round trip can reactivate the same exterior 
         frame.sourceTextures = false;
         draw();
         CHECK(backend.PhotoTextureStatus().state == TextureState::Off);
-        frame.sourceTextures = true;
-        draw();
-        REQUIRE(backend.PhotoTextureStatus().state == TextureState::Loading);
+        load();
         REQUIRE(backend.SetParentMask(*backend.GetParentCatalog(), std::array{0u}));
         draw();
         CHECK(backend.PhotoTextureStatus().state == TextureState::Failed);
@@ -1812,9 +1829,7 @@ TEST_CASE("Only a verified interior round trip can reactivate the same exterior 
         frame.sourceTextures = false;
         draw();
         REQUIRE(backend.SetParentMask(*backend.GetParentCatalog(), std::array{1u}));
-        frame.sourceTextures = true;
-        draw();
-        REQUIRE(backend.PhotoTextureStatus().state == TextureState::Loading);
+        load();
         change(0, WorldChange::EnterInterior);
         CHECK(backend.PhotoTextureStatus().state == TextureState::Off);
         backend.OnShutdown();
@@ -2190,6 +2205,10 @@ TEST_CASE("Backend streams the real cooked Tamriel cache and renders into Skyrim
     backend.OnRenderDistantWorld(unusable);
     CHECK_FALSE(backend.Renderer().PrewarmReady());
     CHECK_FALSE(backend.IsDatasetReady());
+    // No Present paces this fixture. Wait for each frame, or a software device falls further and further behind.
+    ComPtr<ID3D11Query> finished;
+    const D3D11_QUERY_DESC event{D3D11_QUERY_EVENT, 0};
+    REQUIRE(SUCCEEDED(device->CreateQuery(&event, &finished)));
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     do {
         REQUIRE_FALSE(begin(false));
@@ -2203,8 +2222,9 @@ TEST_CASE("Backend streams the real cooked Tamriel cache and renders into Skyrim
         REQUIRE(backend.Renderer().NextFrameIndex() == after);
         REQUIRE_FALSE(backend.IsDatasetReady());
         REQUIRE(backend.ImageTraceId() == 0);
-        context->Flush(); // standalone fixture has no Present
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        context->End(finished.Get());
+        while (context->GetData(finished.Get(), nullptr, 0, 0) == S_FALSE)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
     } while (!backend.Renderer().PrewarmReady() && std::chrono::steady_clock::now() < deadline);
     const auto& streaming = backend.Renderer().StreamingStats();
     CAPTURE(streaming.pendingRequests, streaming.diskReadErrors, streaming.feedbackDropped, streaming.poolBlockedThisFrame);
@@ -2231,7 +2251,8 @@ TEST_CASE("Backend streams the real cooked Tamriel cache and renders into Skyrim
         context->CopyResource(copy.Get(), source);
         context->Flush();
         D3D11_MAPPED_SUBRESOURCE mapped{};
-        const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        // Only catches a hang. A software device can take many seconds for one full frame.
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(60);
         HRESULT result;
         while ((result = context->Map(copy.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped)) ==
                    DXGI_ERROR_WAS_STILL_DRAWING && std::chrono::steady_clock::now() < limit)

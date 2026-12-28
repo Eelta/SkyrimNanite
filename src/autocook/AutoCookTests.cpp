@@ -120,6 +120,48 @@ TEST_CASE("Settings come from the mod, then from the player", "[synthetic][autoc
     CHECK(s.location == "D:\\Cache");
 }
 
+TEST_CASE("SkyrimNanite_Custom.ini sets the cache folder and worlds until the player picks others", "[synthetic][autocook]") {
+    Folder temp;
+    const auto ini = temp.path / "Data/SkyrimNanite.ini", own = temp.path / "own.ini";
+    const auto load = [&] { return Settings::Load(ini, own); };
+    write(ini, "[Cache]\nAutoBuild=true\nDetail=auto\nCachePath=C:\\Shipped\nWorlds=auto\n");
+    CHECK(load().location == "C:\\Shipped");
+    const auto custom = temp.path / "Data/SkyrimNanite_Custom.ini";
+    // Notepad may put a mark in front of the first section.
+    write(custom, "\xef\xbb\xbf[Cache]\r\nCachePath=D:\\Mine \xc3\xa4\r\nWorlds=Tamriel,MyIsland\r\nBakeSeasons=false\r\n");
+    auto s = load();
+    CHECK(s.location == fs::path(L"D:\\Mine \u00e4"));
+    CHECK(s.worlds == std::vector<std::string>{"Tamriel", "MyIsland"});
+    CHECK_FALSE(s.discover);
+    CHECK_FALSE(s.seasons);
+    CHECK(s.automatic); // Not in the file, so as shipped.
+    CHECK(ChooseLocation(s, "C:/Game", "id") == s.location);
+    // The build follows it like any other setting.
+    const auto game = makeGame(temp.path);
+    const auto key = InputKey(game, MakePlan(game, s));
+    fs::remove(custom);
+    CHECK(InputKey(game, MakePlan(game, load())) != key);
+    // An empty line, as copied from the shipped file, sets nothing. A path that is not absolute neither.
+    for (const auto* path : {"", "relative\\folder"}) {
+        write(custom, std::string("[Cache]\nCachePath=") + path + "\nDetail=balanced\n");
+        CHECK(load().location == "C:\\Shipped");
+        CHECK(load().detail == Detail::Balanced);
+    }
+    // "Change folder" in the builder's window and the panel in the game come later. Otherwise the game would look for
+    // the build in the old place.
+    write(custom, "[Cache]\nCachePath=D:\\Mine\nDetail=balanced\n");
+    write(GlobalSettings(), "[Cache]\nCachePath=E:\\Picked\n");
+    CHECK(load().location == "E:\\Picked");
+    CHECK(load().detail == Detail::Balanced);
+    write(own, "[Cache]\nDetail=high\n");
+    CHECK(load().detail == Detail::High);
+    // Without the shipped file it still counts, and no path at all reads no stray file.
+    fs::remove(GlobalSettings());
+    fs::remove(ini);
+    CHECK(load().location == "D:\\Mine");
+    CHECK(Settings::Load({}, {}).location.empty());
+}
+
 TEST_CASE("Only installed DLC joins the default bake, independently of plugins.txt", "[synthetic][autocook]") {
     Folder temp;
     const auto game = makeGame(temp.path);
@@ -463,6 +505,53 @@ TEST_CASE("Outside a virtual file system the real path is the path", "[synthetic
     CHECK(fs::equivalent(PhysicalPath(temp.path / "file.txt"), temp.path / "file.txt"));
     CHECK(fs::equivalent(PhysicalPath(temp.path), temp.path));
     CHECK(PhysicalPath(temp.path / "none").empty());
+}
+
+TEST_CASE("Startup tries distinct builder paths in mod manager order", "[synthetic][autocook][startup][builder-path]") {
+    const fs::path game = L"C:/Game/Data/Tools/SkyrimNaniteBuilder.exe";
+    const fs::path backing = L"D:/Mod Staging/Tools/SkyrimNaniteBuilder.exe";
+    std::vector<fs::path> attempts;
+    DWORD first = ERROR_SUCCESS, second = ERROR_SUCCESS;
+    const auto create = [&](const fs::path& path) {
+        attempts.push_back(path);
+        return attempts.size() == 1 ? first : second;
+    };
+    SECTION("Vortex can launch under Data without touching staging") {
+        CHECK_FALSE(skse::TryBuilderPaths(game, backing, false, create));
+        CHECK(attempts == std::vector{game});
+    }
+    SECTION("USVFS tries the backing folder before Data") {
+        first = ERROR_ACCESS_DENIED;
+        CHECK_FALSE(skse::TryBuilderPaths(game, backing, true, create));
+        CHECK(attempts == std::vector{backing, game});
+    }
+    SECTION("Vortex retries staging when the game path fails") {
+        first = ERROR_PATH_NOT_FOUND;
+        CHECK_FALSE(skse::TryBuilderPaths(game, backing, false, create));
+        CHECK(attempts == std::vector{game, backing});
+    }
+    SECTION("Manual installs launch once even with case, dot and separator differences") {
+        first = ERROR_FILE_NOT_FOUND;
+        const auto failure = skse::TryBuilderPaths(game, LR"(c:\GAME\Data\.\Bin\..\tools\SKYRIMNANITEBUILDER.EXE)",
+                                                   false, create);
+        REQUIRE(failure);
+        CHECK(failure->state == skse::BuilderResult::Missing);
+        CHECK(attempts == std::vector{game});
+    }
+    SECTION("Unresolved backing path leaves just Data even under USVFS") {
+        first = ERROR_ACCESS_DENIED;
+        REQUIRE(skse::TryBuilderPaths(game, {}, true, create));
+        CHECK(attempts == std::vector{game});
+    }
+    SECTION("A missing fallback does not mask a Windows block") {
+        first = ERROR_ACCESS_DENIED;
+        second = ERROR_FILE_NOT_FOUND;
+        const auto failure = skse::TryBuilderPaths(game, backing, false, create);
+        REQUIRE(failure);
+        CHECK(failure->state == skse::BuilderResult::Blocked);
+        CHECK(failure->code == ERROR_ACCESS_DENIED);
+        CHECK(attempts == std::vector{game, backing});
+    }
 }
 
 TEST_CASE("Startup sends players to the log for this launch only", "[synthetic][autocook][startup]") {

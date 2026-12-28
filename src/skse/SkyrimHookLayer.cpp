@@ -11,7 +11,6 @@
 #include "PhotoMenu.h"
 #include "GroundNoiseSwap.h"
 #include "SettingsPanel.h"
-#include <SimpleIni.h>
 #include "FrameBenchmark.h"
 #include "FrameHitch.h"
 #include "GrassHandoff.h"
@@ -618,6 +617,7 @@ struct Runtime {
     D3D11PassContext pass;
     ActiveCellMask cells, realCells, grassCells;
     ObjectHandoff objectHandoff;
+    SpinHandoff spinHandoff;
     std::vector<std::uint32_t> partialCells;
     GrassHandoff grassHandoff;
     std::vector<GrassHandoff::Cell> attachedCells;
@@ -652,6 +652,7 @@ struct Runtime {
     bool mainPassReady{}, exteriorWorldRendered{}, privateFrame{}, privateMain{}, interiorReturn{};
     WorldPassGate worldPass;
     LightingFallback lighting;
+    viewer::DeferredPassOwnership deferredPass;
     bool fallbackNotice{}; // Shown once, outdoors
     unsigned nullExteriorFrames{}, resumedHoldFrames{};
     std::atomic<std::uint64_t> lodLoggedModes{};
@@ -683,7 +684,7 @@ struct Runtime {
     bool beginInstalled{}, endInstalled{}, haveDevice{}, stopped{};
     std::uint64_t frameNumber{};
     std::array<bool, 9> keysDown{};
-    bool menuKeyDown{}, toggleKeyDown{};
+    bool menuKeyDown{}, compactMenuKeyDown{}, toggleKeyDown{};
     photo::Session photoMode;
     bool ribbonTracePending{}, summaryWritten{};
 };
@@ -826,7 +827,7 @@ void ReadConfig() {
         const bool wasEnabled = runtime.settings.enabled;
         runtime.perf.benchmark.Interrupt();
         runtime.settings = *config;
-        SettingsPanel::KeepKeys(config->menuKey, config->toggleKey);
+        SettingsPanel::KeepKeys({config->menuKey, config->compactMenuKey, config->toggleKey});
         runtime.reflectionGate.Reset();
         freezeHandoffOnLoad.store(photo::FreezeOnLoad(runtime.settings));
         if (!config->enabled || config->benchmarkReferenceOnly || !wasEnabled)
@@ -851,16 +852,9 @@ void ToggleRenderer() {
 }
 // Writes the player's choices next to the builds, outside the mod folders, and applies them.
 void SaveChoices(const SettingsPanel::Result& result) {
-    std::error_code ec;
     const auto& file = runtime.startup.own;
     if (file.empty()) return;
-    CSimpleIniA ini;
-    if (!result.reset) (void)ini.LoadFile(file.c_str());
-    for (const auto& change : result.changes)
-        if (change.value.empty()) ini.Delete(change.section, change.key);
-        else ini.SetValue(change.section, change.key, change.value.c_str());
-    std::filesystem::create_directories(file.parent_path(), ec);
-    if (ini.SaveFile(file.c_str()) < 0) {
+    if (!Config::Save(file, result.changes, result.reset)) {
         spdlog::warn("[Panel] Cannot write {}", autocook::Utf8(file.filename()));
         return;
     }
@@ -892,9 +886,9 @@ void UpdateLighting(bool outdoors) {
         runtime.fallbackNotice = true;
     }
     if (outdoors && runtime.lighting.Current() != LightingFallback::Reason::None && std::exchange(runtime.fallbackNotice, false)) {
-        const auto& key = runtime.settings.menuKey;
+        const auto keys = runtime.settings.MenuKeys();
         RE::SendHUDMessage::ShowHUDMessage(std::format("SkyrimNanite: showing the game's own distance. {} says why.",
-                                                       key.key ? key.Text() : "SkyrimNanite.log").c_str());
+                                                       keys.empty() ? "SkyrimNanite.log" : keys).c_str());
     }
 }
 void DrawPanel() {
@@ -950,12 +944,10 @@ bool PollHotkeys() {
     ::GetWindowThreadProcessId(::GetForegroundWindow(), &pid);
     const bool chord = down(VK_CONTROL) && down(VK_SHIFT);
     const bool foreground = pid == ::GetCurrentProcessId();
-    const auto pressedNow = [&](const Hotkey& key, bool& held) {
-        const bool pressed = key.key && down(key.key);
-        const bool match = down(VK_CONTROL) == key.ctrl && down(VK_SHIFT) == key.shift && down(VK_MENU) == key.alt;
-        return !std::exchange(held, pressed) && pressed && foreground && match;
-    };
-    const bool menuKey = runtime.inputInstalled && runtime.presentInstalled && pressedNow(runtime.settings.menuKey, runtime.menuKeyDown);
+    const auto pressedNow = [&](const Hotkey& key, bool& held) { return key.Pressed(down, held) && foreground; };
+    const bool homeKey = pressedNow(runtime.settings.menuKey, runtime.menuKeyDown);
+    const bool compactKey = pressedNow(runtime.settings.compactMenuKey, runtime.compactMenuKeyDown);
+    const bool menuKey = runtime.inputInstalled && runtime.presentInstalled && (homeKey || compactKey);
     if (menuKey) SettingsPanel::Toggle();
     if (pressedNow(runtime.settings.toggleKey, runtime.toggleKeyDown)) ToggleRenderer();
     const bool accept = foreground && !menuKey && (!runtime.settings.hotkeysRequireCtrlShift || chord);
@@ -1011,6 +1003,45 @@ bool MatchesTerrain(const RE::TESWorldSpace* world, const Manager* mgr) {
         world = world->parentWorld;
     }
     return false;
+}
+
+// The generated fans are initially disabled and may move between the
+// persistent and sky cells. Index their authored placements once, before
+// save loading. Do not walk the form table or either cell on every frame.
+void IndexDynamicLod(RE::TESDataHandler& data) {
+    auto* backend = dynamic_cast<NaniteRuntimeBackend*>(runtime.backend.get());
+    if (!backend) return;
+    const auto plugin = [&](const char* name) {
+        const auto* file = data.LookupLoadedModByName(name);
+        return file ? file : data.LookupLoadedLightModByName(name);
+    };
+    const auto* esp = plugin("DynDOLOD.esp");
+    const auto* esm = plugin("DynDOLOD.esm");
+    if (!esp && !esm) return;
+    std::vector<RE::NiPointer<RE::TESObjectREFR>> pinned;
+    {
+        auto [forms, lock] = RE::TESForm::GetAllForms();
+        if (!forms) return;
+        RE::BSReadLockGuard guard(lock.get());
+        for (const auto& [id, form] : *forms) {
+            if ((!esp || !esp->IsFormInMod(id)) && (!esm || !esm->IsFormInMod(id))) continue;
+            constexpr std::uint32_t persistentFullLod = 0x400u | 0x10000u;
+            if (!form || (form->GetFormFlags() & persistentFullLod) != persistentFullLod) continue;
+            auto* ref = form->As<RE::TESObjectREFR>();
+            const auto* base = ref ? ref->GetBaseObject() : nullptr;
+            if (base && base->Is(RE::FormType::MovableStatic)) pinned.emplace_back(ref);
+        }
+    }
+    std::vector<DynamicLodPlacement> placements;
+    for (const auto& ref : pinned) {
+        const auto* world = ref->GetWorldspace();
+        if (!world || ref->IsDeleted()) continue;
+        const auto p = ref->GetPosition(), a = ref->GetAngle();
+        const float pos[]{p.x, p.y, p.z}, rot[]{a.x, a.y, a.z};
+        placements.push_back({world->GetFormID(), ref->GetFormID(), viewer::MakeSkyrimRefTransform(pos, rot, ref->GetScale())});
+    }
+    spdlog::info("[LiveRefs] indexed {} DynDOLOD FullLOD movable statics", placements.size());
+    backend->SetDynamicLod(std::move(placements));
 }
 
 void IndexChildren(RE::TESDataHandler& data) {
@@ -1185,7 +1216,7 @@ RE::NiPointer<RE::TESObjectREFR> PinReference(RE::FormID id, bool* present = nul
     });
 }
 
-bool HasLiveVisible3D(RE::TESObjectREFR& ref) {
+bool HasLiveVisible3D(RE::TESObjectREFR& ref, bool requireScene = false) {
     using Form = RE::FormType;
     if (!ref.Is(Form::Reference) || ref.IsActor() || ref.IsDynamicForm() ||
         ref.IsDisabled() || ref.IsDeleted() || ref.IsDestroyed() || ref.IsMarkedForDeletion())
@@ -1197,12 +1228,15 @@ bool HasLiveVisible3D(RE::TESObjectREFR& ref) {
     RE::NiPointer<RE::NiAVObject> root(ref.Get3D());
     if (!root || root->GetAppCulled() || !root->parent)
         return false;
+    bool attached = !requireScene;
     auto* p = root->parent;
     for (unsigned depth = 0; p && depth < 128; ++depth, p = p->parent) {
         if (p->GetAppCulled())
             return false;
+        if (!attached && (p == RE::BSShaderManager::State::GetSingleton().shadowSceneNode[0] ||
+                          p == RE::Main::WorldRootNode())) attached = true;
     }
-    return p == nullptr;
+    return attached && p == nullptr;
 }
 
 bool StillFadingIn(RE::NiAVObject& model) {
@@ -1239,7 +1273,7 @@ void ClearLiveNativeRefs() {
 // Collect REFR FormIDs that native Skyrim currently draws in 3D
 // (uLargeRefLODGridSize Large References in skyCell/largeRefData and IsFullLOD
 // persistent refs) so SkyrimNanite hides only those exact instances while native
-// owns them, eliminating doubled/BOS-mismatched meshes like 8-sail windmills.
+// owns them. DynDOLOD proxies have different IDs and are checked at dispatch.
 void UpdateLiveNativeRefs(RE::TESWorldSpace* world, RE::GridCellArray& grid, const HandoffGeometry* handoff = nullptr) {
     if (!world || !runtime.backend) {
         ClearLiveNativeRefs();
@@ -1267,6 +1301,8 @@ void UpdateLiveNativeRefs(RE::TESWorldSpace* world, RE::GridCellArray& grid, con
     if (handoff)
         handoffLive.assign(handoff->retained.begin(), handoff->retained.end());
 
+    const auto* backend = dynamic_cast<const NaniteRuntimeBackend*>(runtime.backend.get());
+    const auto* spins = backend ? backend->Spins(worldId) : nullptr;
     std::size_t skyHits{}, largeRefHits{}, persistentHits{}, fading{};
     auto record = [&](RE::TESObjectREFR& ref, std::size_t& bucket, bool fullLod = false) {
         if (!HasLiveVisible3D(ref))
@@ -1276,9 +1312,10 @@ void UpdateLiveNativeRefs(RE::TESWorldSpace* world, RE::GridCellArray& grid, con
             return;
         // A new model is dithered in for about a second and shows what is behind it. Leave ours up until
         // then. Once handed over, a later fade with distance does not bring ours back.
-        // FullLOD trees can sway through the static copy even during the initial fade.
+        // Swaying FullLOD trees and independently rotating LargeRefs already
+        // have a different pose during the first frame of that fade.
         if (RE::NiPointer<RE::NiAVObject> model(ref.Get3D()); !fullLod && model && StillFadingIn(*model) &&
-            !std::ranges::binary_search(runtime.liveNativeFormIds, fid)) {
+            !(spins && spins->Spinning(fid)) && !std::ranges::binary_search(runtime.liveNativeFormIds, fid)) {
             ++fading;
             return;
         }
@@ -4047,6 +4084,17 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
     f.hiddenFormIds = (reflection || !runtime.handoffSuppressActive.load(std::memory_order_relaxed))
                           ? std::span<const std::uint32_t>(runtime.liveNativeFormIds)
                           : std::span<const std::uint32_t>(runtime.handoffLiveNativeFormIds);
+    // This also runs in child worlds, which bypass UpdateLiveNativeRefs.
+    // A detached or culled proxy immediately gives the cooked spin back.
+    const auto* backend = dynamic_cast<const NaniteRuntimeBackend*>(runtime.backend.get());
+    if (const auto* spins = backend ? backend->Spins(f.worldspaceFormId) : nullptr) {
+        f.hiddenFormIds = runtime.spinHandoff.Hidden(f.hiddenFormIds, spins->replacements,
+            [](std::uint32_t id) {
+                auto ref = PinReference(id);
+                const auto* base = ref ? ref->GetBaseObject() : nullptr;
+                return base && base->Is(RE::FormType::MovableStatic) && HasLiveVisible3D(*ref, true);
+            });
+    }
     if (auto* player = RE::PlayerCharacter::GetSingleton())
         f.playerPos = Vector(player->GetPosition());
     CaptureLighting(f);
@@ -4313,26 +4361,58 @@ void BlendedDecals(Accumulator* self, std::uint32_t flags) {
     origBlendedDecals.load()(self, flags);
 }
 
+// Community Shaders replaces these two calls of Main::RenderWorld, one right after the other.
+std::uintptr_t DeferredCallSite() {
+    return REL::RelocationID(99938, 106583).address() + REL::Relocate(0x319, 0x308);
+}
+std::uintptr_t DeferredCallAnchor() {
+    return REL::RelocationID(99938, 106583).address() + REL::Relocate(0x8E, 0x84);
+}
+viewer::DeferredCalls ReadDeferredCalls() {
+    viewer::DeferredCalls calls{.renderer = ::GetModuleHandleW(L"CommunityShaders.dll"), .game = ::GetModuleHandleW(nullptr),
+                                .self = ::GetModuleHandleW(L"SkyrimNanite.dll"), .site = safe_hook::CallOwner(DeferredCallSite()),
+                                .anchor = safe_hook::CallOwner(DeferredCallAnchor())};
+    calls.sitePlugin = calls.site && ::GetProcAddress(calls.site, "SKSEPlugin_Load");
+    return calls;
+}
+// File names only. A path would carry the player's name into a public log.
+std::string ModuleName(HMODULE module) {
+    std::array<wchar_t, MAX_PATH> name{};
+    if (!module || !::K32GetModuleBaseNameW(::GetCurrentProcess(), module, name.data(), static_cast<DWORD>(name.size() - 1))) return "none";
+    return autocook::Utf8(name.data());
+}
+// The instructions of a call and of what it leads to, for a hook that nobody has seen yet.
+std::string CallBytes(std::uintptr_t site) {
+    const auto target = safe_hook::DirectCallTarget(site);
+    return std::format("{} -> {}", safe_hook::FormatEntryBytesHex(site, 8), target ? safe_hook::FormatEntryBytesHex(target) : "no call");
+}
+
 void InstallNativeLightingHook() {
     const auto renderer = ::GetModuleHandleW(L"CommunityShaders.dll");
     if (!renderer && !runtime.settings.nativeLighting && !runtime.settings.groundShadows) return;
-    // The end of the game's opaque pass. To light our surfaces there, the renderer's own hook must
-    // already be there: without it nothing would light what is written to its G-buffer.
-    const auto site = REL::RelocationID(99938, 106583).address() + REL::Relocate(0x319, 0x308);
-    auto target = safe_hook::DirectCallTarget(site);
-    HMODULE owner{};
-    for (int hop = 0; target && hop < 4; ++hop) {
-        ::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                             reinterpret_cast<LPCWSTR>(target), &owner);
-        if (owner) break;
-        target = safe_hook::EntryJumpTarget(target);
-    }
-    const bool wanted = renderer ? runtime.settings.nativeLighting && owner == renderer : runtime.settings.groundShadows;
+    const auto site = DeferredCallSite();
+    // Dynamic Terrain Deformation can wrap CS at DataLoaded. A restored game call,
+    // unknown trampoline or dormant CS beside ENB is not evidence of a deferred pass.
+    const auto calls = ReadDeferredCalls();
+    const bool ownsCall = runtime.deferredPass.OwnsCall(calls);
+    // Read before our own hook changes them.
+    const auto siteBytes = CallBytes(site), anchorBytes = CallBytes(DeferredCallAnchor());
+    if (ownsCall && calls.site != renderer)
+        spdlog::info("[NativeLighting] {} is in front of the deferred pass of Community Shaders and stays in the chain",
+                     ModuleName(calls.site));
+    // InstallSafeCall5 captures the current target, including any intervening plugin.
+    const bool wanted = renderer ? runtime.settings.nativeLighting && ownsCall : runtime.settings.groundShadows;
     const bool ok = wanted && safe_hook::InstallSafeCall5(site, &BlendedDecals, origBlendedDecals);
     shadeCoarseGround = ok && !renderer;
-    runtime.lighting.SetHost({renderer != nullptr, runtime.startup.environment.enb, renderer && owner == renderer, ok});
-    spdlog::info("[NativeLighting] deferred pass hook installed={} rendererFound={} ownsCall={}", ok, renderer != nullptr,
-                 renderer && owner == renderer);
+    runtime.lighting.SetHost({renderer != nullptr, runtime.startup.environment.enb, ownsCall, ok});
+    spdlog::info("[NativeLighting] deferred pass hook installed={} rendererFound={} ownsCall={} runtime={} siteOwner={} anchorOwner={} "
+                 "site=[{}] anchor=[{}]", ok, renderer != nullptr, ownsCall, REL::Module::get().version().string("."),
+                 ModuleName(calls.site), ModuleName(calls.anchor), siteBytes, anchorBytes);
+    // It also steps back for ENB, which is as it should be.
+    if (viewer::DeferredPassOwnership::Dormant(calls))
+        spdlog::log(runtime.startup.environment.enb ? spdlog::level::info : spdlog::level::warn,
+                    "[NativeLighting] Community Shaders did not install its deferred hooks; check CommunityShaders.log "
+                    "(a missing EngineFixes.dll or an incompatible mod turns all of them off)");
 }
 
 // The mask only once the world draw starts. ENB rewrites all of it when the game moves on to its next
@@ -5049,6 +5129,14 @@ void InstallEarlyHooks(Startup startup, std::unique_ptr<IRuntimeNaniteBackend> b
     if (auto logger = spdlog::default_logger())
         logger->flush();
 }
+void ObserveNativeLightingHook() {
+    if (::GetModuleHandleW(L"CommunityShaders.dll")) {
+        const auto calls = ReadDeferredCalls();
+        runtime.deferredPass.ObservePostPostLoad(calls.renderer, calls.site);
+        spdlog::info("[NativeLighting] kPostPostLoad Community Shaders ownsCall={} siteOwner={} anchorOwner={}",
+                     calls.site == calls.renderer, ModuleName(calls.site), ModuleName(calls.anchor));
+    }
+}
 void InstallLateHooks() {
     if (auto* data = RE::TESDataHandler::GetSingleton()) {
         // Copy names by the assigned slot, not by TESFile list or enumeration order.
@@ -5085,6 +5173,7 @@ void InstallLateHooks() {
             }
         }
         runtime.backend->SetLoadedPlugins(std::move(full), std::move(light));
+        IndexDynamicLod(*data);
         IndexChildren(*data);
     }
     const bool enb = ::GetModuleHandleW(L"d3dcompiler_46e.dll") || ::GetModuleHandleW(L"enbseries.dll");
@@ -5133,7 +5222,8 @@ void InstallLateHooks() {
     // Only the frame owner may initialize or replace the immediate context.
     RegisterPhotoMenu();
     runtime.inputInstalled = SettingsPanel::ListenToInput();
-    spdlog::info("[Panel] {} opens the settings, input={} drawing={}", runtime.settings.menuKey.Text(), runtime.inputInstalled,
+    const auto menuKeys = runtime.settings.MenuKeys();
+    spdlog::info("[Panel] {} opens the settings, input={} drawing={}", menuKeys.empty() ? "No key" : menuKeys, runtime.inputInstalled,
                  runtime.presentInstalled);
     InstallNativeLightingHook();
     InstallShadowMaskHook();

@@ -556,7 +556,7 @@ std::string LightingFallback::Describe(Reason reason, std::string_view error) {
         error = error.substr(0, std::min<std::size_t>(error.find_first_of("\r\n"), 240));
         return std::format("The lighting of the installed Community Shaders could not be used: {}", error);
     }
-    case Reason::NoHook: return "The lighting pass belongs to another mod or to an unknown version of Community Shaders.";
+    case Reason::NoHook: return "Community Shaders did not start its lighting pass, or another mod replaced it. SkyrimNanite.log has the details.";
     case Reason::RenderScale: return "DistantRenderScale has to be 1 under Community Shaders.";
     case Reason::Unresolved: return "The surfaces for the lighting of Community Shaders could not be drawn.";
     case Reason::Pass: return "Community Shaders is switched off, or its lighting pass has an unknown layout.";
@@ -617,6 +617,44 @@ void NaniteRuntimeBackend::OnDeviceReady(ID3D11Device* device, ID3D11DeviceConte
     spdlog::error("Renderer setup failed, keeping vanilla LOD: {}", e.what());
 }
 
+SpinBindings BindSpins(std::uint32_t world, std::span<const viewer::SceneInstance> placements,
+                       std::span<const DynamicLodPlacement> generated) {
+    SpinBindings result;
+    // BOS may have selected a different sail mesh. Match the authored REFR
+    // transform, before either model starts rotating, never its current phase.
+    std::vector<const viewer::SceneInstance*> spins;
+    for (const auto& p : placements) {
+        if (!p.formId || !p.spin.Active()) continue;
+        result.originals.push_back(p.formId);
+        if (!generated.empty()) spins.push_back(&p);
+    }
+    std::ranges::sort(result.originals);
+    result.originals.erase(std::unique(result.originals.begin(), result.originals.end()), result.originals.end());
+    for (const auto& proxy : generated) {
+        if (!proxy.form || proxy.world != world) continue;
+        std::uint32_t match{};
+        for (const auto* p : spins) {
+            const auto& a = p->world;
+            const auto& b = proxy.transform;
+            if (a._41 != b._41 || a._42 != b._42 || a._43 != b._43) continue;
+            // Rotation and scale can round slightly in the game.
+            bool aligned = true;
+            for (int i = 0; i < 3; ++i)
+                for (int j = 0; j < 3; ++j)
+                    aligned &= std::abs(a.m[i][j] - b.m[i][j]) <= .001f;
+            if (!aligned) continue;
+            if (match && match != p->formId) {
+                match = 0; // Ambiguous placement. Do not hide either reference.
+                break;
+            }
+            match = p->formId;
+        }
+        if (match && match != proxy.form) result.replacements.push_back({match, proxy.form});
+    }
+    std::ranges::sort(result.replacements, {}, &SpinReplacement::cooked);
+    return result;
+}
+
 void NaniteRuntimeBackend::SetLoadedPlugins(std::vector<std::string> full, std::vector<std::string> light) {
     fullPlugins_ = std::move(full);
     lightPlugins_ = std::move(light);
@@ -656,6 +694,7 @@ void NaniteRuntimeBackend::ReleaseExterior() {
     lastHiddenFormIds_.clear();
     photoSources_.Reset();
     sourceCatalog_.reset();
+    spins_ = {};
     upload_.reset();
     emittance_.reset();
     atlasSlices_.clear();
@@ -823,6 +862,7 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
         try {
             ok = viewer::BuildRealTamrielScene(dir / "world.swld", dir / "world.sman", dir / "diffuse.satl",
                                                dataset->scene, &diffuseSource, &error, options);
+            if (ok) dataset->spins = BindSpins(id, dataset->scene.instances, dynamicLod_);
             if (ok && checkedOrder && *checkedOrder != dataset->scene.loadOrderHash) {
                 ok = false;
                 error = "world.ssrc and world.swld load order mismatch";
@@ -1363,6 +1403,10 @@ void NaniteRuntimeBackend::UploadPendingDataset(const Config& settings) {
     atlasSlices_ = std::move(dataset->atlasSlices);
     photoSources_.Reset();
     sourceCatalog_ = std::move(dataset->sourceCatalog);
+    spins_ = std::move(dataset->spins);
+    if (!spins_.replacements.empty())
+        spdlog::info("[LiveRefs] world={:08X} matched {} spinning placements to DynDOLOD FullLOD references",
+                     dataset->worldspaceFormId, spins_.replacements.size());
     terrainActive_ = false;
     if (!renderer_.SetTerrain(std::move(dataset->terrain), false, std::move(dataset->mountainCasters))) {
         dataset->upload.reset();

@@ -14,6 +14,25 @@ namespace snan::viewer
 {
     using namespace DirectX;
 
+    void DeferredPassOwnership::ObservePostPostLoad(HMODULE renderer, HMODULE owner)
+    {
+        confirmedRenderer_ = renderer == owner ? renderer : nullptr;
+    }
+
+    bool DeferredPassOwnership::OwnsCall(const DeferredCalls& c) const
+    {
+        if (!c.renderer || !c.site) return false;
+        if (c.site == c.renderer) return true;
+        if (c.site == c.game || c.site == c.self) return false;
+        // Another mod is in front. The anchor still shows that the renderer is behind it.
+        return c.anchor == c.renderer || (c.sitePlugin && c.renderer == confirmedRenderer_);
+    }
+
+    bool DeferredPassOwnership::Dormant(const DeferredCalls& c)
+    {
+        return c.renderer && c.game && c.site == c.game && c.anchor == c.game;
+    }
+
     namespace
     {
         std::optional<std::vector<char>> ReadFile(const std::filesystem::path& path)
@@ -48,125 +67,132 @@ namespace snan::viewer
 
             HRESULT STDMETHODCALLTYPE Close(LPCVOID) override { return S_OK; }
         };
+    }
 
-        std::optional<std::vector<char>> CompileCommunityLighting(const std::filesystem::path& directory,
-            const std::filesystem::path& host, UINT& mipBiasRow, std::string* error)
-        {
-            auto fail = [&](std::string message) -> std::optional<std::vector<char>> {
-                if (error) *error = std::move(message);
-                return {};
-            };
-            CommunityIncludes includes;
-            includes.host = host;
-            includes.plugin = directory / "Shaders";
-            const auto source = ReadFile(includes.plugin / "CommunityLighting.hlsl");
-            const auto shared = ReadFile(host / "Common/SharedData.hlsli");
-            if (!source || !shared) return fail("missing CommunityLighting.hlsl or installed SharedData.hlsli");
+    std::optional<std::vector<char>> CompileCommunityLighting(const std::filesystem::path& directory,
+        const std::filesystem::path& host, UINT& mipBiasRow, std::string* error, std::string* warnings)
+    {
+        auto fail = [&](std::string message) -> std::optional<std::vector<char>> {
+            if (error) *error = std::move(message);
+            return {};
+        };
+        CommunityIncludes includes;
+        includes.host = host;
+        includes.plugin = directory / "Shaders";
+        const auto source = ReadFile(includes.plugin / "CommunityLighting.hlsl");
+        const auto shared = ReadFile(host / "Common/SharedData.hlsli");
+        if (!source || !shared) return fail("missing CommunityLighting.hlsl or installed SharedData.hlsli");
 
-            const auto settings = ReadFile(directory.parent_path() / "CommunityShaders/SettingsUser.json");
-            const std::string_view json = settings ? std::string_view(settings->data(), settings->size()) : std::string_view{};
-            auto flag = [&](std::string_view section, std::string_view name) {
-                const auto start = json.find(section);
-                if (start == json.npos) return false;
-                const auto object = json.substr(start, json.find('}', start) - start);
-                const auto key = object.find(std::format("\"{}\"", name));
-                if (key == object.npos) return false;
-                const auto colon = object.find(':', key);
-                if (colon == object.npos) return false;
-                const auto value = object.find_first_not_of(" \t\r\n", colon + 1);
-                return value != object.npos && (object.substr(value).starts_with("true") || object[value] == '1');
-            };
-            auto enabled = [&](const char* name) { return !flag("\"Disable at Boot\"", name); };
-            std::vector<D3D_SHADER_MACRO> macros{{"PSHADER", "1"}, {"DEFERRED", "1"}};
-            auto feature = [&](const char* key, const char* define, const char* file) {
-                std::error_code ec;
-                if ((!*key || enabled(key)) && std::filesystem::is_regular_file(host / file, ec)) macros.push_back({define, "1"});
-            };
-            feature("ImageBasedLighting", "IBL", "IBL/IBL.hlsli");
-            feature("TerrainShadows", "TERRAIN_SHADOWS", "TerrainShadows/TerrainShadows.hlsli");
-            feature("CloudShadows", "CLOUD_SHADOWS", "CloudShadows/CloudShadows.hlsli");
-            feature("PhysicalSky", "PHYSICAL_SKY", "PhysicalSky/Common.hlsli");
-            feature("ExponentialHeightFog", "EXP_HEIGHT_FOG", "ExponentialHeightFog/ExponentialHeightFog.hlsli");
-            // Older CS evaluates linear lighting dynamically in Color.hlsli.
-            // CS 2.x can change its post-processing pipeline after startup. Compile
-            // the available conversions and let b5 select the active one per frame.
-            const std::string_view layout(shared->data(), shared->size());
-            if (layout.contains("TonemapOwnerPostProcessingFallback")) {
-                macros.push_back({"SNAN_TONEMAP_OWNER", "1"});
-                feature("Effects11", "EFFECTS11", "Features/Effects11.ini");
-                if (layout.contains("float ClumpShading;") && layout.contains("bool DisableTerrainVertexColors;"))
-                    feature("GrassLighting", "GRASS_LIGHTING", "GrassLighting/GrassLighting.hlsli");
-                if (enabled("LinearLighting") && enabled("PostProcessing")) {
-                    feature("", "ENABLE_LL", "Common/ColorManagement.hlsli");
-                    if (flag("\"Linear Lighting\"", "enableACEScg")) macros.push_back({"ENABLE_ACESCG", "1"});
-                }
-            } else {
-                feature("LinearLighting", "ENABLE_LL", "Common/ColorManagement.hlsli");
-                // RunGrass on 1.x separates baked occlusion from tint even
-                // without the newer clump lighting helpers.
-                if (layout.contains("bool DisableTerrainVertexColors;")) {
-                    const auto color = ReadFile(host / "Common/Color.hlsli");
-                    if (color && std::string_view(color->data(), color->size()).contains("float3 ColorToLinear("))
-                        macros.push_back({"SNAN_LEGACY_GRASS_TINT", "1"});
-                }
+        const auto settings = ReadFile(directory.parent_path() / "CommunityShaders/SettingsUser.json");
+        const std::string_view json = settings ? std::string_view(settings->data(), settings->size()) : std::string_view{};
+        auto flag = [&](std::string_view section, std::string_view name) {
+            const auto start = json.find(section);
+            if (start == json.npos) return false;
+            const auto object = json.substr(start, json.find('}', start) - start);
+            const auto key = object.find(std::format("\"{}\"", name));
+            if (key == object.npos) return false;
+            const auto colon = object.find(':', key);
+            if (colon == object.npos) return false;
+            const auto value = object.find_first_not_of(" \t\r\n", colon + 1);
+            return value != object.npos && (object.substr(value).starts_with("true") || object[value] == '1');
+        };
+        auto enabled = [&](const char* name) { return !flag("\"Disable at Boot\"", name); };
+        std::vector<D3D_SHADER_MACRO> macros{{"PSHADER", "1"}, {"DEFERRED", "1"}};
+        auto feature = [&](const char* key, const char* define, const char* file) {
+            std::error_code ec;
+            if ((!*key || enabled(key)) && std::filesystem::is_regular_file(host / file, ec)) macros.push_back({define, "1"});
+        };
+        feature("ImageBasedLighting", "IBL", "IBL/IBL.hlsli");
+        feature("TerrainShadows", "TERRAIN_SHADOWS", "TerrainShadows/TerrainShadows.hlsli");
+        feature("CloudShadows", "CLOUD_SHADOWS", "CloudShadows/CloudShadows.hlsli");
+        feature("PhysicalSky", "PHYSICAL_SKY", "PhysicalSky/Common.hlsli");
+        feature("ExponentialHeightFog", "EXP_HEIGHT_FOG", "ExponentialHeightFog/ExponentialHeightFog.hlsli");
+        // Older CS evaluates linear lighting dynamically in Color.hlsli.
+        // CS 2.x can change its post-processing pipeline after startup. Compile
+        // the available conversions and let b5 select the active one per frame.
+        const std::string_view layout(shared->data(), shared->size());
+        // Open Shaders has a ColorManagement.hlsli too, but only as a thin adapter. Its Color.hlsli holds the
+        // conversions and defines ENABLE_LL itself, as a setting in b5 that can change at any time.
+        const auto color = ReadFile(host / "Common/Color.hlsli");
+        const std::string_view colorApi = color ? std::string_view(color->data(), color->size()) : std::string_view{};
+        const bool dynamicLinear = colorApi.contains("float3 DiffuseToWorking(");
+        if (dynamicLinear) macros.push_back({"SNAN_DYNAMIC_LL", "1"});
+        if (layout.contains("TonemapOwnerPostProcessingFallback")) {
+            macros.push_back({"SNAN_TONEMAP_OWNER", "1"});
+            feature("Effects11", "EFFECTS11", "Features/Effects11.ini");
+            if (layout.contains("float ClumpShading;") && layout.contains("bool DisableTerrainVertexColors;"))
+                feature("GrassLighting", "GRASS_LIGHTING", "GrassLighting/GrassLighting.hlsli");
+            if (!dynamicLinear && enabled("LinearLighting") && enabled("PostProcessing")) {
+                feature("", "ENABLE_LL", "Common/ColorManagement.hlsli");
+                if (flag("\"Linear Lighting\"", "enableACEScg")) macros.push_back({"ENABLE_ACESCG", "1"});
             }
-            feature("", "SNAN_COLOR_MANAGEMENT", "Common/ColorManagement.hlsli");
-            feature("", "SNAN_PREEXPOSURE", "Common/PreExposure.hlsli");
-            // The same user settings that the installed Lighting.hlsl applies to the game's own distant objects.
-            if (layout.contains("float LODObjectBrightness;") && layout.contains("float LODObjectGamma;"))
-                feature("LODBlending", "SNAN_LOD_OBJECT", "Features/LODBlending.ini");
-            if (layout.contains("SSGISettings ssgiSettings"))
-                macros.push_back({"SNAN_SSGI", "1"});
-            if (const auto frame = ReadFile(host / "Common/FrameBuffer.hlsli");
-                frame && std::string_view(frame->data(), frame->size()).contains("CameraView[1]"))
-                macros.push_back({"SNAN_EYE_ARRAY", "1"});
-            macros.push_back({});
-            ComPtr<ID3DBlob> code, errors;
-            auto compile = [&] {
-                code.Reset();
-                errors.Reset();
-                return D3DCompile(source->data(), source->size(), "CommunityLighting.hlsl", macros.data(), &includes,
-                    "Resolve", "ps_5_0", D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors);
-            };
-            if (FAILED(compile())) {
-                const std::string firstError = errors ? static_cast<const char*>(errors->GetBufferPointer())
-                                                      : "Community lighting compile failed";
-                const auto physSky = std::find_if(macros.begin(), macros.end(), [](const D3D_SHADER_MACRO& m) {
-                    return m.Name && std::string_view(m.Name) == "PHYSICAL_SKY";
-                });
-                if (physSky == macros.end()) return fail(firstError);
-                macros.erase(physSky);
-                if (FAILED(compile())) return fail(firstError);
-                if (error) *error = "PhysicalSky skipped after shader compile error: " + firstError;
-            }
-
-            // Locate MipBias in the installed b5. Its row differs across CS releases.
-            ComPtr<ID3D11ShaderReflection> reflection;
-            if (FAILED(D3DReflect(code->GetBufferPointer(), code->GetBufferSize(), IID_PPV_ARGS(&reflection))))
-                return fail("cannot reflect installed shader layout");
-            D3D11_SHADER_DESC desc{};
-            reflection->GetDesc(&desc);
-            bool matched = false;
-            for (UINT i = 0; i < desc.ConstantBuffers; ++i) {
-                auto* cb = reflection->GetConstantBufferByIndex(i);
-                D3D11_SHADER_BUFFER_DESC bd{};
-                cb->GetDesc(&bd);
-                D3D11_SHADER_INPUT_BIND_DESC binding{};
-                if (FAILED(reflection->GetResourceBindingDescByName(bd.Name, &binding)) || binding.BindPoint != 5) continue;
-                for (UINT j = 0; j < bd.Variables; ++j) {
-                    D3D11_SHADER_VARIABLE_DESC v{};
-                    cb->GetVariableByIndex(j)->GetDesc(&v);
-                    if (std::string_view(v.Name).ends_with("MipBias") && v.StartOffset % 16 == 12 && v.StartOffset < 37 * 16) {
-                        mipBiasRow = v.StartOffset / 16;
-                        matched = true;
-                    }
-                }
-            }
-            if (!matched) return fail("unrecognized SharedData layout for grass");
-            const auto* first = static_cast<const char*>(code->GetBufferPointer());
-            return std::vector<char>(first, first + code->GetBufferSize());
+        } else {
+            if (!dynamicLinear) feature("LinearLighting", "ENABLE_LL", "Common/ColorManagement.hlsli");
+            // RunGrass on 1.x separates baked occlusion from tint even
+            // without the newer clump lighting helpers.
+            if (layout.contains("bool DisableTerrainVertexColors;") && colorApi.contains("float3 ColorToLinear("))
+                macros.push_back({"SNAN_LEGACY_GRASS_TINT", "1"});
         }
+        feature("", "SNAN_COLOR_MANAGEMENT", "Common/ColorManagement.hlsli");
+        feature("", "SNAN_PREEXPOSURE", "Common/PreExposure.hlsli");
+        // The same user settings that the installed Lighting.hlsl applies to the game's own distant objects.
+        if (layout.contains("float LODObjectBrightness;") && layout.contains("float LODObjectGamma;"))
+            feature("LODBlending", "SNAN_LOD_OBJECT", "Features/LODBlending.ini");
+        if (layout.contains("SSGISettings ssgiSettings"))
+            macros.push_back({"SNAN_SSGI", "1"});
+        if (const auto frame = ReadFile(host / "Common/FrameBuffer.hlsli");
+            frame && std::string_view(frame->data(), frame->size()).contains("CameraView[1]"))
+            macros.push_back({"SNAN_EYE_ARRAY", "1"});
+        macros.push_back({});
+        ComPtr<ID3DBlob> code, errors;
+        auto compile = [&] {
+            code.Reset();
+            errors.Reset();
+            return D3DCompile(source->data(), source->size(), "CommunityLighting.hlsl", macros.data(), &includes,
+                "Resolve", "ps_5_0", D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors);
+        };
+        if (FAILED(compile())) {
+            const std::string firstError = errors ? static_cast<const char*>(errors->GetBufferPointer())
+                                                  : "Community lighting compile failed";
+            const auto physSky = std::find_if(macros.begin(), macros.end(), [](const D3D_SHADER_MACRO& m) {
+                return m.Name && std::string_view(m.Name) == "PHYSICAL_SKY";
+            });
+            if (physSky == macros.end()) return fail(firstError);
+            macros.erase(physSky);
+            if (FAILED(compile())) return fail(firstError);
+            if (error) *error = "PhysicalSky skipped after shader compile error: " + firstError;
+        }
+        if (warnings) *warnings = errors ? static_cast<const char*>(errors->GetBufferPointer()) : "";
 
+        // Locate MipBias in the installed b5. Its row differs across CS releases.
+        ComPtr<ID3D11ShaderReflection> reflection;
+        if (FAILED(D3DReflect(code->GetBufferPointer(), code->GetBufferSize(), IID_PPV_ARGS(&reflection))))
+            return fail("cannot reflect installed shader layout");
+        D3D11_SHADER_DESC desc{};
+        reflection->GetDesc(&desc);
+        bool matched = false;
+        for (UINT i = 0; i < desc.ConstantBuffers; ++i) {
+            auto* cb = reflection->GetConstantBufferByIndex(i);
+            D3D11_SHADER_BUFFER_DESC bd{};
+            cb->GetDesc(&bd);
+            D3D11_SHADER_INPUT_BIND_DESC binding{};
+            if (FAILED(reflection->GetResourceBindingDescByName(bd.Name, &binding)) || binding.BindPoint != 5) continue;
+            for (UINT j = 0; j < bd.Variables; ++j) {
+                D3D11_SHADER_VARIABLE_DESC v{};
+                cb->GetVariableByIndex(j)->GetDesc(&v);
+                if (std::string_view(v.Name).ends_with("MipBias") && v.StartOffset % 16 == 12 && v.StartOffset < 37 * 16) {
+                    mipBiasRow = v.StartOffset / 16;
+                    matched = true;
+                }
+            }
+        }
+        if (!matched) return fail("unrecognized SharedData layout for grass");
+        const auto* first = static_cast<const char*>(code->GetBufferPointer());
+        return std::vector<char>(first, first + code->GetBufferSize());
+    }
+
+    namespace
+    {
         std::uint64_t Fnv1a(const std::vector<char>& bytes)
         {
             std::uint64_t h = 14695981039346656037ull;

@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 
 project(
     SkyrimNanite
-    VERSION 0.2.4
+    VERSION 0.2.5
     LANGUAGES C CXX
 )
 
@@ -457,6 +457,15 @@ if(SNAN_BUILD_TESTS)
     enable_testing()
     find_package(Catch2 3 CONFIG REQUIRED)
 
+    # Suites that can make D3D11 devices get software devices without the debug layer, from CTest or by hand.
+    # Dozens of hardware debug devices in one run have crashed the NVIDIA driver (0x116).
+    # SNAN_TEST_D3D11_HW=1 and SNAN_TEST_D3D11_DEBUG=1 opt in, see src/viewer/StandaloneD3D11.h.
+    function(snan_d3d11_tests target)
+        target_sources(${target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/TestDevice.h" "${CMAKE_CURRENT_SOURCE_DIR}/tests/D3D11TestMain.cpp")
+        target_link_libraries(${target} PRIVATE Catch2::Catch2 d3d11)
+        set_tests_properties(${ARGN} PROPERTIES ENVIRONMENT "SNAN_TEST_D3D11_WARP=1")
+    endfunction()
+
     if(SNAN_BUILD_STAGE0)
         add_executable(SkyrimNaniteStage0Tests tests/DagBuilderTests.cpp)
         target_link_libraries(SkyrimNaniteStage0Tests PRIVATE SkyrimNaniteCore Catch2::Catch2WithMain)
@@ -468,15 +477,16 @@ if(SNAN_BUILD_TESTS)
 
     if(SNAN_BUILD_STAGE1)
         add_executable(SkyrimNaniteStage1Tests tests/D3D11NaniteGpuTests.cpp tests/AtlasUploadTests.cpp tests/DistantSunTests.cpp tests/LandPassTests.cpp tests/CellTransitionTests.cpp tests/PredictiveStreamingTests.cpp)
-        target_link_libraries(SkyrimNaniteStage1Tests PRIVATE SkyrimNaniteViewerLib Catch2::Catch2WithMain)
+        target_link_libraries(SkyrimNaniteStage1Tests PRIVATE SkyrimNaniteViewerLib)
         target_compile_definitions(SkyrimNaniteStage1Tests PRIVATE PROJECT_ROOT=L"${CMAKE_CURRENT_SOURCE_DIR}")
         if(MSVC)
             target_compile_options(SkyrimNaniteStage1Tests PRIVATE /MP /W4 /permissive- /Zc:__cplusplus /utf-8 /FS)
         endif()
         add_test(NAME Stage1_D3D11NaniteGpu COMMAND SkyrimNaniteStage1Tests)
+        snan_d3d11_tests(SkyrimNaniteStage1Tests Stage1_D3D11NaniteGpu)
 
         add_executable(SkyrimNaniteShadowTests tests/ShadowCascadeBatcherTests.cpp)
-        target_link_libraries(SkyrimNaniteShadowTests PRIVATE SkyrimNaniteViewerLib Catch2::Catch2WithMain)
+        target_link_libraries(SkyrimNaniteShadowTests PRIVATE SkyrimNaniteViewerLib)
         target_compile_definitions(SkyrimNaniteShadowTests PRIVATE
             PROJECT_ROOT=L"${CMAKE_CURRENT_SOURCE_DIR}"
             SNAN_SHADOW_SHADER_DIR=L"${CMAKE_CURRENT_SOURCE_DIR}/src/viewer/Shaders"
@@ -485,6 +495,7 @@ if(SNAN_BUILD_TESTS)
             target_compile_options(SkyrimNaniteShadowTests PRIVATE /MP /W4 /permissive- /Zc:__cplusplus /utf-8 /FS)
         endif()
         add_test(NAME Stage3a_ShadowCascadeBatcher COMMAND SkyrimNaniteShadowTests)
+        snan_d3d11_tests(SkyrimNaniteShadowTests Stage3a_ShadowCascadeBatcher)
     endif()
 
     if(SNAN_BUILD_WORLD)
@@ -503,12 +514,13 @@ if(SNAN_BUILD_TESTS)
             src/pipeline/MountainCasterTests.cpp
             src/pipeline/CityHouseTests.cpp
             src/autocook/AutoCookTests.cpp)
-        target_link_libraries(SkyrimNanitePipelineTests PRIVATE SkyrimNanitePipelineLib nifly Catch2::Catch2WithMain)
+        target_link_libraries(SkyrimNanitePipelineTests PRIVATE SkyrimNanitePipelineLib nifly)
         target_compile_definitions(SkyrimNanitePipelineTests PRIVATE PROJECT_ROOT=L"${CMAKE_CURRENT_SOURCE_DIR}")
         if(MSVC)
             target_compile_options(SkyrimNanitePipelineTests PRIVATE /MP /W4 /permissive- /Zc:__cplusplus /utf-8 /FS)
         endif()
         add_test(NAME Stage2c_PipelineSynthetic COMMAND SkyrimNanitePipelineTests "[synthetic],[tree-corpus],[city-panels]")
+        snan_d3d11_tests(SkyrimNanitePipelineTests Stage2c_PipelineSynthetic)
     endif()
 
     if(SNAN_BUILD_PLUGIN)
@@ -521,11 +533,12 @@ if(SNAN_BUILD_TESTS)
             src/skse/NaniteRuntimeBackend.cpp
         )
         target_include_directories(SkyrimNaniteSkseUnitTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/skse")
-        target_link_libraries(SkyrimNaniteSkseUnitTests PRIVATE SkyrimNaniteRuntime SkyrimNaniteViewerLib spdlog::spdlog Catch2::Catch2WithMain d3dcompiler)
+        target_link_libraries(SkyrimNaniteSkseUnitTests PRIVATE SkyrimNaniteRuntime SkyrimNaniteViewerLib spdlog::spdlog d3dcompiler)
         target_compile_definitions(SkyrimNaniteSkseUnitTests PRIVATE PROJECT_ROOT=L"${CMAKE_CURRENT_SOURCE_DIR}")
         if(MSVC)
             target_compile_options(SkyrimNaniteSkseUnitTests PRIVATE /MP /W4 /permissive- /Zc:__cplusplus /utf-8 /FS /external:W0)
         endif()
         add_test(NAME Stage2b_SkseUnitTests COMMAND SkyrimNaniteSkseUnitTests)
+        snan_d3d11_tests(SkyrimNaniteSkseUnitTests Stage2b_SkseUnitTests)
     endif()
 endif()

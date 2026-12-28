@@ -5,10 +5,44 @@
 #include <wrl/client.h>
 #include <array>
 #include <cstddef>
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <vector>
 #include <DirectXMath.h>
 
 namespace snan::viewer
 {
+    // The modules behind the two calls that Community Shaders replaces for its deferred pass. It patches both in
+    // one go, or neither if something keeps it from starting. Null is no module.
+    struct DeferredCalls
+    {
+        HMODULE renderer{}; // CommunityShaders.dll
+        HMODULE game{}, self{};
+        HMODULE site{};     // Before the blended decals. This plugin and others chain it.
+        HMODULE anchor{};   // At the start of the world. Nothing of ours is there.
+        bool sitePlugin{};  // `site` is an SKSE plugin
+    };
+
+    // Remember the renderer's identity, never a call target. A later plugin
+    // may wrap the deferred pass and must remain first in the call chain.
+    class DeferredPassOwnership
+    {
+    public:
+        void ObservePostPostLoad(HMODULE renderer, HMODULE owner);
+        bool OwnsCall(const DeferredCalls& calls) const;
+        // Community Shaders is loaded and left both calls to the game.
+        static bool Dormant(const DeferredCalls& calls);
+
+    private:
+        HMODULE confirmedRenderer_{};
+    };
+
+    // Needs no device. `directory` is the plugin's folder, `host` the installed Data/Shaders. `mipBiasRow` receives
+    // the row of the host's b5 that ends in MipBias. `warnings` is what the compiler said about an accepted shader.
+    std::optional<std::vector<char>> CompileCommunityLighting(const std::filesystem::path& directory,
+        const std::filesystem::path& host, UINT& mipBiasRow, std::string* error, std::string* warnings = nullptr);
+
     // Captured in the middle of the host's opaque pass, before any state guard replaces its bindings.
     struct NativeLightingInputs
     {
