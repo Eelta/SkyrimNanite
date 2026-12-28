@@ -1100,7 +1100,7 @@ void EmitTrianglesCS(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         const uint3 local = (DebugMode == DEBUG_WIREFRAME || DebugMode == DEBUG_TRIANGLES)
             ? uint3(0u, 1u, 2u) + gi * 3u
             : (uint3(tri, tri >> 8u, tri >> 16u) & 255u);
-        VisibleIndices.Store3(dst * 12u, (s << 10u) | local);
+        VisibleIndices.Store3(dst * 12u, (s << SURVIVOR_LOCAL_VERTEX_BITS) | local);
 #else
         VisibleTris[dst] = uint2(sv.x, (sv.y << 8) | gi);
 #endif

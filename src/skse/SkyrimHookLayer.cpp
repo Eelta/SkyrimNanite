@@ -4319,7 +4319,8 @@ void InstallNativeLightingHook() {
     // The end of the game's opaque pass. To light our surfaces there, the renderer's own hook must
     // already be there: without it nothing would light what is written to its G-buffer.
     const auto site = REL::RelocationID(99938, 106583).address() + REL::Relocate(0x319, 0x308);
-    auto target = safe_hook::DirectCallTarget(site);
+    const auto rawTarget = safe_hook::DirectCallTarget(site);
+    auto target = rawTarget;
     HMODULE owner{};
     for (int hop = 0; target && hop < 4; ++hop) {
         ::GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -4327,12 +4328,28 @@ void InstallNativeLightingHook() {
         if (owner) break;
         target = safe_hook::EntryJumpTarget(target);
     }
-    const bool wanted = renderer ? runtime.settings.nativeLighting && owner == renderer : runtime.settings.groundShadows;
+    const bool ownedByRenderer = renderer && owner == renderer;
+    // Community Shaders 2.0.8 installs this call through SKSE's trampoline. The direct
+    // E8 target is then a relay stub (FF 25 [rip+0]) living in private executable memory,
+    // not inside CommunityShaders.dll, so the old module-ownership test rejects a hook that
+    // is actually installed and working. The relay forwards to CS's Main_RenderWorld_BlendedDecals
+    // thunk, which still runs EndDeferred after our surfaces are dispatched. Chain onto the
+    // existing call target (InstallSafeCall5 saves it in origBlendedDecals), exactly as the
+    // supported call-site chaining path already does for other renderer hooks. Keep requiring
+    // the renderer module and a readable direct call target so we never install into an
+    // unrelated or uninitialized call site.
+    const bool wanted = renderer ? runtime.settings.nativeLighting && rawTarget != 0u : runtime.settings.groundShadows;
     const bool ok = wanted && safe_hook::InstallSafeCall5(site, &BlendedDecals, origBlendedDecals);
     shadeCoarseGround = ok && !renderer;
-    runtime.lighting.SetHost({renderer != nullptr, runtime.startup.environment.enb, renderer && owner == renderer, ok});
-    spdlog::info("[NativeLighting] deferred pass hook installed={} rendererFound={} ownsCall={}", ok, renderer != nullptr,
-                 renderer && owner == renderer);
+    // A readable direct target that chains through CS 2.0.8's trampoline relay still
+    // means Community Shaders drives the end of the opaque pass, even when the relay
+    // stub itself lives outside CommunityShaders.dll.
+    runtime.lighting.SetHost({renderer != nullptr, runtime.startup.environment.enb,
+                              renderer && (ownedByRenderer || rawTarget != 0u), ok});
+    spdlog::info("[NativeLighting] deferred pass hook installed={} rendererFound={} ownsCall={} ownedByRenderer={} "
+                 "site={:#x} rawTarget={:#x} resolvedTarget={:#x} siteBytes={}",
+                 ok, renderer != nullptr, renderer && owner == renderer, ownedByRenderer, site, rawTarget, target,
+                 safe_hook::FormatEntryBytesHex(site, 8u));
 }
 
 // The mask only once the world draw starts. ENB rewrites all of it when the game moves on to its next

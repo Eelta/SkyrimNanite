@@ -15,6 +15,7 @@ namespace snan::pipeline
 using SwldWorldData = world::ScannedWorldspace;
 struct CookMemo;
 struct CookedMesh;
+class PbrMaterialRules;
 class PreviousGeometry;
 struct CookWorldOptions
 {
@@ -40,6 +41,10 @@ struct CookWorldOptions
     CookMemo *memo{};
     // Know an unchanged source by its file, without reading it. Its cooked geometry is still verified.
     bool fastSources = false;
+    // Optional cook-time PBR material resolver (PGLite TruePBR rules). Its key
+    // is folded into the geometry recipe, so caches from another rule state
+    // are rebuilt instead of silently reusing a different material set.
+    const PbrMaterialRules *pbr = nullptr;
     size_t geometryCacheBytes{}; // Per pass, for models with identical geometry but different materials.
     uint64_t started{}; // FILETIME clock. Sources changed later are read again by the next build.
 };
@@ -60,7 +65,7 @@ struct CookedMesh
     uint64_t sourceHash{}, totalTris{}, diskBytes{}, recipe{};
     uint32_t submeshCount{}, clusterCount{};
     CookStatus status = CookStatus::Failed;
-    std::vector<std::string> diffusePaths, normalPaths;
+    std::vector<std::string> diffusePaths, normalPaths, pbrPaths;
     // Transient only. Recover these from SNAN on a hit, including pre-existing SMAN packages.
     std::vector<std::pair<std::string, float>> diffuseTests;
     std::vector<std::string> foliageUses;
@@ -72,7 +77,7 @@ struct CookedMesh
 struct WorldCookManifest
 {
     std::vector<CookedMesh> meshes; // SWLD mesh-index order
-    std::vector<std::string> diffusePaths, normalPaths;
+    std::vector<std::string> diffusePaths, normalPaths, pbrPaths;
     std::filesystem::path geometryRoot; // Integrated cook only. Never serialized to SMAN.
     std::filesystem::path sharedRoot; // Holds what a CookMemo left out of geometryRoot.
     std::filesystem::path MeshFile(const CookedMesh &mesh) const;

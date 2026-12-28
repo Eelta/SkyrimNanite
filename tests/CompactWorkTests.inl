@@ -10,7 +10,7 @@ TEST_CASE("Two full index windows double the cold triangle limit without growing
     cfg.chunkCapacity = cfg.candidateCapacity = cfg.survivorCapacity = 128;
     const bool forceFallback = GENERATE(false, true);
     CAPTURE(forceFallback);
-    if (forceFallback) cfg.survivorCapacity = (1u << 21) + 1u; // exceeds the indexed slot limit
+    if (forceFallback) cfg.survivorCapacity = (1u << 22) + 1u; // exceeds the indexed slot limit
     D3D11NaniteRenderer r;
     std::string err;
     if (!r.Initialize(cfg, &err)) {
@@ -20,6 +20,32 @@ TEST_CASE("Two full index windows double the cold triangle limit without growing
     REQUIRE(r.IndexedObjects() == !forceFallback);
     REQUIRE(r.CompactWorkBuffers() == !forceFallback);
     CHECK(r.VisibleTriangleCapacity() == (forceFallback ? original : 2u * original));
+}
+
+TEST_CASE("Expanded budget accepts 4M indexed survivor slots over eight 32M windows",
+          "[stage1][gpu][compact-work]")
+{
+    // The 2026-12-27 exterior at ErrorThresholdPx=1.75 filled all 2^21 survivor
+    // slots while requesting 126,236,011 triangles. The expanded runtime tier now
+    // uses 256M logical triangles, 4M survivors and 8M candidates per phase.
+    RendererConfig cfg;
+    cfg.width = cfg.height = 64;
+    cfg.compactWorkBuffers = true;
+    cfg.compactIndexWindows = 8;
+    cfg.visibleTriangleCapacity = 256u << 20;
+    cfg.chunkCapacity = 1u << 21;
+    cfg.candidateCapacity = 1u << 23;
+    cfg.survivorCapacity = 1u << 22;
+    D3D11NaniteRenderer r;
+    std::string err;
+    if (!r.Initialize(cfg, &err)) {
+        if (err.find("D3D11CreateDevice") != std::string::npos) SKIP("No hardware adapter");
+        FAIL(err);
+    }
+    CHECK(r.IndexedObjects());
+    CHECK(r.CompactWorkBuffers());
+    CHECK(r.IndexWindowCount() == 8);
+    CHECK(r.VisibleTriangleCapacity() == (256u << 20));
 }
 
 TEST_CASE("External index budget preserves logical capacity on 8 GiB adapters", "[stage1][compact-work]")

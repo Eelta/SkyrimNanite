@@ -54,7 +54,7 @@ void check(HRESULT hr, const char *operation)
 void dimensions(uint32_t size, size_t slices, AtlasKind kind, AtlasFormat format)
 {
     if (size == 0 || size > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION || !slices ||
-        slices > kMaxAtlasSlices || kind > AtlasKind::Normal ||
+        slices > kMaxAtlasSlices || kind > AtlasKind::PbrMask ||
         format > AtlasFormat::BC3)
         throw std::invalid_argument("Invalid SATL dimensions, kind, or format");
     if (format == AtlasFormat::BC3 && (size < 4 || (size & (size - 1)) != 0))
@@ -105,10 +105,14 @@ void fillFallbackSlice(std::vector<uint8_t> &pixels, uint32_t sliceSize, AtlasKi
         if (kind == AtlasKind::Normal)
             for (size_t i = 0; i < pixels.size(); i += 4)
                 pixels[i] = pixels[i + 1] = 128;
+        else if (kind == AtlasKind::PbrMask)
+            for (size_t i = 0; i < pixels.size(); i += 4)
+                pixels[i + 1] = 0; // neutral mask: roughness 1, metal 0, AO 1, spec 1
         return;
     }
-    // BC3 16-byte constant block: alpha0=255, alpha1=255, color0=color1=(white or flat normal).
-    const uint32_t c565 = (kind == AtlasKind::Normal) ? 0x841Fu : 0xFFFFu;
+    // BC3 16-byte constant block: alpha0=255, alpha1=255, color0=color1=(white, flat normal or neutral mask).
+    const uint32_t c565 = (kind == AtlasKind::Normal) ? 0x841Fu
+        : (kind == AtlasKind::PbrMask) ? 0xF81Fu : 0xFFFFu; // PbrMask: (255, 0, 255) => rough 1, metal 0, AO 1
     const std::array<uint32_t, 4> block{
         0x0000FFFFu,
         0u,
@@ -2417,6 +2421,9 @@ AtlasUpload::AtlasUpload(SnanTextureAtlas &&source, std::span<const uint8_t> rgb
         throw std::invalid_argument("Invalid diffuse atlas usage mask");
     if (source_.paths.empty() && source_.pixels.empty()) return;
     validate(source_);
+    // PBR masks use all four channels (R roughness, G metallic, B AO,
+    // A specular) and must never take the BC1/diffuse or normal atlas paths.
+    if (source_.kind == AtlasKind::PbrMask) return;
     if (source_.format != AtlasFormat::BC3) return;
 
     const auto count = uint32_t(source_.paths.size());

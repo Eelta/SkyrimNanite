@@ -52,7 +52,7 @@ int wmain(int argc, wchar_t** argv) try {
             fs::copy_file(from / name, work / name);
             bytes += fs::file_size(work / name);
         }
-        for (const auto* name : {"diffuse.satl", "normal.satl"}) {
+        for (const auto* name : {"diffuse.satl", "normal.satl", "pbr.satl"}) {
             if (!fs::exists(from / name)) continue;
             const auto atlas = SnanTextureAtlas::Load(from / name);
             const auto own = atlas.SaveShared(work / name);

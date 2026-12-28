@@ -1724,9 +1724,22 @@ TEST_CASE("Only a verified interior round trip can reactivate the same exterior 
         REQUIRE(renderer.RejectedMainFrame());
         CHECK(renderer.RejectedMainFrame()->OverflowFlags() == 0x10u);
         draw();
-        CHECK_FALSE(backend.IsDatasetReady());
-        CHECK_FALSE(backend.GetParentCatalog());
-        CHECK(renderer.Summary().instanceCount == 0);
+        // Capacity overflow is now handled adaptively: the dataset stays resident,
+        // the rejected flag is consumed and the effective threshold is raised.
+        CHECK(backend.IsDatasetReady());
+        CHECK(backend.GetParentCatalog());
+        CHECK(renderer.Summary().instanceCount == 1);
+        CHECK_FALSE(renderer.RejectedMainFrame());
+        CHECK(backend.AdaptiveOverflowCount() == 1);
+        const float raised = backend.AdaptiveErrorThresholdScale();
+        CHECK(raised > 1.0f);
+        const auto continued = renderer.NextFrameIndex();
+        for (unsigned i = 0; i < 185; ++i) draw();
+        CHECK(backend.IsDatasetReady());
+        CHECK(renderer.NextFrameIndex() >= continued + 185);
+        // With ample headroom the clean-frame counter eases the scale back down.
+        CHECK(backend.AdaptiveErrorThresholdScale() < raised);
+        CHECK(backend.AdaptiveErrorThresholdScale() >= 1.0f);
         backend.OnShutdown();
         CheckBackendDebugMessages(device.Get());
         return;
@@ -1982,13 +1995,17 @@ TEST_CASE("Only a verified interior round trip can reactivate the same exterior 
     frame.settings.errorThresholdPx = 0.1f;
     draw(); // only this main view will report an overflow
     frame.settings.errorThresholdPx = 2.f;
-    waitFor([&] { return !backend.IsDatasetReady(); });
-    CHECK_FALSE(backend.GetParentCatalog());
-    CHECK(backend.Renderer().Summary().instanceCount == 0);
+    waitFor([&] { return backend.AdaptiveOverflowCount() > 0; });
+    CHECK(backend.IsDatasetReady());
+    CHECK(backend.GetParentCatalog());
+    CHECK(backend.Renderer().Summary().instanceCount == 1);
+    CHECK_FALSE(backend.Renderer().RejectedMainFrame());
+    CHECK(backend.AdaptiveErrorThresholdScale() > 1.0f);
+    CHECK(backend.CompletedUploads() == 6); // adaptive handling did not reload the exterior
     const auto stopped = backend.Renderer().NextFrameIndex();
     draw();
-    CHECK_FALSE(backend.IsDatasetReady());
-    CHECK(backend.Renderer().NextFrameIndex() == stopped);
+    CHECK(backend.IsDatasetReady());
+    CHECK(backend.Renderer().NextFrameIndex() == stopped + 1);
     change(60, WorldChange::Replace);
     active(7);
     for (unsigned i = 0; i < 8; ++i) draw();

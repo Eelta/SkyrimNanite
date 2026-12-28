@@ -576,6 +576,20 @@ UINT LoadCache(D3D11NaniteRenderer& r, const Options& opt, UINT world, PhotoCata
         std::printf("Normal BC1 savings: %.2f MiB\n", upload.BytesSaved() / 1048576.0);
         r.SetNormalAtlas(n[0].Get(), n[1].Get());
     }
+    if (fs::exists(dir / "pbr.satl")) {
+        try {
+            auto rmaos = pipeline::SnanTextureAtlas::Load(dir / "pbr.satl");
+            ResolveRmaosAtlas(scene, rmaos);
+            const pipeline::AtlasUpload upload(std::move(rmaos));
+            auto views = upload.Upload(r.Device());
+            r.SetRmaosAtlas(views[0].Get(), views[1].Get());
+            std::printf("PBR mask slices=%u materials=%u\n", static_cast<unsigned>(scene.assetRmaosSlices.size()),
+                        scene.pbrMaterials);
+        } catch (const std::exception& e) {
+            ClearRmaosAtlas(scene);
+            std::fprintf(stderr, "Ignoring optional PBR mask atlas: %s\n", e.what());
+        }
+    }
     SgrsGrassCache grass;
     std::vector<std::uint32_t> slices;
     pipeline::GrassLod lod;
@@ -614,7 +628,9 @@ UINT LoadCache(D3D11NaniteRenderer& r, const Options& opt, UINT world, PhotoCata
             if (opt.still == Options::Still::Finest) reference::KeepOriginalClusters(a);
             std::span<const UINT> normal;
             if (i < scene.assetNormalSlices.size()) normal = scene.assetNormalSlices[i];
-            r.AddAsset(std::move(a), scene.assetDiffuseSlices.at(i), {}, normal);
+            std::span<const UINT> rmaos;
+            if (i < scene.assetRmaosSlices.size()) rmaos = scene.assetRmaosSlices[i];
+            r.AddAsset(std::move(a), scene.assetDiffuseSlices.at(i), {}, normal, {}, rmaos);
         }
         for (const auto& inst : scene.instances)
             r.AddInstance(inst.assetIndex, inst.world, inst.cellIndex, inst.snow, inst.condition,

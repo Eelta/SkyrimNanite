@@ -2,6 +2,7 @@
 #include "pipeline/ModelGeometryCache.h"
 #include "pipeline/CityHouse.h"
 #include "pipeline/DistantTextureAtlas.h"
+#include "pipeline/PbrMaterials.h"
 #include "core/NifLoader.h"
 #include "pipeline/BinaryFile.h"
 #include "core/Parallel.h"
@@ -59,9 +60,11 @@ void collectPaths(WorldCookManifest &manifest)
             continue;
         manifest.diffusePaths.append_range(m.diffusePaths);
         manifest.normalPaths.append_range(m.normalPaths);
+        manifest.pbrPaths.append_range(m.pbrPaths);
     }
     unique(manifest.diffusePaths);
     unique(manifest.normalPaths);
+    unique(manifest.pbrPaths);
 }
 void writePaths(io::Writer &w, const std::vector<std::string> &paths)
 {
@@ -80,7 +83,7 @@ void save(const fs::path &path, const WorldCookManifest &manifest)
 {
     io::Writer w(path);
     w.number(magic);
-    w.number(1u);
+    w.number(2u); // SMAN v2 adds the optional PBR mask path table
     w.number(uint32_t(manifest.meshes.size()));
     for (auto &m : manifest.meshes)
     {
@@ -95,6 +98,7 @@ void save(const fs::path &path, const WorldCookManifest &manifest)
         w.string(m.error);
         writePaths(w, m.diffusePaths);
         writePaths(w, m.normalPaths);
+        writePaths(w, m.pbrPaths);
     }
     w.finish();
 }
@@ -107,17 +111,23 @@ bool allowsSkinned(const world::WorldMesh &mesh)
     return mesh.type == world::FormType::Tree || path.contains("\\trees\\") ||
            path.contains("\\flora\\") || path.contains("\\plants\\");
 }
-uint64_t recipeHash(const DagBuildConfig &cfg, bool allowSkinned)
+uint64_t recipeHash(const DagBuildConfig &cfg, bool allowSkinned, uint64_t pbrKey)
 {
-    // v9 distinguishes projected vertex masks from ordinary color and tree wind.
-    std::array<uint32_t, 9> fields{9, allowSkinned,
+    // v11 folds the active PBR rule key and SNAN v2 PBR material record into
+    // the recipe. A cache built with a different format/rule state is rebuilt.
+    // different PBRNifPatcher configs must not be reused under the new paths.
+    const uint32_t pbrLow = static_cast<uint32_t>(pbrKey);
+    const uint32_t pbrHigh = static_cast<uint32_t>(pbrKey >> 32u);
+    std::array<uint32_t, 11> fields{11, allowSkinned,
                                    cfg.maxVertices,
                                    cfg.maxTriangles,
                                    cfg.partitionSize,
                                    std::bit_cast<uint32_t>(cfg.simplifyRatio),
                                    std::bit_cast<uint32_t>(cfg.normalWeight),
                                    std::bit_cast<uint32_t>(cfg.uvWeight),
-                                   cfg.foliageBorderDilation};
+                                   cfg.foliageBorderDilation,
+                                   pbrLow,
+                                   pbrHigh};
     return ComputeFnv1a64(fields.data(), sizeof(fields));
 }
 void texture(std::vector<std::string> &list, const std::string &path)
@@ -321,7 +331,11 @@ bool reuseMaterials(std::istream &in, const CookedMesh &previous, CookedMesh &re
     candidate.diffuseTests.clear();
     candidate.foliageUses.clear();
     candidate.opaqueUses.clear();
+    candidate.pbrPaths.clear();
     diffuseUses(candidate, materials);
+    for (const auto &m : materials)
+        texture(candidate.pbrPaths, m.pbrMaskPath);
+    unique(candidate.pbrPaths);
     if (candidate.diffusePaths != previous.diffusePaths) return false;
     candidate.status = CookStatus::CacheHit;
     result = std::move(candidate);
@@ -377,7 +391,7 @@ CookedMesh cook(const world::WorldMesh &mesh, const Input &input, const fs::path
     CookedMesh result;
     result.sourceHash = input.hash;
     const bool allowSkinned = allowsSkinned(mesh);
-    result.recipe = recipeHash(config, allowSkinned);
+    result.recipe = recipeHash(config, allowSkinned, opts.pbr ? opts.pbr->key() : 0u);
     const auto relative = relativePath(input.hash, allowSkinned);
     const auto path = root / relative;
     if (!force && previous && previous->recipe == result.recipe && previous->status == CookStatus::SkippedNonRenderable)
@@ -440,6 +454,8 @@ CookedMesh cook(const world::WorldMesh &mesh, const Input &input, const fs::path
                 result.status = CookStatus::SkippedNonRenderable;
             return result;
         }
+        if (opts.pbr)
+            opts.pbr->Apply(mesh.path, subs);
         // A few stock rubble and architecture meshes contain NaN half-UVs.
         // Use the loader's missing-UV default for only the affected components.
         for (auto &sub : subs)
@@ -502,6 +518,9 @@ CookedMesh cook(const world::WorldMesh &mesh, const Input &input, const fs::path
     for (const auto &material : asset.materials)
         texture(result.normalPaths, material.normalPath);
     unique(result.normalPaths);
+    for (const auto &material : asset.materials)
+        texture(result.pbrPaths, material.pbrMaskPath);
+    unique(result.pbrPaths);
     if (remember) models->Store(*remember, std::move(subs), std::move(asset));
     return result;
 }
@@ -650,7 +669,11 @@ fs::path WorldCookManifest::MeshFile(const CookedMesh &mesh) const
 WorldCookManifest LoadWorldCookManifest(const fs::path &path)
 {
     io::Reader r(path);
-    r.header(magic);
+    if (r.number<uint32_t>() != magic)
+        throw std::runtime_error("Invalid SMAN magic");
+    const uint32_t version = r.number<uint32_t>();
+    if (version != 1u && version != 2u)
+        throw std::runtime_error("Unsupported SMAN version");
     WorldCookManifest manifest;
     for (uint32_t n = r.count(UINT32_MAX); n; --n)
     {
@@ -668,6 +691,8 @@ WorldCookManifest LoadWorldCookManifest(const fs::path &path)
         m.error = r.string();
         m.diffusePaths = readPaths(r);
         m.normalPaths = readPaths(r);
+        if (version >= 2u)
+            m.pbrPaths = readPaths(r);
         if (ready(m.status) && m.snanRelPath != relativePath(m.sourceHash) &&
             m.snanRelPath != relativePath(m.sourceHash, true))
             throw std::runtime_error("Invalid SMAN asset path");
@@ -951,11 +976,15 @@ std::string ApplyCityBuildings(SwldWorldData &world, std::span<world::CityBuildi
                 if (world.meshes[index].path != alternatePath(expected) || it == world.alternateMeshes.end() ||
                     it->second.path != part.path || it->second.textures != part.alternateTextures)
                     return "unavailable alternate model " + part.path;
-                for (const auto &swap : part.alternateTextures)
-                    if (!std::ranges::binary_search(mesh.diffusePaths, swap.diffuse) ||
-                        !std::ranges::binary_search(mesh.normalPaths, swap.normal) ||
-                        !normal || normal->kind != AtlasKind::Normal || !normal->FindSlice(swap.normal))
-                        return "missing swapped material " + swap.diffuse;
+                // PBR rules can replace the swapped diffuse/normal, so the
+                // manifest lists the resolved paths rather than the original
+                // swap names. Every resolved texture still has to be in the
+                // source atlas before a city replacement can commit.
+                if (!normal || normal->kind != AtlasKind::Normal)
+                    return std::string("missing normal atlas for swapped material");
+                for (const auto &path : mesh.normalPaths)
+                    if (!normal->FindSlice(path))
+                        return "missing swapped normal slice " + path;
             }
             else if (world.meshes[index].path != part.path)
                 return "unavailable model " + part.path;
@@ -1185,7 +1214,8 @@ WorldCookStats CookWorld(const SwldWorldData &world, const world::VirtualFileSys
                 }
                 if (shared)
                 {
-                    const auto found = std::as_const(opts.memo->meshes).find({input.hash, recipeHash(cfg, restPose)});
+                    const auto found = std::as_const(opts.memo->meshes).find(
+                        {input.hash, recipeHash(cfg, restPose, opts.pbr ? opts.pbr->key() : 0u)});
                     if (found != opts.memo->meshes.end())
                     {
                         next.meshes[i] = found->second;
@@ -1193,7 +1223,8 @@ WorldCookStats CookWorld(const SwldWorldData &world, const world::VirtualFileSys
                         return;
                     }
                 }
-                const auto it = std::as_const(records).find({input.hash, recipeHash(cfg, restPose)});
+                const auto it = std::as_const(records).find(
+                    {input.hash, recipeHash(cfg, restPose, opts.pbr ? opts.pbr->key() : 0u)});
                 const auto *previous = it == records.end() ? nullptr : it->second;
                 next.meshes[i] = cook(world.meshes[i], input, root, cfg, opts, previous, geometry,
                                       verified[i], stripped[i], models ? &*models : nullptr);

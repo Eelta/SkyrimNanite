@@ -3,6 +3,8 @@
 #include "BsaReader.h"
 #include "SeasonSwaps.h"
 #include <map>
+#include <string>
+#include <vector>
 
 namespace snan::world {
 // Indexed files use UTF-8. Both plugins.txt and TES4 MAST can also contain legacy ANSI bytes.
@@ -15,6 +17,11 @@ private:
         bool operator()(const std::wstring& a, const std::wstring& b) const;
     };
     std::map<std::wstring, std::string, Less> nonAscii_;
+};
+
+struct ModRoot {
+    std::string name; // MO2 mod folder name; empty for stock data.
+    std::filesystem::path path;
 };
 
 struct Mo2Options {
@@ -44,6 +51,10 @@ struct Mo2Profile {
     std::string seasonWarning;
     std::vector<Mo2Season> moreSeasons; // One for each asked for.
     std::vector<std::filesystem::path> archives; // Actual mount order, including the base archives.
+    // Enabled loose roots in priority order, highest first (overwrite, then
+    // enabled mods in modlist order, then stock data). PBRNifPatcher rules use
+    // the same order and names as PGLite's MO2 priority model.
+    std::vector<ModRoot> modRoots;
 };
 
 // `ready` gets the profile as soon as its plugins, swaps and seasons are known, before the archives are open.

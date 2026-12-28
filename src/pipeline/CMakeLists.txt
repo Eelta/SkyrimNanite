@@ -22,7 +22,7 @@ target_compile_definitions(PipelineCodecs PUBLIC MINIZ_NO_ZLIB_COMPATIBLE_NAMES)
 foreach(t nifly meshoptimizer PipelineCodecs)
     target_compile_options(${t} PRIVATE /W0 /MP /FS)
 endforeach()
-add_library(SkyrimNanitePipelineLib STATIC WorldCooker.cpp LandscapeMaterials.cpp DistantTextureAtlas.cpp
+add_library(SkyrimNanitePipelineLib STATIC WorldCooker.cpp PbrMaterials.cpp LandscapeMaterials.cpp DistantTextureAtlas.cpp
     ../world/TerrainShadow.cpp ../world/LandSurface.cpp
     GroundNoise.cpp GrassCacheBuilder.cpp GrassLod.h GrassLod.cpp GrassLodBaker.cpp ../core/SgrsFormat.cpp ../world/CgidGrassLoader.cpp
     ../core/SnanFormat.cpp ../core/DagBuilder.cpp ../core/NifLoader.cpp
@@ -34,14 +34,16 @@ target_link_libraries(SkyrimNanitePipelineLib PRIVATE meshoptimizer nifly Pipeli
     PUBLIC d3d11 dxgi d3dcompiler)
 add_executable(snan_cook_world snan_cook_world.cpp)
 target_link_libraries(snan_cook_world PRIVATE SkyrimNanitePipelineLib)
+add_executable(snan_pbr_selftest PbrMaterialsSelfTest.cpp)
+target_link_libraries(snan_pbr_selftest PRIVATE SkyrimNanitePipelineLib SkyrimNaniteViewerLib nifly)
 add_executable(snan_grass_lod snan_grass_lod.cpp)
 target_link_libraries(snan_grass_lod PRIVATE SkyrimNanitePipelineLib)
 add_executable(snan_add_season snan_add_season.cpp)
 target_link_libraries(snan_add_season PRIVATE SkyrimNanitePipelineLib)
-add_executable(SkyrimNanitePipelineTests PipelineTests.cpp GrassLodTests.cpp MountainCasterTests.cpp)
+add_executable(SkyrimNanitePipelineTests PipelineTests.cpp GrassLodTests.cpp MountainCasterTests.cpp PbrMaterialsTests.cpp)
 target_link_libraries(SkyrimNanitePipelineTests PRIVATE SkyrimNanitePipelineLib nifly Catch2::Catch2WithMain)
 target_compile_definitions(SkyrimNanitePipelineTests PRIVATE PROJECT_ROOT=L"${root}")
-foreach(t SkyrimNanitePipelineLib snan_cook_world snan_grass_lod snan_add_season SkyrimNanitePipelineTests)
+foreach(t SkyrimNanitePipelineLib snan_cook_world snan_pbr_selftest snan_grass_lod snan_add_season SkyrimNanitePipelineTests)
     target_compile_options(${t} PRIVATE /W4 /MP /FS /utf-8 /permissive- /Zc:__cplusplus)
 endforeach()
 enable_testing()

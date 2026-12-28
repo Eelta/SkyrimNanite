@@ -64,6 +64,14 @@ namespace snan::viewer
     inline constexpr std::uint32_t kDispatchRowGroups = 32768u;
     inline constexpr std::uint32_t kInvalidCell = 0xFFFFFFFFu;
     inline constexpr std::uint32_t kMaxClusterIndex = 0x00FFFFFFu;
+    // Indexed draws pack a survivor slot and local vertex into the 32-bit SV_VertexID.
+    // kMaxClusterTriangles (128) needs at most 127*3+2 = 383 for debug wireframe/triangle
+    // corners, so 9 local bits suffice and leave 23 bits for slots. The runtime uses at
+    // most 2^22 slots, keeping the largest vertex id at 0x7FFFFFFF (positive int range,
+    // the same bound the previous 10-bit packing gave its 2^21 slots). Mirrored as
+    // SURVIVOR_LOCAL_VERTEX_BITS in Shaders/NaniteCommon.hlsli.
+    inline constexpr std::uint32_t kSurvivorLocalVertexBits = 9u;
+    inline constexpr std::uint32_t kMaxIndexedSurvivors = 1u << 22;
     inline constexpr std::uint32_t kMaxDagLevels = 32u;
     inline constexpr std::uint32_t kQueryRingSize = 4u;
     // Live Skyrim exterior window (snan::skse::ActiveCellMask): 256 x 256 cells, one bit each.
@@ -233,8 +241,12 @@ namespace snan::viewer
         std::uint16_t normalSlice; // upper half of the HLSL bucketAndNormal word, 0 = geometric normal
         float alphaThreshold;
         std::uint32_t specGlossHalf;    // f16x2 (specularStrength, glossiness)
+        float pbrRoughnessScale;        // TruePBR roughness_scale
+        float pbrSpecularLevel;         // TruePBR specular_level
+        std::uint32_t pbrMeta;          // low 16: _rmaos atlas slice (0 = off), bit 16: PBR shading enabled
+        std::uint32_t pbrPad;
     };
-    static_assert(sizeof(NaniteMaterialGpu) == 32);
+    static_assert(sizeof(NaniteMaterialGpu) == 48);
 
     using AmbientRows = std::array<DirectX::XMFLOAT4, 3>; // RGB rows, scaled world XYZ then bias
     static_assert(sizeof(AmbientRows) == 48);
@@ -902,10 +914,10 @@ namespace snan::viewer
         // disk.Valid() -> partial disk-backed asset (see SnanDiskSource); requires SetDiskBackingStore + streaming.
         std::uint32_t AddAsset(const SnanAsset& asset, std::span<const std::uint32_t> materialDiffuseSlices = {},
             const SnanDiskSource& disk = {}, std::span<const std::uint32_t> normalSlices = {},
-            std::span<const std::uint32_t> glowSlices = {});
+            std::span<const std::uint32_t> glowSlices = {}, std::span<const std::uint32_t> rmaosSlices = {});
         std::uint32_t AddAsset(SnanAsset&& asset, std::span<const std::uint32_t> materialDiffuseSlices = {},
             const SnanDiskSource& disk = {}, std::span<const std::uint32_t> normalSlices = {},
-            std::span<const std::uint32_t> glowSlices = {});
+            std::span<const std::uint32_t> glowSlices = {}, std::span<const std::uint32_t> rmaosSlices = {});
         // Files referenced by SnanDiskSource::fileIndex (applied at CommitScene).
         void SetDiskBackingStore(std::shared_ptr<const DiskBackingStore> store) { m_diskStore = std::move(store); }
         // world: row-vector (DirectXMath) object->world matrix. cellIndex = kInvalidCell -> always visible.
@@ -937,6 +949,8 @@ namespace snan::viewer
         [[nodiscard]] PlacementCoverage PhotoCoverage(std::uint32_t form, std::uint32_t cell) const;
         // Diffuse Texture2DArray (slice 0 = white). nullptr binds the internal 1x1 white single-slice fallback.
         void SetNormalAtlas(ID3D11ShaderResourceView* primary, ID3D11ShaderResourceView* overflow = nullptr);
+        // Optional PBR _rmaos Texture2DArray (dual array for >2048 slices). nullptr disables PBR shading.
+        void SetRmaosAtlas(ID3D11ShaderResourceView* primary, ID3D11ShaderResourceView* overflow = nullptr);
         [[nodiscard]] bool LandSurfaceReady() const noexcept { return bool(m_land); }
         [[nodiscard]] bool CellHistoryReady() const noexcept { return bool(m_cellHistory.srv); }
         // First blend pass of a crossing only. The count excludes depth and
@@ -1088,6 +1102,8 @@ namespace snan::viewer
         // Sticky until the exterior is invalidated. Several readbacks (including
         // reflections) can complete together and overwrite LatestStats().
         [[nodiscard]] const std::optional<GpuFrameStats>& RejectedMainFrame() const noexcept { return m_rejectedMain; }
+        // Acknowledge a handled overflow so a later pass does not see it again.
+        void ClearRejectedMainFrame() noexcept { m_rejectedMain.reset(); }
         [[nodiscard]] const GpuPassTimings& LatestTimings() const noexcept { return m_latestTimings; }
 
         [[nodiscard]] bool ReadbackColorRgba8(std::vector<std::uint32_t>& outPixels);
@@ -1105,6 +1121,7 @@ namespace snan::viewer
         [[nodiscard]] bool CompactWorkBuffers() const noexcept { return m_config.compactWorkBuffers; }
         [[nodiscard]] std::uint32_t IndexWindowCount() const noexcept { return CompactWorkBuffers() ? m_config.compactIndexWindows : 1u; }
         [[nodiscard]] std::uint32_t VisibleTriangleCapacity() const noexcept { return m_config.visibleTriangleCapacity; }
+        [[nodiscard]] std::uint32_t SurvivorCapacity() const noexcept { return m_config.survivorCapacity; }
         [[nodiscard]] const SceneGpuSummary& Summary() const noexcept { return m_summary; }
         [[nodiscard]] std::uint32_t Width() const noexcept { return m_width; }
         [[nodiscard]] std::uint32_t Height() const noexcept { return m_height; }
@@ -1138,6 +1155,7 @@ namespace snan::viewer
             std::vector<std::uint32_t> diffuseSlices;
             std::vector<std::uint32_t> normalSlices;
             std::vector<std::uint32_t> glowSlices;
+            std::vector<std::uint32_t> rmaosSlices;
             SnanDiskSource disk;
         };
 
@@ -1462,7 +1480,7 @@ namespace snan::viewer
             ComPtr<ID3D11PixelShader> material[2], resolve, grassMaterial, grassLodMaterial, grassResolve;
             ComPtr<ID3D11VertexShader> grassVs[2]; // [indexed]
             ComPtr<ID3D11Buffer> constants, zeros;
-            std::array<NativeTarget, 5> targets;
+            std::array<NativeTarget, 6> targets; // albedo, normals, emission, vertex, specular, pbr mask
             std::uint32_t width{}, height{}, viewW{}, viewH{};
             D3D11_VIEWPORT viewport{}; // of the pass these surfaces were drawn in
             NaniteFrameConstants frame{};
@@ -1579,6 +1597,7 @@ namespace snan::viewer
         ComPtr<ID3D11PixelShader> m_psGlowBlit;
         ComPtr<ID3D11ShaderResourceView> m_diffuseAtlasSrv, m_overflowAtlasSrv;
         ComPtr<ID3D11ShaderResourceView> m_normalAtlasSrv, m_normalOverflowSrv;
+        ComPtr<ID3D11ShaderResourceView> m_rmaosAtlasSrv, m_rmaosOverflowSrv;
         std::unique_ptr<LandPass> m_land;
         std::unique_ptr<TerrainLighting> m_terrain;
         TerrainLighting::Binding m_terrainBinding{};

@@ -202,6 +202,8 @@ if(SNAN_BUILD_PIPELINE OR SNAN_BUILD_STAGE1 OR SNAN_BUILD_PLUGIN)
         src/pipeline/WorldFxExtractor.cpp
         src/pipeline/ProfileSources.cpp
         src/pipeline/ProfileSources.h
+        src/pipeline/PbrMaterials.h
+        src/pipeline/PbrMaterials.cpp
         src/pipeline/LandscapeMaterials.h
         src/pipeline/LandscapeMaterials.cpp
         src/pipeline/MountainCasters.h
@@ -259,8 +261,11 @@ if(SNAN_BUILD_PIPELINE OR SNAN_BUILD_STAGE1 OR SNAN_BUILD_PLUGIN)
         target_link_libraries(snan_add_season PRIVATE SkyrimNanitePipelineLib)
         add_executable(snan_cook_world src/pipeline/snan_cook_world.cpp ${SNAN_UTF8_MANIFEST})
         target_link_libraries(snan_cook_world PRIVATE SkyrimNanitePipelineLib)
+        add_executable(snan_pbr_selftest src/pipeline/PbrMaterialsSelfTest.cpp ${SNAN_UTF8_MANIFEST})
+        target_link_libraries(snan_pbr_selftest PRIVATE SkyrimNanitePipelineLib SkyrimNaniteViewerLib nifly)
         if(MSVC)
             target_compile_options(snan_cook_world PRIVATE /MP /W4 /permissive- /Zc:__cplusplus /utf-8 /FS)
+            target_compile_options(snan_pbr_selftest PRIVATE /MP /W4 /permissive- /Zc:__cplusplus /utf-8 /FS)
         endif()
     endif()
 endif()
@@ -501,6 +506,7 @@ if(SNAN_BUILD_TESTS)
     if(SNAN_BUILD_PIPELINE)
         add_executable(SkyrimNanitePipelineTests src/pipeline/PipelineTests.cpp src/pipeline/GrassLodTests.cpp
             src/pipeline/MountainCasterTests.cpp
+            src/pipeline/PbrMaterialsTests.cpp
             src/pipeline/CityHouseTests.cpp
             src/autocook/AutoCookTests.cpp)
         target_link_libraries(SkyrimNanitePipelineTests PRIVATE SkyrimNanitePipelineLib nifly Catch2::Catch2WithMain)

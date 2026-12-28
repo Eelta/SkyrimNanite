@@ -205,9 +205,10 @@ struct NaniteRuntimeBackend::ExteriorUpload {
     static constexpr std::array kRequiredTopFiles{"world.ssrc", "world.swld", "world.sman", "diffuse.satl"};
     static constexpr std::array kOptionalTopFiles{"build.json", "world.spar", "world.smtl", "normal.satl",
                                                   "grass.sgrs", "grass.slod", "terrain.sthf", "mountains.sthf",
-                                                  "world.semi", "world.sani", "world.sfx", "world.land", "land.satl", "world.slit"};
+                                                  "world.semi", "world.sani", "world.sfx", "world.land", "land.satl", "world.slit",
+                                                  "pbr.satl"};
     // A season folder takes most of its texture slices from the world's own files.
-    static constexpr std::array kSharedTopFiles{"diffuse.satl", "normal.satl"};
+    static constexpr std::array kSharedTopFiles{"diffuse.satl", "normal.satl", "pbr.satl"};
     static constexpr std::size_t kTopFileCount =
         kRequiredTopFiles.size() + kOptionalTopFiles.size() + kSharedTopFiles.size();
 
@@ -341,7 +342,8 @@ bool NaniteRuntimeBackend::SetSeason(std::uint32_t id, std::string_view season) 
     return std::exchange(season_, next) != next;
 }
 
-viewer::ExternalRenderParams NaniteRuntimeBackend::MakeRenderParams(const SkyrimFrameSnapshot& f, bool reflection) {
+viewer::ExternalRenderParams NaniteRuntimeBackend::MakeRenderParams(const SkyrimFrameSnapshot& f, bool reflection,
+                                                                    float errorThresholdScale) {
     viewer::ExternalRenderParams p;
     p.mainRTV = f.mainRTV;
     p.normalRTV = f.normalRTV;
@@ -481,7 +483,8 @@ viewer::ExternalRenderParams NaniteRuntimeBackend::MakeRenderParams(const Skyrim
     p.softwareRaster = f.settings.softwareRaster;
     p.forceSm5Raster = f.settings.forceSm5Raster;
     p.enableBackfaceCone = true;
-    p.errorThresholdPx = f.settings.errorThresholdPx;
+    p.errorThresholdPx = f.settings.errorThresholdPx *
+        (std::isfinite(errorThresholdScale) && errorThresholdScale > 0.f ? errorThresholdScale : 1.f);
     p.distantRenderScale = f.settings.distantRenderScale;
     static_assert(Config::debugModeCount == unsigned(viewer::DebugMode::Triangles) + 1);
     if (inspect) {
@@ -568,7 +571,24 @@ std::string LightingFallback::Describe(Reason reason, std::string_view error) {
 void NaniteRuntimeBackend::OnDeviceReady(ID3D11Device* device, ID3D11DeviceContext* context, const Config& settings) try {
     viewer::RendererConfig cfg;
     cfg.compactWorkBuffers = settings.compactWorkBuffers || settings.doubleTriangleCapacity;
-    if (settings.doubleTriangleCapacity) cfg.visibleTriangleCapacity *= 2u;
+    if (settings.doubleTriangleCapacity) {
+        // Dense native-lit exteriors exceed the original budgets in more than one
+        // place. At ErrorThresholdPx=1.75 a vista requested 126,236,011 triangles
+        // while all 2^21 survivor slots were occupied (average 60.2 triangles per
+        // cluster), setting OVERFLOW_SURVIVORS (0x4) and forcing a fallback to
+        // vanilla LOD even though the 128M triangle budget was not reached.
+        // Scale the whole expanded tier to 8x: 256M logical triangles in eight
+        // reusable 32M windows (384 MiB shared index buffer, the per-window
+        // ceiling), 4M survivors, 8M candidates and 2M chunks per phase. Each is
+        // twice the previous expanded budget; CreateWorkBuffers validates the
+        // indexed-slot packing and falls back safely if the larger allocation
+        // cannot be created.
+        cfg.visibleTriangleCapacity *= 8u;
+        cfg.compactIndexWindows = viewer::args::kMaxIndexWindows;
+        cfg.chunkCapacity = 1u << 21;
+        cfg.candidateCapacity = 1u << 23;
+        cfg.survivorCapacity = 1u << 22;
+    }
     cfg.reuseGrass = settings.reuseDistantGrass;
     cfg.collectGrassStats = false; // the plugin only consumes asynchronous timings and CPU window metadata
     cfg.nonblockingReadback = true;
@@ -603,6 +623,8 @@ void NaniteRuntimeBackend::OnDeviceReady(ID3D11Device* device, ID3D11DeviceConte
     ready_.store(false);
     resumedReady_ = false;
     shadowReady_.store(false);
+    adaptiveThresholdScale_ = 1.0f;
+    adaptiveCleanFrames_ = 0;
     requestedWorld_ = uploadedWorld_ = 0;
     upload_.reset();
     parents_.reset();
@@ -663,6 +685,7 @@ void NaniteRuntimeBackend::ReleaseExterior() {
     shadowBatcher_.SetDiffuseAtlas(nullptr);
     renderer_.SetDiffuseAtlas(nullptr);
     renderer_.SetNormalAtlas(nullptr);
+    renderer_.SetRmaosAtlas(nullptr);
     renderer_.SetGlowAtlas(nullptr);
     renderer_.ClearFxCatalog();
     renderer_.ClearGrass();
@@ -687,6 +710,8 @@ void NaniteRuntimeBackend::OnWorldspaceChanged(std::uint32_t id, const std::stri
     imageTraceId_ = 0;
     ready_.store(false);
     resumedReady_ = false;
+    adaptiveThresholdScale_ = 1.0f;
+    adaptiveCleanFrames_ = 0;
     lastReflectionSucceeded_ = true;
     hasHiddenFormIds_ = false;
     lastHiddenFormIds_.clear();
@@ -735,7 +760,7 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
         dataset->worldspaceFormId = id;
         dataset->generation = generation;
         std::error_code exists;
-        pipeline::SnanTextureAtlas diffuseSource, normalSource;
+        pipeline::SnanTextureAtlas diffuseSource, normalSource, pbrSource;
         std::string error;
         bool ok = false;
         viewer::RealTamrielLoadOptions options;
@@ -879,6 +904,21 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
             error = "Quest tree normal materials do not match the cache";
             ok = false;
         }
+        const auto pbrFile = dir / "pbr.satl";
+        if (ok && std::filesystem::exists(pbrFile, exists)) {
+            try {
+                auto rmaos = pipeline::SnanTextureAtlas::Load(pbrFile);
+                viewer::ResolveRmaosAtlas(dataset->scene, rmaos);
+                pbrSource = std::move(rmaos);
+                spdlog::info("[PBR] {:08X} {} mask slices, {} PBR materials", id, pbrSource.paths.size(),
+                             dataset->scene.pbrMaterials);
+            } catch (const std::exception& e) {
+                viewer::ClearRmaosAtlas(dataset->scene);
+                spdlog::warn("Ignoring optional PBR mask atlas {}: {} (legacy shading)", pbrFile.filename().string(), e.what());
+            }
+        } else if (ok) {
+            viewer::ClearRmaosAtlas(dataset->scene);
+        }
         const auto grassFile = dir / "grass.sgrs";
         if (ok && settings.enableDistantGrass && std::filesystem::exists(grassFile, exists)) {
             std::string grassError;
@@ -924,6 +964,7 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
             }
         }
         dataset->normals = pipeline::AtlasUpload(std::move(normalSource));
+        dataset->pbr = pipeline::AtlasUpload(std::move(pbrSource));
         if (stop.stop_requested()) return {};
         try {
             dataset->atlas = viewer::PrepareDiffuseUpload(std::move(diffuseSource), dataset->scene, dataset->grassSlices, dataset->grassLod);
@@ -1195,6 +1236,16 @@ bool NaniteRuntimeBackend::Dataset::Prepare(viewer::D3D11NaniteRenderer& target,
     }
     normals = {};
     const auto normalsDone = std::chrono::steady_clock::now();
+    if (!pbr.Paths().empty()) {
+        try {
+            pbrViews = pbr.Upload(target.Device(), half);
+        } catch (const std::exception& e) {
+            viewer::ClearRmaosAtlas(scene);
+            pbrViews = {};
+            spdlog::warn("PBR mask atlas upload failed ({}), using legacy shading", e.what());
+        }
+    }
+    pbr = {};
     if (stop.stop_requested()) return false;
     try {
         if (atlas.Paths().size() < 2) throw std::runtime_error("No non-fallback texture");
@@ -1325,6 +1376,7 @@ void NaniteRuntimeBackend::UploadPendingDataset(const Config& settings) {
         return;
     }
     renderer_.SetNormalAtlas(dataset->normalViews[0].Get(), dataset->normalViews[1].Get());
+    renderer_.SetRmaosAtlas(dataset->pbrViews[0].Get(), dataset->pbrViews[1].Get());
     renderer_.SetSurfaceLighting(dataset->lampView.Get(), dataset->maskViews[0].Get(), dataset->maskViews[1].Get());
     renderer_.SetLandSurface(std::move(dataset->land));
     renderer_.SetDiffuseAtlas(dataset->diffuseViews[0].Get(), dataset->diffuseViews[1].Get());
@@ -1382,7 +1434,7 @@ void NaniteRuntimeBackend::UploadPendingDataset(const Config& settings) {
     const auto& s = renderer_.Summary();
     spdlog::info("[WorkBuffers] MiB visibleTriangles={:.1f} candidates={:.1f} clusterScratch={:.1f} indexed={} windows={} capacity={}",
                  s.visibleTriangleBytes / 1048576.0, s.candidateBytes / 1048576.0, s.clusterScratchBytes / 1048576.0,
-                 renderer_.IndexedObjects(), renderer_.CompactWorkBuffers() ? 2 : 1, renderer_.VisibleTriangleCapacity());
+                 renderer_.IndexedObjects(), renderer_.IndexWindowCount(), renderer_.VisibleTriangleCapacity());
     spdlog::info("Dataset {:08X} on GPU: {} instances, {} clusters, {} buckets, {:.1f} MB",
                  uploadedWorld_, s.instanceCount, s.clusterCount, s.bucketCount,
                  static_cast<double>(s.gpuBytes) / 1048576.0);
@@ -1463,7 +1515,7 @@ void NaniteRuntimeBackend::Render(const SkyrimFrameSnapshot& frame, bool reflect
     // target. Only one validated main callback may advance private feedback.
     if (privatePass && (reflection || handoff_.warmed))
         return;
-    auto params = MakeRenderParams(frame, reflection);
+    auto params = MakeRenderParams(frame, reflection, adaptiveThresholdScale_);
     if (emittance_ && !emittance_->sources.empty() && frame.settings.UsesLitView()) {
         emittancePalette_.fill(DirectX::XMFLOAT4{0.0f, 0.0f, 0.0f, 0.0f});
         // Slot 0 stays black when world.semi is active (retail rule: External_Emittance with no XEMI stays unlit).
@@ -1587,9 +1639,12 @@ void NaniteRuntimeBackend::Render(const SkyrimFrameSnapshot& frame, bool reflect
             frameHitch.NoteStreaming(gs.cpuMsThisFrame, gs.cpuWaitMsThisFrame, gs.streamedInThisFrame,
                                      gs.pendingRequests, gs.poolBlockedThisFrame);
     }
-    // Readbacks are asynchronous. A completed main failure can surface in
-    // a later main or reflection callback. Revoke suppression for the next
-    // traversal and keep native LOD until a new exterior activation.
+    // Readbacks are asynchronous and a completed main failure can surface in a
+    // later main or reflection callback. A valid readback carrying overflow
+    // flags is a capacity miss, not a broken dataset: raise the effective
+    // error threshold and keep the exterior (and PBR/NativeLighting) active.
+    // Only unreadable stats, a lost device, an overflow in a private prewarm,
+    // or an overflow already at the maximum adaptive threshold still fall back.
     if (const auto& rejected = renderer_.RejectedMainFrame()) {
         // A lost device also makes the counters unreadable. Name it, so the
         // log does not read like a bad frame of ours.
@@ -1598,9 +1653,26 @@ void NaniteRuntimeBackend::Render(const SkyrimFrameSnapshot& frame, bool reflect
                                                  static_cast<unsigned>(lost), rejected->frameIndex));
         // A safety readback can combine overflow bits from several main
         // views. Only the final view contributes the triangle count.
-        throw std::runtime_error(std::format("main readback through frame {} rejected (valid={} overflow=0x{:X} lastRequestedTriangles={})",
-                                             rejected->frameIndex, rejected->valid, rejected->OverflowFlags(),
-                                             rejected->VisibleTriangles()));
+        if (rejected->valid && rejected->OverflowFlags() != 0 && !privatePass &&
+            adaptiveThresholdScale_ < kAdaptiveThresholdMaxScale) {
+            const float previous = adaptiveThresholdScale_;
+            adaptiveThresholdScale_ = std::min(kAdaptiveThresholdMaxScale,
+                                               adaptiveThresholdScale_ * kAdaptiveThresholdStep);
+            adaptiveCleanFrames_ = 0;
+            ++adaptiveOverflowCount_;
+            spdlog::warn("[Adaptive] main frame {} overflow=0x{:X} tris={} clusters={} caps={}/{}: "
+                         "ErrorThresholdPx {:.2f} -> {:.2f} (x{:.2f}); dataset kept, quality eases back when load drops",
+                         rejected->frameIndex, rejected->OverflowFlags(), rejected->VisibleTriangles(),
+                         rejected->DrawnClusters(), renderer_.VisibleTriangleCapacity(),
+                         renderer_.SurvivorCapacity(), frame.settings.errorThresholdPx * previous,
+                         frame.settings.errorThresholdPx * adaptiveThresholdScale_, adaptiveThresholdScale_);
+            renderer_.ClearRejectedMainFrame();
+        } else {
+            throw std::runtime_error(std::format(
+                "main readback through frame {} rejected (valid={} overflow=0x{:X} lastRequestedTriangles={} adaptiveScale={:.2f})",
+                rejected->frameIndex, rejected->valid, rejected->OverflowFlags(),
+                rejected->VisibleTriangles(), adaptiveThresholdScale_));
+        }
     }
     if (privatePass) {
         handoff_.warmed = true;
@@ -1718,10 +1790,35 @@ void NaniteRuntimeBackend::Render(const SkyrimFrameSnapshot& frame, bool reflect
                          gi.lastWindowUpdateMs, t.grassMs, gi.CardOrderName());
         }
     }
+    if (!reflection && !privatePass && adaptiveThresholdScale_ > 1.0f) {
+        const auto& main = renderer_.LatestMainStats();
+        if (main.valid && main.frameIndex >= firstPublicFrame_ && main.OverflowFlags() == 0) {
+            if (++adaptiveCleanFrames_ >= kAdaptiveRecoveryCleanFrames) {
+                adaptiveCleanFrames_ = 0;
+                const auto triCap = renderer_.VisibleTriangleCapacity();
+                const auto clusterCap = renderer_.SurvivorCapacity();
+                const bool headroom =
+                    std::uint64_t(main.VisibleTriangles()) * 100u < std::uint64_t(triCap) * 35u &&
+                    std::uint64_t(main.DrawnClusters()) * 100u < std::uint64_t(clusterCap) * 35u;
+                if (headroom) {
+                    const float previous = adaptiveThresholdScale_;
+                    adaptiveThresholdScale_ = std::max(1.0f, adaptiveThresholdScale_ * kAdaptiveRecoveryStep);
+                    if (adaptiveThresholdScale_ < 1.02f) adaptiveThresholdScale_ = 1.0f;
+                    spdlog::info("[Adaptive] clean load tris={}/{} clusters={}/{}: ErrorThresholdPx x{:.2f} -> x{:.2f}",
+                                 main.VisibleTriangles(), triCap, main.DrawnClusters(), clusterCap, previous,
+                                 adaptiveThresholdScale_);
+                }
+            }
+        } else {
+            adaptiveCleanFrames_ = 0;
+        }
+    }
 } catch (const std::exception& e) {
     ready_.store(false);
     resumedReady_ = false;
     lastReflectionSucceeded_ = false;
+    adaptiveThresholdScale_ = 1.0f;
+    adaptiveCleanFrames_ = 0;
     uploadedWorld_ = 0;
     parents_.reset();
     ReleaseExterior();
@@ -1739,7 +1836,7 @@ void NaniteRuntimeBackend::OnRenderDistantWorld(const SkyrimFrameSnapshot& frame
 }
 
 void NaniteRuntimeBackend::OnRenderOverlays(const SkyrimFrameSnapshot& frame) {
-    if (IsDatasetReady()) renderer_.RenderOverlays(MakeRenderParams(frame, false));
+    if (IsDatasetReady()) renderer_.RenderOverlays(MakeRenderParams(frame, false, adaptiveThresholdScale_));
 }
 
 bool NaniteRuntimeBackend::OnCaptureBeforeFog(ID3D11RenderTargetView* color, ID3D11ShaderResourceView* deferredColor) {
@@ -1775,6 +1872,8 @@ void NaniteRuntimeBackend::OnShutdown() {
     ready_.store(false);
     resumedReady_ = false;
     shadowReady_.store(false);
+    adaptiveThresholdScale_ = 1.0f;
+    adaptiveCleanFrames_ = 0;
     atlasSlices_.clear();
     shadowBatcher_.Shutdown();
     shadowInitialized_ = false;

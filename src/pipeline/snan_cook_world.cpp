@@ -5,6 +5,7 @@
 #include "pipeline/ProfileSources.h"
 #include "pipeline/LandscapeMaterials.h"
 #include "pipeline/MountainCasters.h"
+#include "pipeline/PbrMaterials.h"
 #include "pipeline/QuestTrees.h"
 #include "pipeline/GrassCacheBuilder.h"
 #include "pipeline/GrassLod.h"
@@ -63,7 +64,7 @@ void usage()
     std::cout << "snan_cook_world --check-profile CACHE --mo2-dir DIR --mo2-profile NAME [--stock-data DIR]\n"
                  "snan_cook_world (--swld FILE | [--world 0x0000003C|EditorID] [--track-parents] [--static-lights | --lights-only] [--city-buildings [--quest-tree]] [--terrain-shadows [--mountain-shadows] [--land-surface]] [--landscape-textures [--projected-snow]] [--ground-noise | --dark-ground-noise]) "
                  "(--data DIR | (--mo2-dir DIR --mo2-profile NAME [--stock-data DIR] | --game-data DIR --plugin-lists DIR) [--lenient] [--include-dyndolod] [--stock-object-lod [--native-city-lod]]) [--extra-data DIR] --out DIR "
-                 "[--grass-dir DIR] [--grass-worldspace NAME] [--grass-stride 1..16] [--grass-season win|spr|sum|aut] [--season win|spr|sum|aut] [--threads N] [--atlas-size N] [--max-atlas-slices 1..4096] [--format bc3|rgba8] [--package [--with-grass-lod] [--with-season win|spr|sum|aut]...] [--force | --reuse-cache DIR [--fast-reuse] [--link-reuse]]\n";
+                 "[--grass-dir DIR] [--grass-worldspace NAME] [--grass-stride 1..16] [--grass-season win|spr|sum|aut] [--season win|spr|sum|aut] [--threads N] [--atlas-size N] [--max-atlas-slices 1..4096] [--format bc3|rgba8] [--pbr auto|on|off] [--package [--with-grass-lod] [--with-season win|spr|sum|aut]...] [--force | --reuse-cache DIR [--fast-reuse] [--link-reuse]]\n";
 }
 std::optional<uint32_t> tryParseHexOrDecWorld(std::string_view s)
 {
@@ -90,6 +91,7 @@ struct Settings
     bool trackParents = false, questTree = false, landscapeTextures = false, mountainShadows = false, projectedSnow = false;
     bool fastReuse = false, cityBuildings = false, terrainShadows = false, stockObjects = false, nativeCity = false;
     bool groundNoise = false, onlyDarkNoise = false, showProgress = false, grassLod = false;
+    std::string pbrMode = "auto"; // auto: PGLite installed; on: force rules; off: no PBR texture swaps
     AtlasOptions atlasOpts{.maxSlices = 2048, .format = AtlasFormat::BC3};
 };
 // Several parts of a bake talk at the same time. This keeps the lines of each thread whole.
@@ -218,7 +220,7 @@ try
     Settings settings;
     auto &[swld, data, extra, out, grassDir, checkProfile, grassWorld, worldSpec, grassOpts, mo2, landSurface, staticLights,
            lightsOnly, opts, trackParents, questTree, landscapeTextures, mountainShadows, projectedSnow, fastReuse, cityBuildings,
-           terrainShadows, stockObjects, nativeCity, groundNoise, onlyDarkNoise, showProgress, grassLod, atlasOpts] = settings;
+           terrainShadows, stockObjects, nativeCity, groundNoise, onlyDarkNoise, showProgress, grassLod, pbrMode, atlasOpts] = settings;
     for (int i = 1; i < argc; ++i)
     {
         const auto key = autocook::Utf8(argv[i]);
@@ -312,6 +314,12 @@ try
                 atlasOpts.format = AtlasFormat::RGBA8;
             else
                 throw std::invalid_argument("Expected bc3 or rgba8 for --format, got " + value);
+        }
+        else if (key == "--pbr")
+        {
+            if (value != "auto" && value != "on" && value != "off")
+                throw std::invalid_argument("--pbr must be auto, on or off");
+            pbrMode = value;
         }
         else
             throw std::invalid_argument("Unknown option " + key);
@@ -487,9 +495,9 @@ void addSeason(const fs::path &world, const fs::path &work, const std::string &s
 {
     static const std::unordered_set<std::string> names{
         "world.swld", "world.sman", "world.ssrc", "world.smtl", "world.spar", "world.semi", "world.sani", "animation.sidx", "world.sfx",
-        "geometry.sidx", "sources.sidx", "diffuse.sidx", "normal.sidx", "terrain.sthf", "mountains.sthf",
+        "geometry.sidx", "sources.sidx", "diffuse.sidx", "normal.sidx", "pbr.sidx", "terrain.sthf", "mountains.sthf",
         "grass.sgrs", "grass.sidx", "grass.slod",
-        "city-buildings.txt", "diffuse.satl", "normal.satl", "meshes"};
+        "city-buildings.txt", "diffuse.satl", "normal.satl", "pbr.satl", "meshes"};
     std::vector<fs::path> extra;
     for (const auto &e : fs::directory_iterator(work))
         if (!names.contains(autocook::Utf8(e.path().filename()))) extra.push_back(e.path());
@@ -513,7 +521,7 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
 {
     auto &[swld, data, extra, out, grassDir, checkProfile, grassWorld, worldSpec, grassOpts, mo2, landSurface, staticLights,
            lightsOnly, opts, trackParents, questTree, landscapeTextures, mountainShadows, projectedSnow, fastReuse, cityBuildings,
-           terrainShadows, stockObjects, nativeCity, groundNoise, onlyDarkNoise, showProgress, grassLod, atlasOpts] = settings;
+           terrainShadows, stockObjects, nativeCity, groundNoise, onlyDarkNoise, showProgress, grassLod, pbrMode, atlasOpts] = settings;
     const bool profileMode = !mo2.directory.empty() || !mo2.profile.empty() || !mo2.gameData.empty();
     const bool integratedScan = profileMode && swld.empty();
     const std::string scope = seasonal ? mo2.season + " " : "";
@@ -536,6 +544,7 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
     world::VirtualFileSystem textures;
     if (!integratedScan) world = world::LoadSwldFile(swld);
     std::unique_ptr<PreviousGeometry> previousGeometry;
+    std::unique_ptr<PbrMaterialRules> pbrRules;
     const world::SeasonFiles *rules = &shared.profile.season;
     const std::string *rulesWarning = &shared.profile.seasonWarning;
     struct Scanned
@@ -557,7 +566,7 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
                 // Reading these takes seconds, and nothing needs them before the plugins are read.
                 std::vector<fs::path> more;
                 for (const auto &folder : {fs::path{}, fs::path("win"), fs::path("spr"), fs::path("sum"), fs::path("aut")})
-                    for (const auto *name : {"diffuse.satl", "normal.satl", "grass.sgrs"})
+                    for (const auto *name : {"diffuse.satl", "normal.satl", "pbr.satl", "grass.sgrs"})
                         if (const auto file = opts.reuseDirectory / folder / name; fastReuse && fs::exists(file)) more.push_back(file);
                 previousGeometry = std::make_unique<PreviousGeometry>(opts.reuseDirectory, std::clamp(opts.threads / 2, 1u, 6u),
                                                                       std::move(more), opts.linkReuse ? out : fs::path{});
@@ -608,6 +617,25 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
             }
         }
         const auto &profile = shared.profile;
+        {
+            const auto mode = pbrMode == "on" ? PbrMaterialRules::Mode::On
+                : pbrMode == "off" ? PbrMaterialRules::Mode::Off : PbrMaterialRules::Mode::Auto;
+            std::string pbrError, pbrReport;
+            std::vector<PbrModRoot> pbrRoots;
+            pbrRoots.reserve(profile.modRoots.size());
+            for (const auto &root : profile.modRoots)
+                pbrRoots.push_back({root.name, root.path});
+            pbrRules = PbrMaterialRules::Create(meshes, pbrRoots, mode, &pbrError, &pbrReport);
+            if (pbrRules)
+                opts.pbr = pbrRules.get();
+            if (!seasonal)
+            {
+                if (!pbrError.empty())
+                    log << "PBR materials warning: " << pbrError << '\n';
+                if (!pbrReport.empty())
+                    log << pbrReport;
+            }
+        }
         // The generated plugins can supply an independent exterior tree even
         // when their ordinary object and tree LOD have been suppressed.
         if (questTree && std::ranges::any_of(profile.omittedRecords, [](const auto& name) {
@@ -867,6 +895,8 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
               << first.cooked << " cooked, " << first.cacheHits << " cached, " << first.skippedNonRenderable
               << " skipped, " << first.strippedAlphaBlended << " pure alpha-blended submeshes stripped, " << first.failed << " failed\n"
               << first.totalClusters << " clusters, " << first.totalDiskBytes / 1e6 << " MB of SNAN\n";
+    if (pbrRules)
+        log << pbrRules->summary();
     for (size_t i = 0; i < manifest.meshes.size(); ++i)
         if (manifest.meshes[i].status == CookStatus::Failed)
             err << world.meshes[i].path << " - " << manifest.meshes[i].error << '\n';
@@ -929,12 +959,14 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
         if (inst.meshIndex < meshPlacementCounts.size())
             ++meshPlacementCounts[inst.meshIndex];
 
-    auto prioritizePaths = [&](bool diffuse) {
+    auto prioritizePaths = [&](AtlasKind kind) {
+        const bool diffuse = kind == AtlasKind::Diffuse;
+        const bool normal = kind == AtlasKind::Normal;
         std::unordered_map<std::string, uint64_t> weights;
-        const auto &base = diffuse ? manifest.diffusePaths : manifest.normalPaths;
+        const auto &base = diffuse ? manifest.diffusePaths : normal ? manifest.normalPaths : manifest.pbrPaths;
         // Only new textures move to the end. No ordinary atlas slot is displaced.
         std::unordered_set<std::string> questOnly;
-        if (questTree) {
+        if (questTree && kind != AtlasKind::PbrMask) {
             for (size_t i = ordinaryMeshes; i < manifest.meshes.size(); ++i) {
                 const auto &m = manifest.meshes[i];
                 const auto &list = diffuse ? m.diffusePaths : m.normalPaths;
@@ -946,7 +978,7 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
             weights.emplace(p, 0);
         for (size_t mi = 0; mi < manifest.meshes.size(); ++mi)
         {
-            if (questTree) {
+            if (questTree && kind != AtlasKind::PbrMask) {
                 if (mi >= ordinaryMeshes) break;
                 const auto &m = manifest.meshes[mi];
                 for (const auto &p : diffuse ? m.diffusePaths : m.normalPaths) questOnly.erase(p);
@@ -956,13 +988,14 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
             const uint64_t placements = (mi < meshPlacementCounts.size()) ? std::max<uint64_t>(1, meshPlacementCounts[mi]) : 1;
             const uint64_t complexity = std::max<uint64_t>(1, manifest.meshes[mi].clusterCount);
             const uint64_t w = placements * complexity;
-            const auto &list = diffuse ? manifest.meshes[mi].diffusePaths : manifest.meshes[mi].normalPaths;
+            const auto &list = diffuse ? manifest.meshes[mi].diffusePaths
+                : normal ? manifest.meshes[mi].normalPaths : manifest.meshes[mi].pbrPaths;
             for (const auto &p : list)
                 weights[p] += w;
         }
         std::vector<std::string> ordered = base;
         std::ranges::sort(ordered, [&](const std::string &a, const std::string &b) {
-            if (questTree && questOnly.contains(a) != questOnly.contains(b)) return questOnly.contains(b);
+            if (questTree && kind != AtlasKind::PbrMask && questOnly.contains(a) != questOnly.contains(b)) return questOnly.contains(b);
             const uint64_t wa = weights[a], wb = weights[b];
             return wa != wb ? wa > wb : a < b;
         });
@@ -984,17 +1017,25 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
         double ms{};
         std::string log;
     };
-    const auto fileName = [](bool diffuse) { return diffuse ? "tamriel_diffuse.satl" : "tamriel_normal.satl"; };
-    const auto aliasName = [](bool diffuse) { return diffuse ? "diffuse.satl" : "normal.satl"; };
+    const auto fileName = [](AtlasKind kind) {
+        return kind == AtlasKind::Diffuse ? "tamriel_diffuse.satl"
+            : kind == AtlasKind::Normal ? "tamriel_normal.satl" : "tamriel_pbr.satl";
+    };
+    const auto aliasName = [](AtlasKind kind) {
+        return kind == AtlasKind::Diffuse ? "diffuse.satl"
+            : kind == AtlasKind::Normal ? "normal.satl" : "pbr.satl";
+    };
     const auto makeAtlas = [&](AtlasKind kind) {
         Atlas result;
         auto &[atlas, reuse, dependencies, ordered, ms, text] = result;
         auto options = atlasOpts;
         options.kind = kind;
         const bool diffuse = kind == AtlasKind::Diffuse;
+        const bool normal = kind == AtlasKind::Normal;
+        const bool pbr = kind == AtlasKind::PbrMask;
         if (!diffuse) options.progress = {}; // One of the two speaks for both.
         options.nativeCityStage = nativeCity && diffuse ? out / "native-city" : fs::path{};
-        ordered = prioritizePaths(diffuse);
+        ordered = prioritizePaths(kind);
         if (diffuse)
         {
             options.grassCandidates = grassCandidates;
@@ -1007,14 +1048,15 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
             std::erase_if(ordered, [&](const std::string &p) { return std::ranges::binary_search(grassStats.diffusePaths, p); });
             ordered.insert(ordered.begin(), grassStats.diffusePaths.begin(), grassStats.diffusePaths.end());
         }
-        AppendLandscapePaths(ordered, landscape, diffuse);
-        if (seasonal) shared.parts.Wait(diffuse ? Milestones::Colors : Milestones::Normals);
+        if (!pbr)
+            AppendLandscapePaths(ordered, landscape, diffuse);
+        if (seasonal && !pbr) shared.parts.Wait(diffuse ? Milestones::Colors : Milestones::Normals);
         std::ostringstream side;
         StageTimer sideTimer(side, scope);
         auto start = std::chrono::steady_clock::now();
         reuse.fastSources = fastReuse;
-        auto indexName = diffuse ? "diffuse.sidx" : "normal.sidx";
-        const auto name = fileName(diffuse), alias = aliasName(diffuse);
+        auto indexName = diffuse ? "diffuse.sidx" : normal ? "normal.sidx" : "pbr.sidx";
+        const auto name = fileName(kind), alias = aliasName(kind);
         if (direct) reuse.output = out / (seasonal ? alias : name);
         reuse.link = opts.linkReuse;
         if (seasonal)
@@ -1027,7 +1069,7 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
         else if (!opts.reuseDirectory.empty())
         {
             reuse.previousIndex = opts.reuseDirectory / indexName;
-            reuse.previousAtlas = opts.reuseDirectory / (diffuse ? "diffuse.satl" : "normal.satl");
+            reuse.previousAtlas = opts.reuseDirectory / alias;
         }
         reuse.outputIndex = out / indexName;
         atlas = BakeDistantTextureAtlas(profileMode ? meshes : textures, ordered, options, &fallback,
@@ -1037,8 +1079,8 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
             throw std::runtime_error("[Error] diffuse.satl has only the white fallback. Check the texture archives and loose files before rebuilding.");
         if (!direct) atlas.Save(out / name);
         if (!seasonal) publishAlias(out / name, out / alias);
-        if (!seasonal) shared.parts.Done(diffuse ? Milestones::Colors : Milestones::Normals);
-        sideTimer.Mark(diffuse ? "colors" : "normals");
+        if (!seasonal && !pbr) shared.parts.Done(diffuse ? Milestones::Colors : Milestones::Normals);
+        sideTimer.Mark(diffuse ? "colors" : normal ? "normals" : "pbr masks");
         text = std::move(side).str();
         return result;
     };
@@ -1142,12 +1184,28 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
             file.finish();
             log << report;
         }
-        log << fileName(diffuse) << " (" << (atlas.format == AtlasFormat::BC3 ? "BC3" : "RGBA8") << ") - "
+        log << fileName(kind) << " (" << (atlas.format == AtlasFormat::BC3 ? "BC3" : "RGBA8") << ") - "
                   << atlas.paths.size() << "/" << ordered.size() + 1 << " slices including fallback, "
                   << atlas.TexelBytes() / 1e6 << " MB GPU texels, " << ms << " ms bake, "
                   << reuse.hits << " reused slices, " << reuse.identityHits << " source reads avoided\n";
-        if (seasonal) log << aliasName(diffuse) << ": " << reuse.written << " of " << atlas.paths.size() << " slices are new\n";
+        if (seasonal) log << aliasName(kind) << ": " << reuse.written << " of " << atlas.paths.size() << " slices are new\n";
         timer.Mark(diffuse ? "colors used" : "normals used");
+    }
+    if (!manifest.pbrPaths.empty())
+    {
+        progress("Preparing PBR surface maps");
+        const auto made = makeAtlas(AtlasKind::PbrMask);
+        const auto &[atlas, reuse, inputs, ordered, ms, text] = made;
+        log << text;
+        dependencies.inputs.append_range(inputs.inputs);
+        dependencies.staged.append_range(inputs.staged);
+        if (profileMode) sourcePaths.append_range(ordered);
+        log << fileName(AtlasKind::PbrMask) << " (" << (atlas.format == AtlasFormat::BC3 ? "BC3" : "RGBA8") << ") - "
+            << atlas.paths.size() << "/" << ordered.size() + 1 << " slices including fallback, "
+            << atlas.TexelBytes() / 1e6 << " MB GPU texels, " << ms << " ms bake, "
+            << reuse.hits << " reused slices, " << reuse.identityHits << " source reads avoided\n";
+        if (seasonal)
+            log << aliasName(AtlasKind::PbrMask) << ": " << reuse.written << " of " << atlas.paths.size() << " slices are new\n";
     }
     // Once both atlases have resolved their inputs, loose-file checks can
     // overlap the terrain, catalogs and placement file. A separate land atlas

@@ -103,8 +103,11 @@ namespace snan::viewer
         std::vector<std::vector<std::uint32_t>> assetDiffuseSlices;
         std::vector<std::vector<std::uint32_t>> assetNormalSlices;
         std::vector<std::vector<std::uint32_t>> assetGlowSlices;
+        // Optional, parallel to assets: _rmaos PBR mask Texture2DArray slice per material
+        // (0 = no PBR shading; legacy or non-opaque material).
+        std::vector<std::vector<std::uint32_t>> assetRmaosSlices;
         std::vector<std::string> requiredLandscapeNormals;
-        std::uint32_t normalMaterials = 0, snowInstances = 0;
+        std::uint32_t normalMaterials = 0, snowInstances = 0, pbrMaterials = 0;
         std::uint32_t snowColor = 0; // Optional 0xffBBGGRR projected diffuse.
 
         DirectX::XMFLOAT3 cameraPosition{ 0.0f, -2000.0f, 500.0f };
@@ -188,6 +191,9 @@ namespace snan::viewer
 
     // Optional normal atlas is independent of the diffuse ordering and may have missing paths.
     void ResolveNormalAtlas(Scene& scene, const pipeline::SnanTextureAtlas& atlas);
+    // Optional PBR mask atlas (kind PbrMask). Clears to legacy shading if empty or wrong kind.
+    void ResolveRmaosAtlas(Scene& scene, const pipeline::SnanTextureAtlas& atlas);
+    void ClearRmaosAtlas(Scene& scene);
     bool HasCompleteLandscapeNormals(const Scene& scene, const pipeline::SnanTextureAtlas& atlas);
     bool HasCompleteQuestNormals(const Scene& scene, const pipeline::SnanTextureAtlas& atlas);
 
