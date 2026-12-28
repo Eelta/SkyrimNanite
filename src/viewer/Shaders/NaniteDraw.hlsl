@@ -50,7 +50,10 @@ StructuredBuffer<InstanceBounds> Bounds      : register(t8);
 #endif
 #include "NanitePlacement.hlsli"
 
-// Distant diffuse atlas (slice 0 = white fallback). A 1x1 white single-slice array is bound when none is set.
+// SceneBuilder marks failed atlas lookups. An intentionally untextured
+// procedural material also has slice zero but keeps its vertex colour.
+#define MATERIAL_MISSING_DIFFUSE 1024u
+#define DRAW_MISSING_DIFFUSE 0x20000u
 #include "NaniteDiffuse.hlsli"
 Texture2DArray<float4> GlowAtlas : register(t9);
 Texture2DArray<float4> NormalAtlas : register(t12);
@@ -263,7 +266,14 @@ VSOut VSMain(uint vertexId : SV_VertexID)
     o.surfaceGloss = (MaterialFlags(material) & (MATERIAL_FLAG_EXTERNAL_GLOW | MATERIAL_FLAG_OWN_EMIT))
         ? 0u : ((GeometryOptions & 16u) && !(MaterialFlags(material) & MATERIAL_FLAG_ALPHA_BLEND)
                 ? asuint(material.alphaThreshold) : material.specGlossHalf);
+    // A NIF can mark solid geometry as foliage too. Cull those triangles
+    // before rasterization without introducing discard into the opaque PS.
+    if (!MaterialDiffuseSlice(material) && (MaterialFlags(material) & MATERIAL_MISSING_DIFFUSE) &&
+        (MaterialFlags(material) & MATERIAL_FLAG_FOLIAGE))
+        o.position = 0.f;
 #endif
+    // Bit 17 is free between the tree-leaf bit and the emittance index.
+    if (MaterialFlags(material) & MATERIAL_MISSING_DIFFUSE) o.mat.z |= DRAW_MISSING_DIFFUSE;
     const float3 t = DecodeOctahedralSnorm16(v.octTangent);
 #if NANITE_INDEXED && NANITE_ALPHA_TEST
     // Pass the endpoints through unused high bits. No extra interpolator.
@@ -624,10 +634,13 @@ PSOut PSMain(VSOut input, bool frontFace : SV_IsFrontFace)
         }
     }
 #endif
-    const float4 tex = slice > 0 ? texel : float4(1.0f, 1.0f, 1.0f, 1.0f);
+    const bool missing = !slice && (input.mat.z & DRAW_MISSING_DIFFUSE);
 #if NANITE_ALPHA_TEST
+    if (missing) discard;
+    const float4 tex = slice > 0 ? texel : float4(1.0f, 1.0f, 1.0f, 1.0f);
     float4 albedo = input.albedo * tex;
 #else
+    const float4 tex = slice > 0 ? texel : (missing ? float4(0.18f, 0.17f, 0.15f, 1.f) : 1.f);
     float4 albedo = float4(input.albedo * tex.rgb, 1.0f);
 #endif
     float3 authored = tex.rgb;

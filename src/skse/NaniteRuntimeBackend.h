@@ -87,6 +87,15 @@ struct SpinBindings {
 SpinBindings BindSpins(std::uint32_t world, std::span<const viewer::SceneInstance> placements,
                        std::span<const DynamicLodPlacement> generated);
 
+// Whether an exterior stays on the graphics card while the player is indoors. usage and budget are those of the
+// whole process. At the full budget Windows already moves textures to system memory, so leave room for what the
+// interior still has to load. On the way out the exterior would only be loaded again into the same memory, so then
+// it is dropped at the full budget only.
+inline constexpr std::uint64_t kExteriorCachePercent = 87;
+constexpr bool KeepCachedExterior(std::uint64_t usage, std::uint64_t budget, bool returning = false) noexcept {
+    return usage < (returning ? budget : budget / 100 * kExteriorCachePercent);
+}
+
 // Community Shaders lights a G-buffer in its own colour space, where the built-in lighting comes out white.
 // Without the installed lighting the distance therefore stays with the game. Game thread only.
 class LightingFallback {
@@ -229,6 +238,12 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
     }
     void DeferReadbacksForTests(bool defer) { renderer_.DeferReadbacksForTests(defer); }
     [[nodiscard]] std::uint64_t CompletedUploads() const noexcept { return completedUploads_; }
+    // Everything the plugin has on the graphics card, batched shadows included.
+    [[nodiscard]] viewer::VideoMemoryUse MeasureVideoMemory() const;
+    // The [WorkBuffers] and [VRAM] log lines.
+    [[nodiscard]] static std::string DescribeWorkBuffers(const viewer::D3D11NaniteRenderer& renderer);
+    [[nodiscard]] static std::string DescribeVideoMemory(const viewer::VideoMemoryUse& use,
+                                                         const viewer::VideoMemoryBudget& process);
     [[nodiscard]] std::optional<std::uint64_t> VerifyCacheSources(std::uint32_t worldspaceFormId) const {
         return VerifyCacheSources(worldspaceFormId, WorldDirectory(worldspaceFormId));
     }
@@ -242,6 +257,9 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
     [[nodiscard]] std::optional<std::uint64_t> VerifyCacheSources(
         std::uint32_t worldspaceFormId, const std::filesystem::path& dir, std::stop_token stop = {},
         std::shared_ptr<const pipeline::ProfileSources>* outSources = nullptr) const;
+    // Loader thread. Never throws: without the heights only the sea level is known.
+    [[nodiscard]] std::vector<float> ReadWaterHeights(std::uint32_t worldspaceFormId, const pipeline::ProfileSources& sources,
+                                                      std::stop_token stop = {}) const;
     // Snapshot -> renderer parameters (pure; shared by the main and the water reflection pass).
     [[nodiscard]] static viewer::ExternalRenderParams MakeRenderParams(const SkyrimFrameSnapshot& frame,
                                                                        bool reflection);
@@ -272,6 +290,7 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
         viewer::Scene scene;
         SpinBindings spins;
         world::TerrainHeightfield terrain, mountainCasters;
+        std::vector<float> waterHeights; // of the game's own water, by viewer::CellGridIndex
         std::unique_ptr<viewer::LandPass> land;
         pipeline::AtlasUpload atlas, normals;
         std::vector<std::vector<std::uint8_t>> glowBlobs;

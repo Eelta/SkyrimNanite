@@ -135,15 +135,21 @@ struct PerfWindow {
         if (device && SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dxgi))) && SUCCEEDED(dxgi->GetAdapter(&adapter)))
             adapter.As(&memoryAdapter);
     }
-    void MeasureMemory(WindowAudit& audit) const {
+    std::optional<DXGI_QUERY_VIDEO_MEMORY_INFO> QueryMemory() const {
         DXGI_QUERY_VIDEO_MEMORY_INFO info{};
-        if (memoryAdapter && SUCCEEDED(memoryAdapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)))
-            audit.ObserveMemory(info.CurrentUsage, info.Budget);
+        if (memoryAdapter && SUCCEEDED(memoryAdapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) return info;
+        return {};
     }
-    bool CanKeepExterior() const {
-        DXGI_QUERY_VIDEO_MEMORY_INFO info{};
-        return memoryAdapter && SUCCEEDED(memoryAdapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info)) &&
-               info.CurrentUsage < info.Budget;
+    void MeasureMemory(WindowAudit& audit) const {
+        if (const auto info = QueryMemory()) audit.ObserveMemory(info->CurrentUsage, info->Budget);
+    }
+    bool CanKeepExterior(bool returning) const {
+        const auto info = QueryMemory();
+        if (info && KeepCachedExterior(info->CurrentUsage, info->Budget, returning)) return true;
+        if (info)
+            spdlog::info("[ExteriorCache] releasing the exterior: {} of {} MiB video memory in use",
+                         info->CurrentUsage >> 20, info->Budget >> 20);
+        return false;
     }
     static BenchmarkPose ReadPose() {
         const auto* cam = RE::Main::WorldRootCamera();
@@ -620,6 +626,8 @@ struct Runtime {
     SpinHandoff spinHandoff;
     std::vector<std::uint32_t> partialCells;
     GrassHandoff grassHandoff;
+    NativeGrassSettings nativeGrass;
+    NativeGrassBuffer grassBuffer;
     std::vector<GrassHandoff::Cell> attachedCells;
     unsigned lastEarly{}, lastHeld{};
     struct {
@@ -1521,15 +1529,35 @@ void UpdateObjectHandoff(RE::TESWorldSpace* world, SkyrimFrameSnapshot& f) {
     runtime.lastHeld = s.held;
 }
 
+// Resolve only in an exterior after DataLoaded. Grass Cache Helper NG and NGIO
+// write the settings in place. Cache the addresses, never the initial values.
+void UpdateNativeGrass(unsigned gridLength) {
+    static auto* start = FindNativeSetting("fGrassStartFadeDistance:Grass");
+    static auto* range = FindNativeSetting("fGrassFadeRange:Grass");
+    static auto* fades = FindNativeSetting("bEnableGrassFade:Grass");
+    static auto* radius = FindNativeSetting("iGrassCellRadius:Grass");
+    static auto* time = FindNativeSetting("fGrassFadeInTime:Grass");
+    auto& live = runtime.nativeGrass;
+    live = {start ? start->GetFloat() : -1.f, range ? range->GetFloat() : -1.f,
+            fades ? int(fades->GetBool()) : -1, radius ? radius->GetInteger() : -1, time ? time->GetFloat() : 0.f};
+    auto& cfg = runtime.settings;
+    cfg.ResolveNativeGrass(live, gridLength);
+    static bool logged{};
+    if (!logged && gridLength && !runtime.photoMode.state.nativeDetailBoost) {
+        logged = true;
+        spdlog::info("[NativeGrassLimit] mode={} fGrassStartFadeDistance={} fGrassFadeRange={} bEnableGrassFade={} "
+                     "iGrassCellRadius={} grid={} resolved={} (-1=missing, 0 limit=strict, auto upper bound before alpha test)",
+                     cfg.autoNativeGrassLimit ? "auto" : cfg.nativeGrassLimit > 0.f ? "manual" : "strict",
+                     live.start, live.range, live.enableFade, live.cellRadius, gridLength, cfg.nativeGrassLimit);
+    }
+}
+
 // Grass follows its own schedule, so it needs its own mask.
 void UpdateGrassHandoff(RE::TESWorldSpace* world) {
-    if (!runtime.settings.objectHandoff || runtime.settings.nativeGrassLimit > 0.f) {
+    if (!runtime.settings.UsesGrassHandoff()) {
         runtime.grassHandoff.Reset();
         return;
     }
-    static auto* fades = FindNativeSetting("bEnableGrassFade:Grass");
-    static auto* fadeTime = FindNativeSetting("fGrassFadeInTime:Grass");
-    const double fadeIn = fades && !fades->GetBool() ? 0. : fadeTime ? std::clamp<double>(fadeTime->GetFloat(), 0., 3.) : 0.;
     auto& mask = runtime.grassCells;
     const auto objectMask = mask;
     mask.Reset(world->GetFormID());
@@ -1537,7 +1565,7 @@ void UpdateGrassHandoff(RE::TESWorldSpace* world) {
     mask.loadedHalfExtentUnits = objectMask.loadedHalfExtentUnits;
     runtime.grassHandoff.fadeOutSeconds = 1.;
     runtime.grassHandoff.Update(std::chrono::duration<double>(FrameHitch::Clock::now().time_since_epoch()).count(),
-                                runtime.attachedCells, fadeIn, mask);
+                                runtime.attachedCells, runtime.nativeGrass.FadeInSeconds(), mask);
     if (runtime.settings.walkTrace)
         for (const auto& e : runtime.grassHandoff.Events())
             spdlog::info("[GrassHandoff] frame={} cell=({},{}) objects={:.2f}s grass={:.2f}s after the cell attached",
@@ -1727,6 +1755,7 @@ void AcquireDevice() {
     }
     runtime.haveDevice = false;
     runtime.context = context;
+    runtime.grassBuffer = {};
     runtime.perf.SetDevice(nullptr);
     runtime.device.Reset();
     runtime.pass = {};
@@ -2434,7 +2463,7 @@ void PrepareFrame() {
     Progress(Phase::Transition);
     // Limit DXGI queries to entry, exit and occasional checks indoors.
     const bool checkBudget = entering || (runtime.interiorReturn && (id || runtime.frameNumber % 120 == 0));
-    const bool discard = inactive || !runtime.settings.enabled || (checkBudget && !runtime.perf.CanKeepExterior());
+    const bool discard = inactive || !runtime.settings.enabled || (checkBudget && !runtime.perf.CanKeepExterior(id != 0));
     const bool gridOnly = id && runtime.worldId == id && runtime.gridWorldId != gridId && !seasonChanged;
     if (runtime.haveDevice && (gridOnly || (!keepWarm && runtime.worldId != id) || (runtime.interiorReturn && discard) ||
                                (seasonChanged && runtime.worldId == id))) {
@@ -2583,6 +2612,8 @@ void PrepareFrame() {
                      session.state.handoffMode, session.state.nativeDetailBoost, batches,
                      session.state.sources, session.state.AdaptiveErrorPx());
     session.nativeDetail.Apply(session.state.nativeDetailBoost, FindNativeSetting);
+    if (inExterior && !runtime.child)
+        UpdateNativeGrass(grid ? grid->length : 0u);
     // Dispatch follows native traversal. Rebuild the pinned handoff geometry only
     // when the mode, active cells, grid size or center, or 60-frame async-3D refresh requires it.
     if (!runtime.exteriorFrame || Transitioning()) {
@@ -3847,9 +3878,9 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
     // Native reflection draws are never suppressed by the comparison.
     f.activeCells = reflection ? &runtime.realCells : &runtime.cells;
     f.grassActiveCells = &runtime.grassCells;
-    f.grassLeaving = runtime.grassHandoff.Leaving();
     if (runtime.photoMode.state.handoffMode) f.settings.smoothCellHandoff = false;
-    if (runtime.photoMode.state.nativeDetailBoost) f.settings.nativeGrassLimit = 0.f;
+    if (runtime.photoMode.state.nativeDetailBoost || runtime.photoMode.state.handoffMode)
+        f.settings.nativeGrassLimit = 0.f;
     f.worldspaceFormId = runtime.worldId.value_or(0);
     f.parentLod = runtime.child != nullptr;
     f.isWaterReflectionPass = reflection;
@@ -4081,6 +4112,9 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
     if (Transitioning()) return;
     if (!reflection && !runtime.photoMode.state.handoffMode && cellsDirty.exchange(false))
         UpdateCells(world);
+    // UpdateCells can reallocate the leaving list. Borrow only the final span.
+    if (!f.parentLod && !runtime.photoMode.state.handoffMode)
+        f.grassLeaving = runtime.grassHandoff.Leaving();
     f.hiddenFormIds = (reflection || !runtime.handoffSuppressActive.load(std::memory_order_relaxed))
                           ? std::span<const std::uint32_t>(runtime.liveNativeFormIds)
                           : std::span<const std::uint32_t>(runtime.handoffLiveNativeFormIds);
@@ -4204,6 +4238,11 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
         runtime.backend->OnRenderWaterReflection(f);
         UpdateReflectionFilterGate(runtime.backend->LastReflectionSucceeded());
     } else {
+        if (!runtime.grassBuffer.Bind(f)) {
+            f.settings.nativeGrassLimit = 0.f;
+            static bool warned{};
+            if (!std::exchange(warned, true)) spdlog::warn("[NativeGrassLimit] Cannot create fade buffer, using strict exclusion");
+        }
         if (runtime.privateFrame) {
             // Never arm copy diagnostics, ribbon probes, water repair or fog
             // history from an offscreen draw, even when feedback is now ready.

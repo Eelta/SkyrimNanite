@@ -1,6 +1,7 @@
 // Dedicated light-space culling. Share the main candidate and argument
 // buffers before their first use. One instance per thread, no camera cull.
 #define DISTANT_SUN_CASTER
+#define MATERIAL_MISSING_DIFFUSE 1024u // SceneBuilder.h, runtime only
 #include "NaniteCommon.hlsli"
 #include "NaniteDiffuse.hlsli"
 
@@ -137,6 +138,9 @@ CasterVertex VSSun(uint id : SV_VertexID, uint instance : SV_InstanceID)
     const NaniteInstance inst = SunInstances[caster.x];
     const NaniteMaterial mat = SunMaterials[inst.materialBase + min(ClusterMaterial(c), max(inst.materialCount, 1u) - 1u)];
     if (MaterialFlags(mat) & MATERIAL_FLAG_ALPHA_BLEND) return o;
+    // Degenerate padding also skips missing cards with a zero alpha threshold.
+    if (!MaterialDiffuseSlice(mat) && (MaterialFlags(mat) & MATERIAL_MISSING_DIFFUSE) &&
+        (MaterialFlags(mat) & (MATERIAL_FLAG_ALPHA_TEST | MATERIAL_FLAG_FOLIAGE))) return o;
     o.pos = float4(SunClip(TransformPoint(inst, v.pos)), 1.0f);
     if (MaterialFlags(mat) & MATERIAL_FLAG_ALPHA_TEST)
     {

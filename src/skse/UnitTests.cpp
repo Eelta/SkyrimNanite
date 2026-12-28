@@ -8,6 +8,7 @@
 #include "FrameBenchmark.h"
 #include "FrameHitch.h"
 #include "GrassHandoff.h"
+#include "SkyrimHookLayer.h"
 #include "ObjectHandoff.h"
 #include "SeasonTracker.h"
 #include "SessionDiagnostics.h"
@@ -21,7 +22,12 @@
 #include "D3D11StateGuard.h"
 #include "RuntimeBackend.h"
 #include "NaniteRuntimeBackend.h"
+#include "pipeline/BinaryFile.h"
+#include "pipeline/LandscapeMaterials.h"
 #include "pipeline/WorldCooker.h"
+#include "viewer/ExclusionRules.h"
+#include "world/EnableParents.h"
+#include "world/FxCatalog.h"
 #include "world/WorldCacheFormat.h"
 #include <bit>
 #include "PhotoControls.h"
@@ -34,6 +40,8 @@
 #include <d3dcompiler.h>
 #include <format>
 #include <fstream>
+#include <spdlog/sinks/ringbuffer_sink.h>
+#include <spdlog/spdlog.h>
 
 using namespace snan::skse;
 using Microsoft::WRL::ComPtr;
@@ -592,6 +600,192 @@ TEST_CASE("The season follows the save until the calendar is checked", "[seasons
     CHECK(t.Current(october) == SeasonTracker::None);
     CHECK(SeasonTracker::Folder(SeasonTracker::Autumn) == "aut");
     CHECK(SeasonTracker::Folder(9).empty());
+}
+
+TEST_CASE("Native grass auto follows live shader distances independently of cell fade", "[native-grass]") {
+    Config cfg;
+    REQUIRE(cfg.autoNativeGrassLimit);
+    NativeGrassSettings live{6144.f, 7000.f, 0, 2, 1.8f}; // LoreRim Ultra, before plugin overrides
+    const auto resolve = [&](unsigned length = 5) {
+        cfg.ResolveNativeGrass(live, length);
+        return cfg.nativeGrassLimit;
+    };
+    CHECK(resolve() == 13144.f);
+    CHECK(cfg.nativeGrassFadeRange == 7000.f);
+    CHECK(cfg.UsesGrassHandoff());
+    CHECK(live.FadeInSeconds() == 0.);
+    live.enableFade = 1;
+    CHECK(resolve() == 13144.f);
+    CHECK(live.FadeInSeconds() == double(1.8f));
+    live = {7000.f, 1000.f, 1, 2, 1.8f}; // stock AE defaults
+    CHECK(resolve() == 8000.f);
+    live = {6144.f, 14128.f, 0, 2}; // Grass Cache Helper NG 1.0.1, uGrids=5
+    CHECK(resolve() == 20272.f);
+    CHECK(cfg.nativeGrassFadeRange == 14128.f);
+    live = {7000.f, 7000.f, 0, 2}; // NGIO overwrites both live values
+    CHECK(resolve() == 14000.f);
+    const auto preset = cfg.BenchmarkPreset();
+    live = {12000.f, 2000.f, 0, 5};
+    CHECK(resolve() == 14000.f);
+    CHECK(cfg.BenchmarkPreset() != preset);
+    live.range = 0.f;
+    CHECK(resolve() == 12000.f);
+    live.start = 18000.f;
+    CHECK(resolve() == 0.f); // full 5x5 grid, even from a corner of the player cell
+    CHECK(resolve(7) == 18000.f);
+    cfg.grassMaxDistance = 47000.f;
+    live = {45000.f, 1000.f, 0, 2};
+    CHECK(resolve() == 0.f);
+    CHECK(cfg.nativeGrassFadeRange == 0.f);
+    CHECK(cfg.UsesGrassHandoff());
+    cfg.objectHandoff = false;
+    CHECK_FALSE(cfg.UsesGrassHandoff());
+    live = {7000.f, 40000.f};
+    CHECK(resolve() == 0.f);
+    live = {};
+    CHECK(resolve() == 0.f);
+    for (const float bad : {-1.f, std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()}) {
+        live = {bad, 1000.f};
+        CHECK(resolve() == 0.f);
+        live = {7000.f, bad};
+        CHECK(resolve() == 0.f);
+    }
+    live = {7000.f, 1000.f, 1, 2, 9.f};
+    CHECK(resolve(0) == 0.f);
+    CHECK(live.FadeInSeconds() == 3.);
+    CHECK(resolve() == 8000.f); // a later valid update recovers
+}
+
+TEST_CASE("WARP grass culling preserves the gap fill through the entire cell handoff", "[native-grass][grass-handoff]") {
+    using namespace snan::viewer;
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    REQUIRE(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION,
+                                        &device, nullptr, &context)));
+    D3D11PassContext pass;
+    REQUIRE(SUCCEEDED(pass.Initialize(device.Get(), context.Get())));
+    SkyrimFrameSnapshot frame;
+    frame.device = device.Get();
+    frame.context = context.Get();
+    frame.settings.enableDistantGrass = true;
+    NativeGrassBuffer native;
+    const NativeGrassSettings live{6144.f, 7000.f, 0, 2};
+    frame.settings.ResolveNativeGrass(live, 5);
+
+    ComPtr<ID3DBlob> code, errors;
+    const auto shader = std::filesystem::path(PROJECT_ROOT) / "src/viewer/Shaders/NaniteGrass.hlsl";
+    const auto hr = D3DCompileFromFile(shader.c_str(), nullptr, D3D_COMPILE_STANDARD_FILE_INCLUDE, "CSGrassCull",
+                                       "cs_5_0", D3DCOMPILE_WARNINGS_ARE_ERRORS, 0, &code, &errors);
+    INFO((errors ? static_cast<const char*>(errors->GetBufferPointer()) : ""));
+    REQUIRE(SUCCEEDED(hr));
+    ComPtr<ID3D11ComputeShader> cull;
+    REQUIRE(SUCCEEDED(device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &cull)));
+    const auto buffer = [&](D3D11_BUFFER_DESC desc, const void* data = nullptr) {
+        ComPtr<ID3D11Buffer> b;
+        const D3D11_SUBRESOURCE_DATA src{data};
+        REQUIRE(SUCCEEDED(device->CreateBuffer(&desc, data ? &src : nullptr, &b)));
+        return b;
+    };
+    const auto input = [&](UINT slot, const auto& rows) {
+        auto b = buffer({sizeof(rows), D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0,
+                         D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, sizeof(rows[0])}, rows.data());
+        ComPtr<ID3D11ShaderResourceView> srv;
+        REQUIRE(SUCCEEDED(device->CreateShaderResourceView(b.Get(), nullptr, &srv)));
+        context->CSSetShaderResources(slot, 1, srv.GetAddressOf());
+    };
+    GrassFrameStats stats;
+    auto counters = buffer({sizeof(stats.raw), D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0,
+                            D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS});
+    auto readback = buffer({sizeof(stats.raw), D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ});
+    D3D11_UNORDERED_ACCESS_VIEW_DESC view{};
+    view.Format = DXGI_FORMAT_R32_TYPELESS;
+    view.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+    view.Buffer.NumElements = kGrassStatCount;
+    view.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
+    ComPtr<ID3D11UnorderedAccessView> uav;
+    REQUIRE(SUCCEEDED(device->CreateUnorderedAccessView(counters.Get(), &view, &uav)));
+
+    // At 10800 only the high-threshold material has disappeared. At 9696
+    // the clump clears the margin only when the camera rises. Zero chunks
+    // exercises the production visibility counters without emitting draws.
+    const std::array<snan::SgrsGrassInstance, 4> roots{{
+        {{8000, 0, 0}, 0}, {{9696, 0, 0}, 0}, {{10800, 0, 0}, 0}, {{10800, 0, 0}, 1}}};
+    std::array<GrassMeshGpu, 2> meshes{};
+    meshes[0].alphaThreshold = .5f;
+    meshes[1].alphaThreshold = .125f;
+    meshes[0].boundingRadius = meshes[1].boundingRadius = 32.f;
+    const auto cell = static_cast<unsigned>(ActiveCellMask::BitIndex(2, 0));
+    const std::array<std::array<unsigned, 4>, 1> groups{{{0, 4, cell, 0}}};
+    GrassHandoff tracker;
+    tracker.fadeOutSeconds = 1.;
+    const std::array cells{GrassHandoff::Cell{2, 0, true, 1}};
+    const auto visible = [&](double now, float height = 0.f, float projection = 1.f, bool reverse = false) {
+        ActiveCellMask mask;
+        tracker.Update(now, cells, live.FadeInSeconds(), mask);
+        D3D11StateGuard guard(pass);
+        REQUIRE(guard);
+        REQUIRE(native.Bind(frame));
+        NaniteFrameConstants camera{};
+        camera.cameraPos.z = height;
+        camera.viewProj._11 = projection;
+        camera.viewProj._22 = camera.viewProj._33 = camera.viewProj._44 = 1.f;
+        camera.viewProj._43 = -height;
+        if (reverse) {
+            camera.reverseZ = 1;
+            camera.viewProj._33 = -1.f;
+            camera.viewProj._43 = 1.f + height;
+        }
+        GrassConstants grass{};
+        grass.maxDistance = 36000.f;
+        grass.meshCount = 2;
+        grass.workgroupCount = 1;
+        // Simulate a split from the object mask. GrassCB.nativeLimit is zero.
+        for (const auto& c : tracker.Leaving()) grass.leaving[grass.leavingCount++] = c.cell << 16 | UINT(c.keep * 65535.f);
+        auto b0 = buffer({sizeof(camera), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER}, &camera);
+        auto b3 = buffer({sizeof(grass), D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER}, &grass);
+        context->CSSetConstantBuffers(0, 1, b0.GetAddressOf());
+        context->CSSetConstantBuffers(3, 1, b3.GetAddressOf());
+        input(0, roots);
+        input(1, meshes);
+        input(2, groups);
+        input(7, mask.cellVisibleBitmask);
+        const UINT zero[4]{};
+        context->ClearUnorderedAccessViewUint(uav.Get(), zero);
+        context->CSSetUnorderedAccessViews(1, 1, uav.GetAddressOf(), nullptr);
+        context->CSSetShader(cull.Get(), nullptr, 0);
+        context->Dispatch(1, 1, 1);
+        context->CopyResource(readback.Get(), counters.Get());
+        D3D11_MAPPED_SUBRESOURCE map{};
+        REQUIRE(SUCCEEDED(context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &map)));
+        std::memcpy(stats.raw.data(), map.pData, sizeof(stats.raw));
+        context->Unmap(readback.Get(), 0);
+        REQUIRE(stats.Tested() == roots.size());
+        CHECK(stats.Visible() + stats.ActiveCellCulled() == roots.size());
+        return stats.Visible();
+    };
+    CHECK(visible(0.) == 4);
+    CHECK(visible(.2) == 4);
+    CHECK(visible(1.1999) == 1); // last frame of the fade
+    CHECK(visible(1.3) == 1);    // loaded mask now owns the cell
+    CHECK(visible(1.4, 2400.f) == 2);
+    CHECK(visible(1.45, 2400.f, 1.f, true) == 2);
+    CHECK(visible(1.5, 0.f, .75f) == 0); // still inside native projected distance
+    frame.parentLod = true;
+    CHECK(visible(1.6) == 0);
+    frame.parentLod = false;
+    frame.settings.ResolveNativeGrass({6144.f, 14128.f, 0, 2}, 5);
+    CHECK(visible(1.62) == 0); // extending the live fade pushes both cutoffs back
+    meshes[0].alphaThreshold = .75f;
+    CHECK(visible(1.64) == 1);
+    frame.settings.ResolveNativeGrass({7000.f, 1000.f, 1, 2}, 5);
+    CHECK(visible(1.7) == 4);
+    meshes[1].alphaThreshold = 0.f;
+    CHECK(visible(1.75) == 3); // a zero alpha reference never discards
+    frame.settings.ResolveNativeGrass({45000.f, 1000.f, 0, 2}, 5);
+    CHECK(visible(1.8) == 0);
+    frame.settings.autoNativeGrassLimit = false;
+    frame.settings.nativeGrassLimit = 512.f;
+    CHECK(visible(1.9) == 4); // explicit distances below the viewer's 1024 minimum
 }
 
 TEST_CASE("Our grass stays until the game has placed its own", "[grass-handoff]") {
@@ -2179,6 +2373,50 @@ TEST_CASE("Live inspection modes, split limits and the disabled fast path", "[in
     }
 }
 
+TEST_CASE("Native grass accepts auto, strict and measured cutoffs in either INI", "[config][native-grass]") {
+    namespace fs = std::filesystem;
+    const auto ini = fs::current_path() / ("grass-limit-" + std::to_string(GetCurrentProcessId()) + ".ini");
+    const auto custom = CustomIni(ini);
+    struct Cleanup {
+        fs::path ini, custom;
+        ~Cleanup() { std::error_code ec; fs::remove(ini, ec); fs::remove(custom, ec); }
+    } cleanup{ini, custom};
+    const auto read = [&](std::string_view value, std::string_view overrideValue = {}) {
+        std::ofstream(ini) << "[SkyrimNanite]\n" << value;
+        if (overrideValue.empty()) fs::remove(custom);
+        else std::ofstream(custom) << "[SkyrimNanite]\nNativeGrassLimit=" << overrideValue;
+        auto cfg = Config::Load(ini);
+        REQUIRE(cfg);
+        cfg->ResolveNativeGrass({6144.f, 7000.f, 0, 2}, 5);
+        return *cfg;
+    };
+    const auto shipped = Config::Load(fs::path(PROJECT_ROOT) / "package/SKSE/Plugins/SkyrimNanite.ini");
+    REQUIRE(shipped);
+    CHECK(shipped->autoNativeGrassLimit);
+    CHECK_FALSE(shipped->softwareRaster);
+    for (const auto& cfg : {read(""), read("NativeGrassLimit=aUtO ; live"), read("NativeGrassLimit=0", "AUTO"),
+                            read("NativeGrassLimit=14500", "auto")}) {
+        CHECK(cfg.autoNativeGrassLimit);
+        CHECK(cfg.nativeGrassLimit == 13144.f);
+        CHECK(cfg.UsesGrassHandoff());
+    }
+    for (const auto& cfg : {read("NativeGrassLimit=0"), read("NativeGrassLimit=auto", "0 ; strict"),
+                            read("NativeGrassLimit=14500", "0")}) {
+        CHECK_FALSE(cfg.autoNativeGrassLimit);
+        CHECK(cfg.nativeGrassLimit == 0.f);
+        CHECK(cfg.UsesGrassHandoff());
+    }
+    for (const auto& cfg : {read("NativeGrassLimit=13750.5"), read("NativeGrassLimit=auto", "13750.5")}) {
+        CHECK_FALSE(cfg.autoNativeGrassLimit);
+        CHECK(cfg.nativeGrassLimit == 13750.5f);
+        CHECK(cfg.nativeGrassFadeRange == 0.f);
+        CHECK_FALSE(cfg.UsesGrassHandoff());
+    }
+    CHECK(read("NativeGrassLimit=512").nativeGrassLimit == 512.f);
+    for (const auto bad : {"-1", "inf", "nan", "36000", "14000x", "automatic", "1e99"})
+        CHECK(read("NativeGrassLimit=auto", bad).nativeGrassLimit == 0.f);
+}
+
 TEST_CASE("INI overrides, defaults and invalid numeric settings") {
     const auto path = std::filesystem::current_path() / ("skse-unit-" + std::to_string(GetCurrentProcessId()) + ".ini");
     struct Cleanup {
@@ -2567,6 +2805,338 @@ TEST_CASE("Hotkeys are read as they are written") {
     CHECK(Hotkey::Parse("none") == Hotkey{});
     for (const auto* wrong : {"", "Shift", "F25", "F0", "F1x", "Shift+Q+W", "Escape"}) CHECK_FALSE(Hotkey::Parse(wrong));
     for (const auto* text : {"Shift+F10", "Ctrl+Shift+Alt+F24", "Home", "7", "none"}) CHECK(Hotkey::Parse(text)->Text() == text);
+}
+
+namespace {
+struct ExclusionFolder {
+    std::filesystem::path root = std::filesystem::current_path() / ("exclusions-" + std::to_string(GetCurrentProcessId()));
+    ExclusionFolder() { REQUIRE(std::filesystem::create_directory(root)); }
+    ~ExclusionFolder() { std::error_code ec; std::filesystem::remove_all(root, ec); }
+
+    // A tiny SWLD/SMAN fixture exercises the same validations as a packaged
+    // world, with no game files or external texture dependencies.
+    void Save(const snan::world::ScannedWorldspace& scan, std::vector<snan::SnanAsset> assets) const {
+        using namespace snan;
+        REQUIRE(scan.meshes.size() == assets.size());
+        world::SaveSwldFile(root / "world.swld", scan);
+        REQUIRE(std::filesystem::create_directory(root / "meshes"));
+        pipeline::io::Writer writer(root / "world.sman");
+        writer.number(0x4e414d53u);
+        writer.number(1u);
+        writer.number(std::uint32_t(assets.size()));
+        std::uint64_t hash = 100;
+        for (auto& asset : assets) {
+            asset.sourceHash = hash++;
+            const auto file = std::format("meshes/{:016x}-rest.snan", asset.sourceHash);
+            REQUIRE(SaveSnanFile(root / file, asset));
+            writer.number(0u);
+            writer.number(asset.sourceHash);
+            writer.number(7ull);
+            writer.number(std::uint64_t(asset.packedTriangles.size()));
+            writer.number(std::uint64_t(std::filesystem::file_size(root / file)));
+            writer.number(std::uint32_t(asset.submeshes.size()));
+            writer.number(std::uint32_t(asset.clusters.size()));
+            writer.string(file);
+            writer.string("");
+            writer.number(1u);
+            writer.string("textures\\valid.dds");
+            writer.number(0u);
+        }
+        writer.finish();
+        pipeline::SnanTextureAtlas atlas;
+        atlas.sliceSize = 1;
+        atlas.paths = {"", "textures\\valid.dds"};
+        atlas.pixels.resize(8, 255);
+        atlas.Save(root / "diffuse.satl");
+    }
+
+    bool Load(snan::viewer::Scene& scene, const snan::viewer::RealTamrielLoadOptions& options, std::string& error) const {
+        return snan::viewer::BuildRealTamrielScene(root / "world.swld", root / "world.sman", root / "diffuse.satl",
+                                                   scene, nullptr, &error, options);
+    }
+};
+
+struct SceneLogs {
+    std::shared_ptr<spdlog::sinks::ringbuffer_sink_mt> sink = std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(128);
+    SceneLogs() { spdlog::default_logger()->sinks().push_back(sink); }
+    ~SceneLogs() { spdlog::default_logger()->sinks().pop_back(); }
+    auto Count(std::string_view part) const {
+        return std::ranges::count_if(sink->last_formatted(), [&](const auto& s) { return s.contains(part); });
+    }
+};
+}
+
+TEST_CASE("Exclusions combine repeated keys and lists without changing normal INI precedence", "[config][exclusions]") {
+    ExclusionFolder folder;
+    const auto ini = folder.root / "SkyrimNanite.ini";
+    std::ofstream(ini) << "[SkyrimNanite]\nEnabled=true\nExcludeNif=ignored.nif\n";
+    const auto initial = Config::Load(ini);
+    REQUIRE(initial);
+    CHECK_FALSE(initial->exclusions);
+    std::ofstream(CustomIni(ini)) <<
+        "[Exclusions]\n; ExcludeNif=ignored.nif\nExcludeNif=Meshes\\Landscape/Trees\\MyBadTree.NIF, BadBush; ; \n"
+        "excludenif=wrhouse??.nif; meshes/trees/*pine*.nif\n"
+        "ExcludeBaseFormID=0004620F, 0Xfe012ABC; 0; 0x; -1; 123456789; ca00tail\n"
+        "ExcludeRefFormID=0x00000d12; 123g; 0; 100000000\n"
+        "[SkyrimNanite]\nEnabled=false\n";
+    std::ofstream(folder.root / "SkyrimNanite_Exclude.ini") <<
+        "\xef\xbb\xbf[exclusions]\nExcludeNif=BADBUSH, Other Tree.nif\n"
+        "ExcludeBase=4620f\nExcludeRef=00000D12, ffffFFFF\nExcludeRef=ACE\n"
+        "[SkyrimNanite]\nEnabled=true\n";
+    const auto config = Config::Load(ini);
+    REQUIRE(config);
+    CHECK_FALSE(config->enabled);
+    REQUIRE(config->exclusions);
+    const auto& rules = *config->exclusions;
+    CHECK(rules.Size() == 10);
+    CHECK(rules.MatchesNif("meshes/landscape\\trees/mybadtree.nif"));
+    CHECK_FALSE(rules.MatchesNif("meshes/mod/mybadtree.nif"));
+    CHECK(rules.MatchesNif("meshes/mod/mybadbush02.nif"));
+    CHECK(rules.MatchesNif("MESHES\\Other Tree.NIF"));
+    CHECK(rules.MatchesNif("meshes/trees/snow/whitePine42.nif"));
+    CHECK_FALSE(rules.MatchesNif("meshes/trees/pine.nif.bak"));
+    CHECK(rules.MatchesNif("meshes\\architecture\\WRHOUSE12.NIF"));
+    CHECK_FALSE(rules.MatchesNif("meshes\\architecture\\wrhouse1.nif"));
+    CHECK_FALSE(rules.MatchesNif("ignored.nif"));
+    CHECK(rules.MatchesBase(0x4620f));
+    CHECK(rules.MatchesBase(0xfe012abcu));
+    CHECK_FALSE(rules.MatchesBase(0xabc));
+    CHECK_FALSE(rules.MatchesRef(0x4620f));
+    CHECK_FALSE(rules.MatchesBase(0xd12));
+    CHECK(rules.MatchesRef(0xd12));
+    CHECK(rules.MatchesRef(0xace));
+    CHECK(rules.MatchesRef(0xffffffffu));
+    CHECK_FALSE(rules.MatchesRef(0));
+    CHECK_FALSE(rules.MatchesBase(0));
+    CHECK_FALSE(rules.MatchesRef(0x123));
+}
+
+TEST_CASE("Exclusions filter placements, city houses and their FX without dropping shared geometry",
+          "[exclusions][city-house][fx]") {
+    using namespace snan;
+    using Rules = viewer::ExclusionRules;
+    ExclusionFolder folder;
+    world::ScannedWorldspace scan;
+    scan.worldspaceFormId = 60;
+    scan.meshes = {{"meshes\\architecture\\whiterun\\wrbuildings\\wrhouseexample01.nif"},
+                   {"meshes\\landscape\\fixture.nif"}, {"meshes\\other.nif"}};
+    scan.instances = {{0x901, 0x820, 0, 60}, {0x902, 0x821, 1, 60}, {0x903, 0x822, 2, 60}, {0x904, 0x823, 2, 60}};
+    world::WorldInstance child{0x910, 0x820, 0, 0x1a26f};
+    child.pos = {1800.f, 1400.f, -12.f};
+    scan.cityHouses = {{child, 0x901, 100}};
+    auto tower = viewer::GenerateProceduralAsset(viewer::ProceduralShape::Tower, 2u, 12u);
+    for (auto& mat : tower.materials) mat.diffusePath = "textures\\valid.dds";
+    auto land = tower;
+    land.materials[0].diffusePath = "textures\\missing.dds";
+    folder.Save(scan, {tower, land, tower});
+    const auto manifest = pipeline::LoadWorldCookManifest(folder.root / "world.sman");
+    pipeline::SaveLandscapeTextures(folder.root / "world.smtl",
+        {{0x821, 1, 101, 0, 2, "textures\\valid.dds", "textures\\valid_n.dds"}}, scan, manifest);
+    world::FxCatalog fx;
+    fx.worldspaceFormId = 60;
+    fx.materials.emplace_back();
+    fx.vertices.resize(3);
+    fx.indices = {0, 1, 2};
+    fx.submeshes.push_back({0, 0, 3, 0, 3});
+    fx.assets.push_back({0, std::uint32_t(world::DistantFxKind::Window), 0, 1});
+    for (const auto ref : {0x901u, 0x901u, 0x902u, 0x903u, 0x904u, 0x910u, 0x920u, 0u})
+        fx.instances.push_back({ref});
+    world::SaveFxCatalog(folder.root / "world.sfx", fx);
+    viewer::RealTamrielLoadOptions options;
+    options.runtimeWorldspace = 60;
+    viewer::Scene scene;
+    std::string error;
+    REQUIRE(folder.Load(scene, options, error));
+    REQUIRE(scene.instances.size() == 5);
+    REQUIRE(scene.fx);
+    CHECK(*scene.fx == fx);
+    CHECK((scene.assets[1].materials[0].flags & viewer::kMissingDiffuse) != 0);
+    CHECK((scene.assets[1].materials[2].flags & viewer::kMissingDiffuse) == 0);
+    auto rules = std::make_shared<Rules>();
+    rules->Add(Rules::Kind::Nif, "wrhouse*.nif, landscape/fixture");
+    rules->Add(Rules::Kind::Base, "822");
+    rules->Add(Rules::Kind::Ref, "920");
+    options.exclusions = rules;
+    for (bool disk : {false, true}) {
+        SceneLogs logs;
+        options.diskBackedGeometry = disk;
+        REQUIRE(folder.Load(scene, options, error));
+        REQUIRE(scene.instances.size() == 1);
+        CHECK(scene.instances.front().formId == 0x904);
+        CHECK(scene.assets.size() == 3);
+        CHECK(scene.requiredLandscapeNormals.size() == 1);
+        REQUIRE(scene.fx);
+        REQUIRE(scene.fx->instances.size() == 2);
+        CHECK(scene.fx->instances[0].formId == 0x904);
+        CHECK(scene.fx->instances[1].formId == 0);
+        CHECK(logs.Count("[Exclusions]") == 1);
+        CHECK(logs.Count("rules=4 placementsSkipped=4 distantFxSkipped=6") == 1);
+    }
+    // A skipped child need not pass the standalone source/material check.
+    scan.cityHouses.front().sourceHash ^= 1;
+    world::SaveSwldFile(folder.root / "world.swld", scan);
+    options.exclusions.reset();
+    REQUIRE_FALSE(folder.Load(scene, options, error));
+    CHECK(error.contains("Standalone house"));
+    rules = std::make_shared<Rules>();
+    rules->Add(Rules::Kind::Ref, "910,904");
+    options.exclusions = rules;
+    REQUIRE(folder.Load(scene, options, error));
+    REQUIRE(scene.instances.size() == 3);
+    CHECK(scene.instances.front().formId == 0x901);
+    CHECK(scene.instances.back().formId == 0x903);
+    REQUIRE(scene.fx);
+    CHECK(scene.fx->instances.size() == 6);
+}
+
+TEST_CASE("Even overlapping NIF, base and REFR exclusions preserve all six SPAR quest trees", "[exclusions][quest-tree]") {
+    using namespace snan;
+    using Rules = viewer::ExclusionRules;
+    ExclusionFolder folder;
+    world::ScannedWorldspace scan;
+    scan.worldspaceFormId = 60;
+    scan.loadOrderHash = 123;
+    scan.meshes = {{"meshes\\winter.nif", world::FormType::Tree}, {"meshes\\summer.nif", world::FormType::Tree},
+                   {"meshes\\little.nif", world::FormType::Tree}};
+    scan.instances = {{0x901, 0x822, 2, 60}};
+    scan.instances.front().type = world::FormType::Tree;
+    auto tree = viewer::GenerateProceduralAsset(viewer::ProceduralShape::PineTree, 2u, 12u);
+    tree.flags |= kAssetFlagFoliage;
+    tree.materials[1].flags |= kMaterialFlagAlphaTest;
+    for (auto& mat : tree.materials) mat.diffusePath = "textures\\valid.dds";
+    folder.Save(scan, {tree, tree, tree});
+    world::ParentCatalog parents;
+    parents.loadOrderHash = scan.loadOrderHash;
+    parents.worldspaceFormId = 60;
+    parents.questMeshCount = 3;
+    parents.owners = {{0, "skyrim.esm"}, {0xfe004000u, "the gildergreen grows.esp"}};
+    constexpr std::array<unsigned, 6> slots{0, 1, 2, 2, 1, 1};
+    constexpr std::array<float, 6> sizes{1, 1, 1, 1.3f, .62f, .82f};
+    for (std::uint32_t i = 0; i < slots.size(); ++i) {
+        const auto owner = i < 3 ? 0u : 0xfe004000u;
+        const auto marker = owner + 0x830 + i, slot = slots[i];
+        const auto hash = 100ull + slot;
+        parents.parents.push_back({marker, 0x3bu, std::uint32_t(i != 0)});
+        parents.questTrees.push_back({i, owner + 0x840 + i, 0x820u + slot, marker, slot, 0x1a26fu,
+            owner, 0u, 0, 0, {500.f, 120.f, -3.f}, .5f, sizes[i], 0, hash, world::QuestPathHash(scan.meshes[slot].path, hash)});
+    }
+    world::SaveParentCatalog(folder.root / "world.spar", parents);
+    auto rules = std::make_shared<Rules>();
+    rules->Add(Rules::Kind::Nif, "*.nif");
+    rules->Add(Rules::Kind::Base, "820,821,822");
+    rules->Add(Rules::Kind::Ref, "840,FE004845");
+    viewer::RealTamrielLoadOptions options;
+    options.runtimeWorldspace = 60;
+    options.exclusions = rules;
+    for (bool disk : {false, true}) {
+        options.diskBackedGeometry = disk;
+        viewer::Scene scene;
+        std::string error;
+        REQUIRE(folder.Load(scene, options, error));
+        REQUIRE(scene.instances.size() == 6);
+        CHECK(scene.worldExtent == 0.f);
+        for (std::size_t i = 0; i < scene.instances.size(); ++i) {
+            CHECK(scene.instances[i].questTree);
+            CHECK(scene.instances[i].condition == 33 + i);
+            CHECK(scene.instances[i].assetIndex == slots[i]);
+        }
+    }
+}
+
+TEST_CASE("Missing diffuse paths are logged once per mesh and texture, capped at 25", "[exclusions][atlas]") {
+    using namespace snan;
+    ExclusionFolder folder;
+    world::ScannedWorldspace scan;
+    scan.worldspaceFormId = 60;
+    scan.meshes = {{"meshes\\tree.nif"}};
+    scan.instances = {{0x901, 0x820, 0, 60}};
+    auto tree = viewer::GenerateProceduralAsset(viewer::ProceduralShape::PineTree, 2u, 12u);
+    tree.materials[0].diffusePath = "textures\\valid.dds";
+    tree.materials[1].diffusePath = "textures\\missing.dds";
+    tree.materials.push_back(tree.materials.back());
+    tree.materials.emplace_back();
+    for (unsigned i = 0; i < 30; ++i)
+        tree.materials.emplace_back().diffusePath = std::format("textures\\absent{}.dds", i);
+    folder.Save(scan, {tree});
+    viewer::RealTamrielLoadOptions options;
+    options.runtimeWorldspace = 60;
+    viewer::Scene scene;
+    std::string error;
+    SceneLogs logs;
+    REQUIRE(folder.Load(scene, options, error));
+    CHECK(logs.Count("[MissingDiffuse] mesh=") == 25);
+    CHECK(logs.Count("mesh='meshes\\tree.nif' diffuse='textures\\missing.dds'") == 1);
+    CHECK(logs.Count("diffuse='<empty>'") == 1);
+    CHECK(logs.Count("slice=0 materials=33 uniquePairsShown=25") == 1);
+    CHECK(logs.Count("rules=0 placementsSkipped=0 distantFxSkipped=0") == 1);
+    CHECK(scene.assets.front().materials[0].flags == tree.materials[0].flags);
+    CHECK(scene.assets.front().materials[1].flags == (tree.materials[1].flags | viewer::kMissingDiffuse));
+}
+
+TEST_CASE("Only failed slice-zero lookups hide cutouts or tint opaque surfaces", "[exclusions][atlas][gpu]") {
+    using namespace snan;
+    using namespace snan::viewer;
+    auto renderer = std::make_unique<D3D11NaniteRenderer>();
+    RendererConfig cfg;
+    cfg.width = cfg.height = 96;
+    cfg.chunkCapacity = cfg.candidateCapacity = cfg.survivorCapacity = 4096;
+    cfg.visibleTriangleCapacity = cfg.grassChunkCapacity = 65536;
+    std::string error;
+    REQUIRE(renderer->Initialize(cfg, &error));
+    Scene scene;
+    auto& rock = scene.assets.emplace_back(GenerateProceduralAsset(ProceduralShape::Rock, 1, 12));
+    REQUIRE(rock.materials.size() == 1);
+    for (auto& vertex : rock.vertices) vertex.colorRgba8 = 0xffffffffu;
+    auto& material = rock.materials.front();
+    material.alphaThreshold = 0.f; // Missing alpha must discard even when clip(alpha - threshold) would pass.
+    scene.instances.push_back({0, MakeInstanceTransform(0, 0, 0, 0, 1)});
+    Camera camera;
+    const auto& bounds = rock.boundingSphere;
+    camera.position = {bounds[0], bounds[1] - 2.5f * bounds[3], bounds[2]};
+    RenderSettings settings;
+    settings.enableHiZ = settings.enableBackfaceCone = false;
+    pipeline::SnanTextureAtlas atlas;
+    atlas.sliceSize = 1;
+    atlas.paths = {"", "textures\\white.dds"};
+    atlas.pixels.resize(8, 255);
+    const auto views = atlas.UploadToD3D11TextureArrays(renderer->Device());
+    const auto draw = [&](std::uint32_t flags, std::uint32_t slice, bool brown = false) {
+        material.flags = flags | kMaterialFlagDoubleSided;
+        material.baseColor[0] = brown ? .18f : 1.f;
+        material.baseColor[1] = brown ? .17f : 1.f;
+        material.baseColor[2] = brown ? .15f : 1.f;
+        scene.assetDiffuseSlices = {{slice}};
+        REQUIRE(UploadScene(*renderer, scene, &error));
+        // Reuse white in bank two to exercise logical slice 2048 (physical 0).
+        renderer->SetDiffuseAtlas(views[0].Get(), views[0].Get());
+        renderer->RenderFrame(camera, settings);
+        std::pair<std::vector<std::uint32_t>, std::vector<float>> frame;
+        REQUIRE(renderer->ReadbackColorRgba8(frame.first));
+        REQUIRE(renderer->ReadbackDepth(frame.second));
+        return frame;
+    };
+    const auto white = draw(0, 0);
+    REQUIRE(std::ranges::any_of(white.second, [](float z) { return z > 0.f; }));
+    const auto tinted = draw(kMissingDiffuse, 0);
+    CHECK(tinted.second == white.second);
+    CHECK(tinted.first != white.first);
+    CHECK(tinted.first == draw(0, 1, true).first);
+    constexpr std::array<std::uint32_t, 4> modes{0, kMaterialFlagAlphaTest, kMaterialFlagFoliage,
+                                                  kMaterialFlagAlphaTest | kMaterialFlagFoliage};
+    for (const auto flags : modes) {
+        CAPTURE(flags);
+        if (flags) {
+            const auto hidden = draw(flags | kMissingDiffuse, 0);
+            CHECK(std::ranges::all_of(hidden.second, [](float z) { return z == 0.f; }));
+        }
+        const auto valid = draw(flags, 1);
+        // The alpha bucket has a deliberate reverse-Z bias. Compare colour
+        // and depth within each bucket, including the first overflow slice.
+        REQUIRE(std::ranges::any_of(valid.second, [](float z) { return z > 0.f; }));
+        CHECK((valid == draw(flags, 0)));
+        CHECK((valid == draw(flags | kMissingDiffuse, 1)));
+        CHECK((valid == draw(flags | kMissingDiffuse, 2048)));
+    }
 }
 
 TEST_CASE("Unicode runtime caches reject broken diffuse data and skip old flight placements", "[atlas][birds]") {

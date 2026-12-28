@@ -1,4 +1,5 @@
 #include "NaniteRuntimeBackend.h"
+#include "CellWaterHeight.h"
 #include "autocook/AutoCook.h"
 #include "FrameHitch.h"
 #include "PhotoCapture.h"
@@ -688,6 +689,25 @@ std::optional<std::uint64_t> NaniteRuntimeBackend::VerifyCacheSources(
     return order;
 }
 
+std::vector<float> NaniteRuntimeBackend::ReadWaterHeights(std::uint32_t id, const pipeline::ProfileSources& sources,
+                                                          std::stop_token stop) const try {
+    const auto start = std::chrono::steady_clock::now();
+    const auto data = dataDir_.parent_path().parent_path().parent_path();
+    std::vector<std::filesystem::path> files;
+    files.reserve(sources.plugins.size());
+    for (const auto& plugin : sources.plugins)
+        files.push_back(data / std::filesystem::path(std::u8string(plugin.path.begin(), plugin.path.end())));
+    auto water = ReadCellWaterHeights(files, sources.full, sources.light, id, stop);
+    if (stop.stop_requested()) return {};
+    spdlog::info("[Water] {:08X} {} cells, {} with their own water height, others {}, {} of {} plugins skipped, {:.1f} ms", id,
+                 water.cells, water.own, water.standard, water.skipped, files.size(),
+                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+    return std::move(water.heights);
+} catch (const std::exception& e) {
+    spdlog::warn("[Water] {:08X} using the sea level only: {}", id, e.what());
+    return {};
+}
+
 void NaniteRuntimeBackend::ReleaseExterior() {
     resumedReady_ = false;
     hasHiddenFormIds_ = false;
@@ -707,6 +727,7 @@ void NaniteRuntimeBackend::ReleaseExterior() {
     renderer_.ClearGrass();
     renderer_.SetLandSurface({});
     renderer_.SetTerrain({});
+    renderer_.SetCellWater({});
     renderer_.ReleaseSceneBuffers();
 }
 
@@ -778,6 +799,7 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
         std::string error;
         bool ok = false;
         viewer::RealTamrielLoadOptions options;
+        options.exclusions = settings.exclusions;
         options.runtimeWorldspace = id;
         options.requireParentCoverage = true; // TrackEnableParents may be hot-reloaded after the scene is uploaded.
         options.diskBackedGeometry = settings.diskBackedStreaming && settings.geometryPoolMB > 0;
@@ -890,6 +912,8 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
                 spdlog::warn("Ignoring optional terrain {}: {}", autocook::Utf8(terrainFile.filename()), e.what());
             }
         }
+        // From the plugins that were just checked, so an existing cache needs no rebuild for it.
+        if (ok && loadedSources) dataset->waterHeights = ReadWaterHeights(id, *loadedSources, stop);
         const auto mountainFile = dir / "mountains.sthf";
         if (ok && !dataset->terrain.samples.empty() && std::filesystem::exists(mountainFile, exists)) {
             try {
@@ -1367,13 +1391,16 @@ void NaniteRuntimeBackend::UploadPendingDataset(const Config& settings) {
     renderer_.SetNormalAtlas(dataset->normalViews[0].Get(), dataset->normalViews[1].Get());
     renderer_.SetSurfaceLighting(dataset->lampView.Get(), dataset->maskViews[0].Get(), dataset->maskViews[1].Get());
     renderer_.SetLandSurface(std::move(dataset->land));
+    if (!renderer_.SetCellWater(dataset->waterHeights))
+        spdlog::warn("[Water] {:08X} using the sea level only: no texture", dataset->worldspaceFormId);
     renderer_.SetDiffuseAtlas(dataset->diffuseViews[0].Get(), dataset->diffuseViews[1].Get());
     if (!dataset->glowBlobs.empty()) {
         std::string glowErr;
         const auto glowStart = std::chrono::steady_clock::now();
         if (renderer_.UploadGlowAtlas(dataset->glowBlobs, &glowErr)) {
-            spdlog::info("[GlowAtlas] uploaded {} window glow maps ({} materials) in {:.1f} ms",
+            spdlog::info("[GlowAtlas] uploaded {} window glow maps ({} materials, {:.1f} MiB) in {:.1f} ms",
                          dataset->glowBlobs.size(), dataset->glowMappedMaterials,
+                         renderer_.MeasureVideoMemory().glow / 1048576.0,
                          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - glowStart).count());
         } else {
             spdlog::warn("[GlowAtlas] upload failed: {}", glowErr);
@@ -1424,9 +1451,7 @@ void NaniteRuntimeBackend::UploadPendingDataset(const Config& settings) {
     if (dataset->upload && dataset->upload->Matches(uploadedWorld_, season_, settings))
         upload_ = std::move(dataset->upload);
     const auto& s = renderer_.Summary();
-    spdlog::info("[WorkBuffers] MiB visibleTriangles={:.1f} candidates={:.1f} clusterScratch={:.1f} indexed={} windows={} capacity={}",
-                 s.visibleTriangleBytes / 1048576.0, s.candidateBytes / 1048576.0, s.clusterScratchBytes / 1048576.0,
-                 renderer_.IndexedObjects(), renderer_.CompactWorkBuffers() ? 2 : 1, renderer_.VisibleTriangleCapacity());
+    spdlog::info(DescribeWorkBuffers(renderer_));
     spdlog::info("Dataset {:08X} on GPU: {} instances, {} clusters, {} buckets, {:.1f} MB",
                  uploadedWorld_, s.instanceCount, s.clusterCount, s.bucketCount,
                  static_cast<double>(s.gpuBytes) / 1048576.0);
@@ -1446,6 +1471,31 @@ void NaniteRuntimeBackend::UploadPendingDataset(const Config& settings) {
     else
         spdlog::info("Geometry streaming OFF (GeometryPoolMB=0): {:.1f} MB static geometry VRAM",
                      static_cast<double>(s.geometryBytes) / 1048576.0);
+}
+
+viewer::VideoMemoryUse NaniteRuntimeBackend::MeasureVideoMemory() const {
+    auto use = renderer_.MeasureVideoMemory();
+    use.other += shadowBatcher_.GpuBytes();
+    return use;
+}
+
+std::string NaniteRuntimeBackend::DescribeWorkBuffers(const viewer::D3D11NaniteRenderer& renderer) {
+    const auto& s = renderer.Summary();
+    return std::format("[WorkBuffers] MiB visibleTriangles={:.1f} candidates={:.1f} clusterScratch={:.1f} indexed={} windows={} capacity={}",
+                       s.visibleTriangleBytes / 1048576.0, s.candidateBytes / 1048576.0, s.clusterScratchBytes / 1048576.0,
+                       renderer.IndexedObjects(), renderer.IndexWindowCount(), renderer.VisibleTriangleCapacity());
+}
+
+std::string NaniteRuntimeBackend::DescribeVideoMemory(const viewer::VideoMemoryUse& use,
+                                                      const viewer::VideoMemoryBudget& process) {
+    const auto mib = [](std::uint64_t bytes) { return bytes / 1048576.0; };
+    auto text = std::format("[VRAM] MiB geometry={:.1f} scene={:.1f} diffuse={:.1f} normals={:.1f} glow={:.1f} grass={:.1f} "
+                            "work={:.1f} targets={:.1f} other={:.1f} pluginTotal={:.1f}",
+                            mib(use.geometry), mib(use.scene), mib(use.diffuse), mib(use.normals), mib(use.glow), mib(use.grass),
+                            mib(use.work), mib(use.targets), mib(use.other), mib(use.Total()));
+    if (!process.budget) return text + " processUsage=unavailable";
+    return text + std::format(" processUsage={:.1f} budget={:.1f} ({:.0f}%)", mib(process.usage), mib(process.budget),
+                              100.0 * process.usage / process.budget);
 }
 
 bool NaniteRuntimeBackend::BeginDistantFrame(std::uint64_t frame, std::uint32_t world, const Config& settings,
@@ -1685,6 +1735,9 @@ void NaniteRuntimeBackend::Render(const SkyrimFrameSnapshot& frame, bool reflect
     const auto count = reflection ? ++reflectionPasses_ : ++mainPasses_;
     if (count == 1 || count == 600) // pass 600 = settled gameplay frame (pass 1 can be the fade-in)
         LogFrameDiagnostic(frame, params, reflection);
+    // Not at the upload: grass and targets are created by the first draw, and the game's own textures follow later.
+    if (!reflection && (count == 1 || count == 600))
+        spdlog::info(DescribeVideoMemory(MeasureVideoMemory(), renderer_.QueryVideoMemory()));
     const auto& t = renderer_.LatestTimings();
     const auto& st = renderer_.LatestStats();
     if (!reflection && params.smoothCellHandoff) {

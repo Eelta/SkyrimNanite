@@ -94,7 +94,7 @@ struct FxAsset {
 };
 
 struct FxInstance {
-    uint32_t formId{};
+    uint32_t formId{}; // Owning SWLD REFR. All FX for a hidden placement share this ID.
     uint32_t fxAssetIndex{};
     float pos[3]{};
     float rot[3]{};

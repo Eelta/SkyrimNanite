@@ -10,7 +10,7 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 import build_mo2_cache as cache
 
 
-NAME = "SkyrimNanite-0.2.5"
+NAME = "SkyrimNanite-0.2.6"
 ROOT = cache.ROOT
 TOOLS = ("SkyrimNaniteBuilder.exe", "snan_cook_world.exe", "snan_grass_lod.exe", "snan_add_season.exe")
 

@@ -46,6 +46,8 @@ cbuffer NaniteCompositeCB : register(b0)
     float4 ScreenSun;     // unit direction towards the sun, pixels per unit at view depth 1
     float4 PrivateDepth;  // private depth a and b, z = 1 with the sun map, w = sky light lost under full cover
     float4 ShadeSun[4];   // DistantSunCB, camera-relative
+    float4 CellWaterEye;  // world-space eye, depth tolerance w (zero disables)
+    float4 CellWaterDepth; // native depth is 1 + x + y / view depth
 };
 
 Texture2D<float4> DistantColor  : register(t0);
@@ -65,6 +67,7 @@ bool TestMask(uint2 q)
 Texture2D<float4> BeforeFog     : register(t5);
 #endif
 Texture2D<float>  PostZ         : register(t6);
+Texture2D<float>  CellWater     : register(t11); // world height of the native water, one texel per exterior cell
 
 float4 VSFullscreen(uint id : SV_VertexID) : SV_Position
 {
@@ -348,6 +351,21 @@ float PSDepthCopy(float4 svPos : SV_Position) : SV_Depth
     return PSComposite(svPos).depth;
 }
 
+// The sea has one height per worldspace, rivers and lakes one per cell.
+bool OnCellWater(float3 ray, float mainZ)
+{
+    bool onWater = false;
+    [branch] if (CellWaterEye.w > 0.0f && ray.z < 0.0f)
+    {
+        const float z = (mainZ - 1.0f) - CellWaterDepth.x;
+        const int2 cell = (int2)floor((CellWaterEye.xy + ray.xy * (CellWaterDepth.y / z)) / 4096.0f) + 128;
+        const bool known = all(cell >= 0) && all(cell <= 255);
+        const float height = CellWater.Load(int3(cell, 0)) - CellWaterEye.z;
+        onWater = known && height < 0.0f && abs(z - CellWaterDepth.y * ray.z / height) <= CellWaterEye.w;
+    }
+    return onWater;
+}
+
 // A pre-water snapshot can be clear where the main DSV already contains
 // water. A submerged rock must not replace that background just because it
 // passes the snapshot's own depth test. The main MRT records only winners,
@@ -380,6 +398,8 @@ float PSVisibleDepth(float4 svPos : SV_Position) : SV_Depth
                 const float2 ndc = (svPos.xy - ViewportOrigin) / ViewportSize * float2(2,-2) + float2(-1,1);
                 const float waterZ = dot(LodWaterDepth.xyz, float3(ndc, 1));
                 if (LodWaterDepth.w > 0 && abs(mainZ - waterZ) <= LodWaterDepth.w)
+                    discard;
+                if (OnCellWater(rel / projected.w, mainZ))
                     discard;
                 return candZ;
             }

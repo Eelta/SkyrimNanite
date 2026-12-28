@@ -1,40 +1,269 @@
-# Skyrim Nanite
+# SkyrimNanite — GPU-Driven Clustered Geometry & Runtime Distant World for Skyrim SE/AE
 
-GPU-driven clustered distant geometry and LOD renderer for Skyrim Special Edition (`1.5.97`) and Anniversary Edition (`1.6.1170`), built on Direct3D 11 and Shader Model 5.0.
+UE5 Nanite-inspired virtualized meshlet DAGs, continuous screen-space error LOD, 2-phase Hi-Z occlusion culling, and GPU-compacted `DrawInstancedIndirect` rendering built natively on **Direct3D 11 / Shader Model 5.0** for **Skyrim Special Edition (`1.5.97`)** and **Anniversary Edition (`1.6.1170`)**.
 
-Skyrim Nanite builds clustered meshlet DAGs and distant texture atlases straight from your installed mods on first launch, then renders distant trees, buildings, rocks, and grass with per-frame screen-space error selection and two-phase Hi-Z occlusion culling.
+## One-click mod
 
-- **Download:** [Nexus Mods](https://www.nexusmods.com/skyrimspecialedition/mods/204993)
-- **License:** [GNU General Public License v3](LICENSE). Third-party dependency notices are in [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md) and `docs/third_party/`.
+Version 0.2.6 fills gaps beyond Skyrim's grass fade, checks local water
+heights for elevated streams, reduces GPU memory use, and fixes plugin
+master detection (USSEP / `Skyrim.ccc` / implicit masters) plus lenient
+skipping of malformed worldspace records. You can exclude individual
+distant meshes, base forms or references in `SkyrimNanite_Custom.ini`.
+See the [INI examples](package/SKSE/Plugins/SkyrimNanite.ini).
+Existing 0.2.1–0.2.5 caches work with the same mods and build settings.
 
-## Components
+Install one zip with Mod Organizer 2 or Vortex and start the game. The
+first launch builds the distance from the installed mods in a small window,
+later launches go straight in. **Shift+Home** or **Ctrl+Shift+N** opens the settings.
+See the [one-click guide](docs/ONE_CLICK.md). The builder kit described
+below remains for controlled tests and command-line builds.
 
-- **`src/core/` (`SkyrimNaniteFormat`, `SkyrimNaniteCore`)**: NIF mesh loading, meshlet clustering and simplification DAG builder, quantized binary `.snan`, `.sgrs`, and shadow batch formats.
-- **`src/world/`**: Multi-plugin ESM, ESP, and ESL worldspace scanner, BSA v104 and v105 reader with loose-file VFS overlay, Base Object Swapper, grass cache, animation, emittance, and FX catalogs.
-- **`src/pipeline/` (`SkyrimNanitePipelineLib`, `snan_cook_world`, `snan_grass_lod`, `snan_add_season`, `SkyrimNaniteBuilder`)**: Multi-threaded incremental world cooker, GPU BC3 distant diffuse and normal atlas baker, seasonal variant builder, and the automatic first-launch builder UI.
-- **`src/viewer/` (`SkyrimNaniteViewerLib`, `SkyrimNaniteViewer`)**: Direct3D 11 SM5.0 compute DAG traversal, two-phase Reverse-Z Hi-Z occlusion culling, GPU triangle compaction, `DrawInstancedIndirect` rendering, opt-in hybrid compute micro-triangle software rasterizer and visibility buffer (with runtime-probed NVAPI 64-bit single-pass and pure SM5 fallback), distant shadows, ENB and Community Shaders (1.x and 2.x) lighting resolve, and standalone sandbox viewer.
-- **`src/skse/` (`SkyrimNanite.dll`)**: SKSE64 plugin for SE `1.5.97` and AE `1.6.1170` via CommonLibSSE-NG and Detours, per-pass vanilla `.bto` and `.btt` suppression, walled-city parent-world LOD with instant exterior handoff, live cell transition blending, and in-game ImGui overlay (`Shift+Home` panel, `Ctrl+Shift+F9` live toggle).
-- **`tests/`**: Catch2 unit and D3D11 GPU integration test suites.
+## License
 
-## Building from source
+[GNU General Public License, version 3](LICENSE). Every download comes with
+the matching source: `scripts/package_mod.py` writes a source archive next to
+the mod's zip. The libraries and their licenses are in the
+[third-party notices](docs/THIRD_PARTY.md).
 
-Requires Windows x64, Visual Studio 2022, CMake 3.24+, `VCPKG_ROOT` (`spdlog`, `simpleini`, `directxmath`, `directxtk`, `imgui`, `catch2`), and `TRP_DEPENDENCY_ROOT` (`CommonLibSSE-NG`, `detours`, `vcpkg_installed`).
+## Private preview 9 · continuity test 2f
+
+**Test 2f** keeps the player's cell native in the 1×1 photo comparison.
+It checks placement coverage before hiding an object and records the
+engine and comparison centers separately. The private kit also includes
+a Windows [thread sampler](docs/GRID_CONTINUITY.md#first-visit-waits).
+It runs outside the game. Normal play still uses Skyrim's 5×5 grid.
+
+**2e walk test** adds five optional changes for studying the active-grid boundary.
+A separate caster mask extends distant shadows one cell inward. Exterior
+lights can illuminate nearby distant surfaces, and opaque highlights can
+use the normal sheet's specular mask. Two draw windows reuse a smaller
+index buffer. Direct player samples make walking comparisons possible
+even with the renderer disabled. All five settings start off. See the
+[walk procedure](docs/GRID_CONTINUITY.md#test-2e) for controls and limitations.
+
+The [Whiterun tests](docs/GRID_CONTINUITY.md#whiterun-results) reproduced
+first-visit stalls with rendering enabled and disabled. Call stacks traced
+them to a lock inversion between TerrainHelper and HardwareTextureStreaming.
+They also occur [without SkyrimNanite](docs/GRID_CONTINUITY.md#whiterun-first-visit-stall-cause). The corrected
+comparison preserved the nearby pine and wall. Nighttime roofs still
+darkened when forced distant. A separate low-angle terrain shadow
+experiment reduced that difference at this site. It remains outside
+the default shader. Compact buffers saved about 192 MiB in replay.
+
+The current development kit adds an optional [grid continuity test](docs/GRID_CONTINUITY.md).
+It draws textured ground and static shadows outside the active grid, improves
+nearby materials and geometry, and blends color at cell crossings.
+The optional **Wide detail** checkbox adds a 25-cell-wide object detail area
+and predicts geometry requests during camera turns. Skyrim still loads its
+usual 5×5 cells. Test 2 ran in LoreRim AE without a reported overflow or
+fallback. The camera moved during the crossing, leaving visual continuity
+unverified. Test 2b cut terrain work and corrected grass shadow sampling.
+During a LoreRim walk, a visible tree boundary and hitches remained.
+Test 2c added nearby leaf normals and a slow-frame trace. Visible fades
+and pops remained in LoreRim. Test 2d lets individual trees and statics
+switch when their native scene nodes attach. The visual impact still
+needs a walking comparison. The live RC2 results
+below predate these changes and the [Solitude depth fix](docs/PREVIEW_9_RC2.md#development-fix-after-rc2).
+
+The test kit builds profile-specific distant objects, trees and optional grass
+for Tamriel and optionally Solstheim. Keep the kit and generated assets private. Read the
+[setup and rollback guide](package/START%20HERE.md) before enabling it on
+a copied MO2 profile. The builder supports incremental cache builds,
+an optional [profile audit](docs/INDEPENDENT_LOD.md) and a high-detail
+preset. See the [earlier preview report](docs/PREVIEW_2.md) for the
+previous setup and Nolvus results.
+The [RC2 test report](docs/PREVIEW_9_RC2.md) covers the earlier renderer,
+memory use, hardware tests and remaining gaps. The [RC1 report](docs/PREVIEW_9_RC1.md)
+explains the LoreRim CRDW repair and the original two-world test.
+The kit requires freshly generated profile data. It checks the source
+files and world manifests before upload and verifies enable-parent coverage
+for every MO2 build.
+
+**Under ENB**, build with **High detail for ENB** (`--preset high-detail`).
+It turns on `ENBShading` and `GroundShadows`: distant surfaces get a sun
+shadow and occlusion, distant objects shade the ground until the game's own
+shadows arrive, and objects blend over to the game's copies. A default
+build turns both on by itself under ENB. The optional `--ground-noise` switch evens out a dark
+distant ground texture, and is undone by deleting one file. See
+[settings](docs/PUBLIC_BETA_GUIDE.md#settings-to-know-about) and
+[pale roads](docs/PUBLIC_BETA_GUIDE.md#pale-roads-and-fields-far-away).
+
+The private [photo mode](docs/PHOTO_MODE.md) compares adaptive detail,
+full cached geometry and original DDS textures in the live main view, with
+interactive **Nanite Handoff Grid** (`1×1` through arbitrary loaded grids) and
+**Native active-grid detail boost** controls plus live `F8` shader hot-reload.
+
+**Rebuild the mod with this kit.** The Windows builder can include Solstheim
+in the same mod. The [command line](docs/MO2_CACHE.md#worldspaces) accepts
+additional exterior worlds. The runtime switches datasets when the player
+travels between supported worlds. This candidate adds distant fires,
+waterfalls, emittance, rigid animations and filtering for large references
+already drawn by the game. It also expands the city building selection.
+
+The AE 1.6.1170 build includes additional terrain-node guards for missing
+object LOD blocks. SE 1.5.97 has only the basic guards. If changing
+TexGen or DynDOLOD output, [check CRDW](docs/INDEPENDENT_LOD.md#profiles-using-cache-recursive-directory-walk-crdw)
+before testing. RC2 completed Tamriel → Solstheim → Tamriel on both
+LoreRim AE and [Nolvus SE](docs/PREVIEW_9_RC2.md#rc2-live-nolvus-check).
+Nolvus kept its generated plugins enabled. Independent SE operation,
+water reflections and performance on older GPUs still need testing.
+
+### Preview 9 performance
+
+RC1 took slightly longer per frame than DynDOLOD on average in four
+fixed LoreRim views. Two launch pairs per machine gave 14.84 vs 14.57 ms
+on the 4080 SUPER and 23.40 vs 22.83 ms on the 1070 Ti. Some 4080 samples
+overlapped local build and test activity. On the 1070 Ti, Windhelm
+left only 12 MiB of local GPU memory budget in one RC1 run.
+See the [results and limitations](docs/PREVIEW_9_RC2.md#rc1-paired-lorerim-runs).
+RC2 reduces diffuse texture storage, but its effect on frame times
+and peak live memory still needs paired testing.
+
+### Previous testing with Preview 8
+
+These results describe the previous build. The paired runs above
+use newer geometry and effects.
+- **Zero-dropout LOD suppression & interior returns:** Vanilla `.bto`/`.btt`
+  suppression runs exclusively at `SetupAndDrawPass` across normal, depth-prepass
+  (`0x00..0x0C`) and water-reflection passes, eliminating terrain LOD dropouts
+  and Dragonsreach keep holes while preserving `.btr` terrain. Single-pass
+  parallel verification resumes the warm exterior cache across interior visits
+  with `0` geometry re-upload (`~0.006 ms` activation) and `fallback=0`.
+- **Distant window glow and lighting changes** include runtime 512px linear
+  `GlowAtlas` window masks (with noise floor and PostZ depth propagation),
+  per-weather ENB exterior lighting & dark-sky IBL tuning, Reverse-Z slope-bias
+  smear removal, and 11×11-calibrated tree foliage, bark, glint, and snow
+  shading. `PreserveNativeDepthTies` is enabled in `--preset high-detail`.
+- **Geometry & handoff fixes:** Applies root NIF transforms, keeps Z-writing
+  decals native in handoff, and extends handoff suppression cleanly to
+  `skyCell`/persistent refs, controlled statics, activators, and doors.
+  Animated distant flames and some small ponds remain outside this preview.
+
+#### LoreRim AE fixed views at `f8a5f4b`
+
+Mean frame time saved by SkyrimNanite versus DynDOLOD in separate launches,
+in milliseconds. Negative values mean SkyrimNanite took longer.
+
+| GPU and internal resolution | Launch pairs | Whiterun | Solitude | Windhelm | Markarth |
+|---|---:|---:|---:|---:|---:|
+| GTX 1070 Ti, 1280×720 | 2 | +1.50 | +0.37 | +2.28 | +0.50 |
+| RTX 4080 SUPER, 5120×1440 | 1 | −0.64 | −2.67 | −1.57 | −0.85 |
+
+The 1070 Ti used FSR to 2560×1440 with TRP NR and frame generation off.
+Its second Markarth pair was 0.91 ms slower on average and 10.18 ms worse
+at p99. Windhelm reached 6,592 MiB of a 6,852 MiB local budget. On the
+4080 SUPER the second independent run stopped on a console automation
+error. The different resolutions, small sample sizes and lack of a matched
+visual assessment limit the conclusions. Neither row predicts RC1 performance.
+
+Both adapters completed traversal routes 501 and 601 with no logged fallback.
+The 1070 Ti also resumed the exterior 14 times without a geometry re-upload.
+The 4080 SUPER had no observed terrain dropouts on nine interior returns.
+
+The [startup handoff](docs/CAPTURE_RETENTION.md#compare-the-first-visible-image) is optional.
+Keep `PrewarmBeforeSuppression=false` outside controlled tests.
+Keep your current LOD setup for existing saves. Both shadow batching
+options remain experimental and disabled by default.
+See the [dependency notices](docs/THIRD_PARTY.md).
+
+For private validation, see [independent timings and traversal](docs/INDEPENDENT_BENCHMARK.md),
+[scoring against loaded objects](docs/LOADED_REFERENCE.md),
+[scene input controls](docs/IMAGE_STAGE_TRACE.md#separating-scene-inputs-from-the-replacement-draw),
+[native depth comparisons](docs/NATIVE_DEPTH_TIES.md) and
+[capture limits and retention](docs/CAPTURE_RETENTION.md).
+
+## Standalone Tamriel benchmark (RTX 4080 SUPER, 2560×1440, D3D11 SM5.0)
+
+These measurements describe a specific viewer workload. Live performance
+also depends on the active mod list, resolution, weather and other renderers.
+
+| Stage / Metric | Measured Result |
+|---|---:|
+| Multi-plugin `.esm`/`.esp`/`.esl` world scan (`Skyrim` + `Update` + 3 DLCs) | **772.9 ms** (244,294 placements · 2,837 unique NIFs) |
+| Cold full-Tamriel `.nif` → `.snan` DAG cook (from `Meshes0/1.bsa`) | **4.74 s** *(warm incremental cache: **212 ms**)* |
+| GPU-compressed BC3 (DXT5) distant diffuse atlas (`772` slices, `99.5%` materials) | **6.81 s bake · 85.8 MB GPU VRAM** |
+| Real Tamriel render (`179,483` placements · `138,733` clusters · `7.1M` unique tris) | **1.072 ms GPU** (1.064–1.083 ms) |
+| Indirect draw calls / frame | **8** *(4 draw buckets × 2 Hi-Z phases)* |
+| 2-phase Hi-Z cluster culling reduction | **73.0%** *(92.1% on dense ground view; `0.0000%` pop-in on instant 180° turns)* |
+| D3D11 Debug Layer warnings / errors | **0** |
+
+## Architecture Overview
+
+- **`src/core/` (`SkyrimNaniteFormat` + `SkyrimNaniteCore`)**:
+  - `.snan` binary & GPU-ready meshlet DAG format (32B zero-crack `float3` + octahedral normal/tangent vertices, 80B clusters with normal-cone backface bounds, 32B monotonic DAG groups & spatial BVH nodes).
+  - `DagBuilder`: hierarchical cluster DAG builder using `zeux/meshoptimizer` + `clusterlod.h` (border-locked attribute simplification + foliage border dilation).
+  - `NifLoader`: Skyrim SE `BSTriShape` / `BSLODTriShape` / `BSLightingShaderProperty` extractor via `ousnius/nifly` (supports disk and zero-copy in-memory BSA payloads).
+- **`src/world/` (`SkyrimNaniteWorldLib`)**:
+  - Multi-plugin `.esm`/`.esp`/`.esl` `WRLD`/`CELL`/`REFR` scanner with master FormID remapping, ESL light slots, zlib record decompression, override/deletion/disabled merging, and `.swld` binary world cache.
+  - Full BSA v104 (zlib via `miniz`) and v105 (LZ4 frame via `lz4`) archive extractor + loose-override `VirtualFileSystem`.
+- **`src/pipeline/` (`SkyrimNanitePipelineLib`)**:
+  - Multi-threaded incremental `WorldCooker` (`.swld` + VFS → content-hashed `.snan` cache + `.sman` manifest).
+  - `DistantTextureAtlas`: hardware D3D11 resampler + `cs_5_0` **BC3 (DXT5)** block compressor baking up to **4,096 slices** across two D3D11 `Texture2DArray` resources with full mip chains in one `.satl` file.
+- **`src/viewer/` (`SkyrimNaniteViewerLib` + `SkyrimNaniteViewer`)**:
+  - Full D3D11 SM5.0 Path 1 GPU-driven renderer (multi-pass compute DAG cut, 2-phase Hi-Z occlusion culling in Reverse-Z `D32_FLOAT` or Standard-Z, GPU triangle compaction, `DrawInstancedIndirect` vertex pulling, BC3 `Texture2DArray` sampling + alpha-test, external-device/external-target composite pass for live Skyrim).
+  - Interactive Win32 + ImGui sandbox viewer (`Lit`, `ClusterID`, `LodLevel`, `Normals`, `Overdraw`, `Wireframe`) and headless `--benchmark` CLI.
+- **`src/skse/` (`SkyrimNanite.dll`)**:
+  - Swapchain-free late-hook SKSE plugin (`SE 1.5.97` + `AE 1.6.1170` via `CommonLibSSE-NG` + `Detours`). Verify ENB, Community Shaders, ReShade and frame generation with each configuration.
+  - Conditional `.bto`/`.btt` draw-filter suppression in `SetupAndDrawPass` across normal, depth-prepass (`0x00..0x0C`), and water-reflection passes (preserving `.btr` terrain LOD and 3D World Map), `BSShaderAccumulator::FinishAccumulatingDispatch (0x2A)` main + planar water-reflection injection, `D3D11StateGuard`, live `ActiveCellMask` exclusion, runtime `GlowAtlas`, and `NaniteRuntimeBackend`.
+
+## Modded worlds and verification
+
+- [Cook and package an MO2 profile](docs/MO2_CACHE.md) for LoreRim or Nolvus.
+- [Distant normal maps and directional snow](docs/DISTANT_MATERIALS.md) covers the optional atlas, cache versions and viewer controls.
+- [Shadow submission benchmark](docs/CPU_BENCHMARK.md) separates CPU submission cost from the live frame budget and describes what to measure before replacing camera depth draws.
+- [Cross-GPU results and setup](docs/CROSS_GPU.md) covers the GTX 570, GTX 1070 Ti and RTX 4080 SUPER, including adapter selection on hybrid systems.
+- [LoreRim mist diagnostics](docs/LORERIM_RIBBONS.md) isolates colour, depth and named post-world draws. Probes are off by default.
+
+## Building from Source
+
+Requires Visual Studio 2022, CMake 3.24+, `VCPKG_ROOT` (`spdlog`, `simpleini`, `directxmath`, `directxtk`, `imgui`, `catch2`), and `TRP_DEPENDENCY_ROOT` (`CommonLibSSE-NG`, `detours`, `vcpkg_installed`).
 
 ```powershell
 # 1. Fetch third-party C++ libraries (meshoptimizer, nifly, lz4, miniz)
 .\scripts\fetch_deps.ps1
 
-# 2. Configure and build all tools, viewer, SKSE plugin, and tests
+# 2. Configure & build all tools, viewer, SKSE plugin, and tests
 cmake --preset default
 cmake --build --preset release
 
-# 3. Run unit and D3D11 GPU tests
+# 3. Run all tests. D3D11 suites default to WARP without the debug layer.
+# Set SNAN_TEST_D3D11_HW=1 only for real GPU tests.
 ctest --test-dir out/build/default -C Release --output-on-failure
 
-# 4. Package the installable mod archive
-python -B scripts\package_mod.py
+# 4. With Python 3.10+ and Tcl/Tk, build and test the private kit locally
+python -B scripts/test_build_mo2_cache.py
+python -B scripts/package_preview.py
+python -B scripts/test_preview.py
 ```
 
-## Runtime defaults
+## CLI Workflow (Offline Scan → Cook → Real Tamriel Flyover)
 
-Default settings ship in `package/SKSE/Plugins/SkyrimNanite.ini`. By default, `Worlds=auto` cooks `Tamriel`, `DLC2SolstheimWorld`, `DLC01FalmerValley`, and up to three large standalone modded exterior worlds (skipping missing DLC and walled cities), `AutoCookVisitedWorlds=true` adds other visited exterior worlds on the next launch, and the five walled cities (`WhiterunWorld`, `SolitudeWorld`, `WindhelmWorld`, `RiftenWorld`, `MarkarthWorld`) reuse Tamriel's resident cache automatically. Base Object Swapper 2.6 through 3.5+ deterministic rules are supported.
+```powershell
+# Scan worldspace placements from Skyrim Data directory
+out\build\default\Release\snan_scan_world.exe --data "<Skyrim>\Data" --world 0x0000003C --out tamriel.swld --verify-bsa
+
+# Cook unique NIFs to .snan DAGs & bake 2048-slice BC3 distant texture atlases
+out\build\default\Release\snan_cook_world.exe --swld tamriel.swld --data "<Skyrim>\Data" --out tamriel_cache --atlas-size 256 --max-atlas-slices 2048 --format bc3
+
+# Launch interactive real-Tamriel viewer or headless 1440p GPU benchmark
+out\build\default\Release\SkyrimNaniteViewer.exe --tamriel-swld tamriel.swld --tamriel-manifest tamriel_cache\tamriel.sman --tamriel-atlas tamriel_cache\tamriel_diffuse.satl
+```
+
+
+## Large mod lists and diffuse atlas coverage
+
+The cooker defaults to 2,048 slices, including the white fallback. For lists with
+more textures, use `--max-atlas-slices 4096`. The cooker prioritizes grass, then
+weights world textures by mesh placements and cluster count. Only successfully
+baked slices take space.
+
+Caches with 2,048 or fewer slices retain the original SATL v1 (RGBA8) or v2 (BC3)
+format. Larger caches use SATL v3. Deploy the matching plugin and complete shader
+directory, including `NaniteDiffuse.hlsli`, before using a v3 cache. Older plugins
+cannot read v3. Existing caches work with the updated renderer.
+
+The renderer maps logical diffuse slices 0–2,047 to pixel shader slot `t10` and
+2,048–4,095 to `t11`. Only logical slice 0 is reserved. Distant objects, grass
+and alpha-tested shadows share this mapping. Increasing the limit adds no draw
+buckets. See [the Nolvus atlas comparison](docs/ATLAS_VERIFICATION.md) for
+coverage, GPU memory and remaining gaps.

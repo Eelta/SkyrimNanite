@@ -1,4 +1,5 @@
 #include "NaniteRuntimeBackend.h"
+#include "CellWaterHeight.h"
 #include "PhotoControls.h"
 #include "ParentUpdates.h"
 #include "viewer/ReplayFrame.h"
@@ -706,6 +707,71 @@ TEST_CASE("Split views preserve the host lighting path and render lit reflection
     const auto fullLit = NaniteRuntimeBackend::MakeRenderParams(f, false);
     CHECK_FALSE(fullLit.inspectAtPresent);
     CHECK(fullLit.debugMode == snan::viewer::DebugMode::Lit);
+}
+
+TEST_CASE("A cached exterior leaves room for the interior and is not dropped on the way out", "[exterior-cache][vram]") {
+    constexpr std::uint64_t mib = 1ull << 20, gib = 1ull << 30;
+    static_assert(kExteriorCachePercent >= 85 && kExteriorCachePercent <= 88);
+    // Budgets of 8, 12 and 16 GiB cards while a game runs.
+    for (const std::uint64_t budget : {6858 * mib, 7291 * mib, 11 * gib, 15 * gib}) {
+        CAPTURE(budget);
+        CHECK(KeepCachedExterior(budget / 100 * 84, budget));
+        CHECK(KeepCachedExterior(budget / 100 * kExteriorCachePercent - 1, budget));
+        CHECK_FALSE(KeepCachedExterior(budget / 100 * kExteriorCachePercent, budget));
+        CHECK_FALSE(KeepCachedExterior(budget / 100 * 88, budget));
+        CHECK_FALSE(KeepCachedExterior(budget, budget));
+        CHECK_FALSE(KeepCachedExterior(2 * budget, budget));
+        // At least the 750 MiB that the second half of a big interior can still ask for.
+        CHECK(budget - budget / 100 * kExteriorCachePercent > 750 * mib);
+        // The exterior would be loaded into the same memory again.
+        CHECK(KeepCachedExterior(budget / 100 * 95, budget, true));
+        CHECK(KeepCachedExterior(budget - 1, budget, true));
+        CHECK_FALSE(KeepCachedExterior(budget, budget, true));
+    }
+    // Without a budget nothing says that there is room.
+    CHECK_FALSE(KeepCachedExterior(0, 0));
+    CHECK_FALSE(KeepCachedExterior(0, 0, true));
+    CHECK(KeepCachedExterior(0, 8 * gib));
+}
+
+TEST_CASE("The video memory line names every part, their sum and the share of the budget", "[vram]") {
+    constexpr std::uint64_t mib = 1ull << 20;
+    snan::viewer::VideoMemoryUse use;
+    use.geometry = 392 * mib;
+    use.scene = 90 * mib;
+    use.diffuse = 465 * mib;
+    use.normals = 295 * mib;
+    use.glow = 42 * mib + mib / 2;
+    use.grass = 20 * mib;
+    use.work = 288 * mib;
+    use.targets = 120 * mib;
+    use.other = 16 * mib;
+    CHECK(use.Total() == 1728 * mib + mib / 2);
+    CHECK(NaniteRuntimeBackend::DescribeVideoMemory(use, {5000 * mib, 8000 * mib}) ==
+          "[VRAM] MiB geometry=392.0 scene=90.0 diffuse=465.0 normals=295.0 glow=42.5 grass=20.0 work=288.0 targets=120.0 "
+          "other=16.0 pluginTotal=1728.5 processUsage=5000.0 budget=8000.0 (62%)");
+    CHECK(NaniteRuntimeBackend::DescribeVideoMemory({}, {}).ends_with("pluginTotal=0.0 processUsage=unavailable"));
+}
+
+TEST_CASE("The work buffer line reports the windows that are really used", "[gpu][vram]") {
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    UINT flags = 0;
+    REQUIRE(SUCCEEDED(snan::viewer::CreateStandaloneDevice(flags, &device, &context)));
+    for (const std::uint32_t windows : {1u, 4u, 8u}) {
+        CAPTURE(windows);
+        snan::viewer::RendererConfig cfg;
+        cfg.width = cfg.height = 64;
+        cfg.visibleTriangleCapacity = 8u << 20;
+        cfg.compactWorkBuffers = windows > 1;
+        if (windows > 1) cfg.compactIndexWindows = windows;
+        snan::viewer::D3D11NaniteRenderer renderer;
+        std::string error;
+        REQUIRE(renderer.InitializeExternal(device.Get(), context.Get(), cfg, fs::path(PROJECT_ROOT) / "src/viewer/Shaders", &error));
+        const auto line = NaniteRuntimeBackend::DescribeWorkBuffers(renderer);
+        CHECK(line.starts_with("[WorkBuffers] MiB visibleTriangles="));
+        CHECK(line.ends_with(std::format("indexed=true windows={} capacity=8388608", windows)));
+    }
 }
 
 TEST_CASE("Backend cache layout and snapshot conversion") {
@@ -1467,6 +1533,149 @@ TEST_CASE("Backend distinguishes intentional partial cooks from damaged runtime 
     CHECK(scene.instances.size() == 1);
 }
 
+namespace {
+// Just enough of the plugin format for the water heights.
+using Blob = std::vector<std::uint8_t>;
+template <class T> Blob Pod(T value) {
+    Blob bytes(sizeof(value));
+    std::memcpy(bytes.data(), &value, bytes.size());
+    return bytes;
+}
+Blob Text(std::string_view s) { return {s.begin(), s.end()}; }
+Blob Join(std::initializer_list<Blob> parts) {
+    Blob bytes;
+    for (const auto& part : parts) bytes.append_range(part);
+    return bytes;
+}
+Blob Sub(std::string_view type, const Blob& body) { return Join({Text(type), Pod(std::uint16_t(body.size())), body}); }
+// One stored block is a valid zlib stream.
+Blob Deflate(const Blob& raw) {
+    std::uint32_t a = 1, b = 0;
+    for (const auto v : raw) b = (b + (a = (a + v) % 65521)) % 65521;
+    Blob sum = Pod(b << 16 | a);
+    std::ranges::reverse(sum);
+    const auto n = std::uint16_t(raw.size());
+    return Join({{0x78, 0x01, 0x01}, Pod(n), Pod(std::uint16_t(~n)), raw, sum});
+}
+Blob Record(std::string_view type, std::uint32_t id, std::uint32_t flags, Blob data) {
+    if (flags & 0x40000u) data = Join({Pod(std::uint32_t(data.size())), Deflate(data)});
+    return Join({Text(type), Pod(std::uint32_t(data.size())), Pod(flags), Pod(id), Blob(8), data});
+}
+Blob Group(const Blob& label, std::uint32_t kind, const Blob& members) {
+    return Join({Text("GRUP"), Pod(std::uint32_t(24 + members.size())), label, Pod(kind), Blob(8), members});
+}
+Blob Header(const std::vector<std::string>& masters, std::uint32_t flags = 0) {
+    Blob body = Sub("HEDR", Blob(12));
+    for (const auto& m : masters) body = Join({body, Sub("MAST", Join({Text(m), {0}})), Sub("DATA", Blob(8))});
+    return Record("TES4", 0, flags, body);
+}
+Blob Cell(std::uint32_t id, int x, int y, std::optional<float> water = {}, std::uint32_t flags = 0) {
+    return Record("CELL", id, flags, Join({Sub("DATA", Blob(2)), Sub("XCLC", Join({Pod(x), Pod(y), Blob(4)})),
+                                         water ? Sub("XCLW", Pod(*water)) : Blob{}}));
+}
+// `loose` stands where the game keeps the persistent cell, before the blocks.
+Blob World(std::uint32_t id, const Blob& fields, const Blob& cells, const Blob& loose = {}, std::uint32_t flags = 0) {
+    return Group(Text("WRLD"), 0, Join({Record("WRLD", id, flags, fields),
+        Group(Pod(id), 1, Join({loose, Group(Pod(0u), 4, Group(Pod(0u), 5, cells))}))}));
+}
+Blob Heights(float land, float water) { return Sub("DNAM", Join({Pod(land), Pod(water)})); }
+void Save(const fs::path& path, const Blob& bytes) {
+    std::ofstream out(path, std::ios::binary);
+    REQUIRE(out.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size())).good());
+}
+} // namespace
+
+TEST_CASE("Cell water heights follow the load order and the worldspace defaults", "[water]") {
+    const auto root = fs::temp_directory_path() / ("snan-water-" + std::to_string(std::random_device{}()));
+    REQUIRE(fs::create_directory(root));
+    struct Cleanup {
+        fs::path root;
+        ~Cleanup() { std::error_code ec; fs::remove_all(root, ec); }
+    } cleanup{root};
+    const auto at = [](const CellWaterHeights& w, int x, int y) { return w.heights.at(snan::viewer::CellGridIndex(x, y)); };
+    constexpr float kSea = -14000.f, kNone = CellWaterHeights::kNone;
+
+    // Skyrim.esm writes "the default" as FLT_MAX and as 4294953216.
+    const auto references = Group(Pod(0x106u), 6, Blob(10, 0xff)); // never opened
+    Save(root / "Skyrim.esm", Join({Header({}, 1),
+        Group(Text("CELL"), 0, Group(Pod(0u), 2, Group(Pod(0u), 3, Cell(0x200, 6, -4, 55.f)))), // interiors
+        World(0x3c, Heights(-27000.f, kSea),
+              Join({Cell(0x106, 6, -4, -4700.f), references, Cell(0x107, 7, -4, FLT_MAX), Cell(0x108, 8, -4, 4294953216.f),
+                    Cell(0x109, 9, -4), Cell(0x10a, 10, -4, -2147483648.f), Cell(0x10b, 11, -4, -4500.f),
+                    Cell(0x10c, 12, -4, 77.f, 0x20), Cell(0x10d, 500, -4, 77.f)}),
+              Cell(0x100, 0, 0, 99.f, 0x400)),
+        World(0x99, {}, Cell(0x300, 6, -4, 123.f))}));
+    // An override without heights keeps the worldspace's own, but a cell is replaced as a whole.
+    Save(root / "Patch.esp", Join({Header({"Skyrim.esm"}), World(0x3c, Sub("EDID", {0}),
+        Join({Cell(0x106, 6, -4, -4650.f, 0x40000), Cell(0x10b, 11, -4), Cell(0x01000800, 13, -4, -4600.f)}))}));
+    // A small world on a light plugin whose land and water come from Tamriel, and one that keeps its own.
+    const auto parent = [](unsigned flags) { return Join({Sub("WNAM", Pod(0x3cu)), Sub("PNAM", Pod(std::uint16_t(flags)))}); };
+    Save(root / "Island.esl", Join({Header({"Skyrim.esm"}, 0x200), World(0x01000801, parent(1), Join({Cell(0x01000802, -1, 2), Cell(0x01000803, 0, 2, 40.f)})),
+                                    World(0x01000804, Join({parent(4), Heights(0.f, 12.f)}), Cell(0x01000805, 3, 3))}));
+    // Neither may change anything: the game does not load a plugin without its master.
+    Save(root / "Orphan.esp", Join({Header({"Gone.esm"}), World(0x3c, Heights(0.f, 1.f), Cell(0x106, 6, -4, 1.f))}));
+    auto broken = Join({Header({"Skyrim.esm"}), World(0x3c, {}, Cell(0x106, 6, -4, 2.f))});
+    broken.resize(broken.size() - 5);
+    Save(root / "Broken.esp", broken);
+
+    const std::vector<std::string> full{"skyrim.esm", "patch.esp", "orphan.esp", "broken.esp", "absent.esp"}, light{"island.esl"};
+    const std::vector<fs::path> files{root / "Skyrim.esm", root / "Patch.esp", root / "Island.esl",
+                                      root / "Orphan.esp", root / "Broken.esp", root / "absent.esp"};
+    const auto read = [&](std::uint32_t world, std::size_t count = 6) {
+        return ReadCellWaterHeights(std::span(files).first(count), full, light, world);
+    };
+    const auto vanilla = read(0x3c, 1);
+    REQUIRE(vanilla.heights.size() == 256u * 256u);
+    CHECK(vanilla.standard == kSea);
+    CHECK(vanilla.cells == 6);
+    CHECK(vanilla.own == 3);
+    CHECK(vanilla.skipped == 0);
+    CHECK(at(vanilla, 6, -4) == -4700.f);
+    CHECK(at(vanilla, 7, -4) == kSea);
+    CHECK(at(vanilla, 8, -4) == kSea);
+    CHECK(at(vanilla, 9, -4) == kSea);
+    CHECK(at(vanilla, 10, -4) == -2147483648.f);
+    CHECK(at(vanilla, 11, -4) == -4500.f);
+    for (const int x : {0, 12, 13}) CHECK(at(vanilla, x, x ? -4 : 0) == kNone); // persistent, deleted, not made yet
+
+    const auto patched = read(0x3c);
+    CHECK(patched.standard == kSea);
+    CHECK(patched.cells == 7);
+    CHECK(patched.skipped == 2);
+    CHECK(at(patched, 6, -4) == -4650.f);
+    CHECK(at(patched, 7, -4) == kSea);
+    CHECK(at(patched, 11, -4) == kSea);
+    CHECK(at(patched, 13, -4) == -4600.f);
+
+    const auto island = read(0xfe000801);
+    CHECK(island.cells == 2);
+    CHECK(at(island, -1, 2) == kSea);
+    CHECK(at(island, 0, 2) == 40.f);
+    CHECK(at(read(0xfe000804), 3, 3) == 12.f);
+    const auto noDefault = read(0x99);
+    CHECK(noDefault.standard == kNone);
+    CHECK(at(noDefault, 6, -4) == 123.f);
+    CHECK(read(0x1234).heights.empty());
+    std::stop_source stop;
+    stop.request_stop();
+    CHECK(ReadCellWaterHeights(files, full, light, 0x3c, stop.get_token()).heights.empty());
+}
+
+TEST_CASE("Whiterun's creek is far above Tamriel's sea in Skyrim.esm", "[water][corpus]") {
+    const fs::path file = L"D:/Lorerim/Stock Game/Data/Skyrim.esm";
+    std::error_code ec;
+    if (!fs::is_regular_file(file, ec)) SKIP("No Skyrim.esm");
+    const std::array files{file};
+    const std::array<std::string, 1> full{"skyrim.esm"};
+    const auto water = ReadCellWaterHeights(files, full, {}, 0x3c);
+    CHECK(water.skipped == 0);
+    CHECK(water.standard == -14000.f);
+    CHECK(water.cells == 11186);
+    CHECK(water.own == 519);
+    for (const auto& [x, y, z] : {std::tuple{5, -4, -4700.f}, {6, -4, -4700.f}, {7, -4, -4700.f}, {8, -5, -4500.f}, {8, -6, -3750.f}})
+        CHECK(water.heights.at(snan::viewer::CellGridIndex(x, y)) == z);
+}
+
 TEST_CASE("Only a verified interior round trip can reactivate the same exterior upload",
           "[synthetic][exterior-cache][profile-sources]") {
     using namespace snan;
@@ -1506,8 +1715,7 @@ TEST_CASE("Only a verified interior round trip can reactivate the same exterior 
     const auto fixture = fs::path(PROJECT_ROOT) / "third_party/nifly/tests/input/TestNifFile_Static_SE.nif";
     const auto portable = shaders.parent_path() / fixture.filename();
     fs::copy_file(fs::is_regular_file(portable) ? portable : fixture, source);
-    const std::array<std::uint32_t, 3> header{0x34534554u, 0u, 0u};
-    std::ofstream(data / "Primary.esm", std::ios::binary).write(reinterpret_cast<const char*>(header.data()), sizeof(header));
+    Save(data / "Primary.esm", Join({Header({}), World(60, Heights(0.f, -14000.f), Cell(0x820, 0, 0, -4700.f))}));
     world::Mo2Profile profile;
     profile.plugins.push_back(data / "Primary.esm");
     world::VirtualFileSystem vfs;
@@ -1620,6 +1828,7 @@ TEST_CASE("Only a verified interior round trip can reactivate the same exterior 
         REQUIRE(backend.GetParentCatalog());
         CHECK(backend.CompletedUploads() == uploads);
         CHECK(backend.ResolveShadowDiffuseAtlasSlice(atlas.paths[1]) == 1);
+        CHECK(backend.Renderer().CellWaterReady()); // also after a return without an upload
     };
     auto inside = [&] {
         const auto index = backend.Renderer().NextFrameIndex();
@@ -1668,6 +1877,65 @@ TEST_CASE("Only a verified interior round trip can reactivate the same exterior 
         CHECK(backend.Renderer().Summary().instanceCount == 1);
         CHECK(logged("1 of 2 conditional links unresolved"));
         CHECK(logged("parent=00016ECF refs=1 first REFR=00016ECE flags=00"));
+        return;
+    }
+    SECTION("Video memory is reported with the first draw and freed under pressure indoors") {
+        const auto logs = std::make_shared<spdlog::sinks::ringbuffer_sink_mt>(256);
+        spdlog::default_logger()->sinks().push_back(logs);
+        struct CleanupLogs {
+            NaniteRuntimeBackend& backend;
+            ~CleanupLogs() {
+                backend.OnShutdown();
+                spdlog::default_logger()->sinks().pop_back();
+            }
+        } cleanupLogs{backend};
+        const auto lines = [&](std::string_view tag) {
+            std::vector<std::string> found;
+            for (const auto& line : logs->last_formatted())
+                if (line.contains(tag)) found.push_back(line);
+            return found;
+        };
+        change(60, WorldChange::Replace);
+        CHECK(lines("[VRAM]").empty());
+        active(1);
+        draw();
+        draw();
+        const auto reports = lines("[VRAM]");
+        REQUIRE(reports.size() == 1);
+        const auto value = [&](std::string_view name) {
+            const auto at = reports[0].find(std::format(" {}=", name));
+            REQUIRE(at != std::string::npos);
+            return std::stod(reports[0].substr(at + name.size() + 2));
+        };
+        const auto use = backend.MeasureVideoMemory();
+        const auto& scene = backend.Renderer().Summary();
+        CHECK(use.geometry == scene.geometryBytes);
+        CHECK(std::abs(value("geometry") - scene.geometryBytes / 1048576.0) < 0.1);
+        CHECK(use.diffuse == 4 * atlas.paths.size()); // one texel per slice
+        CHECK(use.work > scene.visibleTriangleBytes + scene.candidateBytes + scene.clusterScratchBytes);
+        double sum = 0;
+        for (const auto* name : {"geometry", "scene", "diffuse", "normals", "glow", "grass", "work", "targets", "other"})
+            sum += value(name);
+        CHECK(std::abs(sum - value("pluginTotal")) < 0.51); // nine rounded parts
+        CHECK(std::abs(use.Total() / 1048576.0 - value("pluginTotal")) < 0.1);
+        REQUIRE(lines("[WorkBuffers]").size() == 1);
+        CHECK(lines("[WorkBuffers]")[0].contains("windows=1 "));
+
+        inside();
+        CHECK(backend.MeasureVideoMemory().geometry == use.geometry); // kept for the way back
+        CHECK(backend.MeasureVideoMemory().diffuse == use.diffuse);
+        // The game thread asks this every 120 frames indoors.
+        constexpr std::uint64_t budget = 7291ull << 20;
+        REQUIRE_FALSE(KeepCachedExterior(budget / 10 * 9, budget));
+        change(0, WorldChange::Replace);
+        const auto freed = backend.MeasureVideoMemory();
+        CHECK(freed.geometry + freed.scene + freed.diffuse + freed.normals + freed.glow + freed.grass == 0);
+        CHECK(freed.targets == use.targets);
+        CHECK(backend.Renderer().Summary().instanceCount == 0);
+        change(60, WorldChange::Replace);
+        active(2);
+        draw();
+        CHECK(lines("[VRAM]").size() == 2);
         return;
     }
     SECTION("A fifth submission cannot displace main raster metadata in a saturated ring") { rasterRun = true; }
@@ -1727,6 +1995,7 @@ TEST_CASE("Only a verified interior round trip can reactivate the same exterior 
         CHECK_FALSE(backend.IsDatasetReady());
         CHECK_FALSE(backend.GetParentCatalog());
         CHECK(renderer.Summary().instanceCount == 0);
+        CHECK_FALSE(renderer.CellWaterReady());
         backend.OnShutdown();
         CheckBackendDebugMessages(device.Get());
         return;

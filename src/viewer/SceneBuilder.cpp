@@ -7,6 +7,7 @@
 #include "pipeline/LandscapeMaterials.h"
 #include "pipeline/WorldCooker.h"
 #include "viewer/D3D11NaniteRenderer.h"
+#include "viewer/ExclusionRules.h"
 #include "viewer/MaterialDetail.h"
 #include "viewer/ParentVisibility.h"
 #include "world/AnimationCatalog.h"
@@ -29,6 +30,8 @@
 #include <numeric>
 #include <queue>
 #include <random>
+#include <set>
+#include <spdlog/spdlog.h>
 #include <thread>
 #include <tuple>
 #include <unordered_map>
@@ -2735,9 +2738,10 @@ namespace snan::viewer
         }
         auto sfxPath = swldPath;
         sfxPath.replace_extension(".sfx");
+        std::shared_ptr<world::FxCatalog> fx;
         try {
             if (std::filesystem::exists(sfxPath)) {
-                s.fx = std::make_shared<const world::FxCatalog>(
+                fx = std::make_shared<world::FxCatalog>(
                     world::LoadFxCatalog(sfxPath, swld.loadOrderHash, swld.worldspaceFormId));
             }
         } catch (const std::exception& e) {
@@ -2752,7 +2756,12 @@ namespace snan::viewer
         // distant-world geometry.
         const std::size_t meshCount = manifest.meshes.size();
         std::vector<std::uint8_t> excluded(meshCount, 0u);
+        // Keep user rules separate from geometry eligibility. Landscape bindings,
+        // quest trees and other placements may still need the same asset.
+        const auto* rules = options.exclusions.get();
+        std::vector<std::uint8_t> excludedNifs(rules ? meshCount : 0);
         for (std::size_t i = 0; i < meshCount; ++i) {
+            if (rules) excludedNifs[i] = rules->MatchesNif(swld.meshes[i].path);
             std::string lower = swld.meshes[i].path;
             std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(c == '/' ? '\\' : std::tolower(c)); });
             const std::size_t slash = lower.find_last_of('\\');
@@ -2989,6 +2998,26 @@ namespace snan::viewer
             s.requiredLandscapeNormals.emplace_back(binding.normal);
         }
 
+        // Only mark unresolved slots after applying landscape overrides. A missing
+        // original can have a perfectly valid per-STAT replacement. Do this before
+        // splitting animated meshes so they inherit the flag without duplicate logs.
+        if (!atlasPath.empty() && s.texturedMaterials < s.totalMaterials) {
+            std::set<std::pair<std::string_view, std::string_view>> shown;
+            for (std::size_t i = 0; i < s.assets.size(); ++i) {
+                auto& materials = s.assets[i].materials;
+                for (std::size_t j = 0; j < materials.size(); ++j) {
+                    if (s.assetDiffuseSlices[i][j]) continue;
+                    auto& material = materials[j];
+                    material.flags |= kMissingDiffuse;
+                    const auto& path = material.diffusePath;
+                    if (shown.size() < 25 && shown.emplace(s.assetNames[i], path).second)
+                        spdlog::warn("[MissingDiffuse] mesh='{}' diffuse='{}'", s.assetNames[i], path.empty() ? "<empty>" : path);
+                }
+            }
+            spdlog::warn("[MissingDiffuse] world={:08X} slice=0 materials={} uniquePairsShown={}",
+                         swld.worldspaceFormId, s.totalMaterials - s.texturedMaterials, shown.size());
+        }
+
         // Resolve optional rigid-spin animations (world.sani): whole-mesh spins attach directly;
         // mixed static+spinning meshes (e.g. swindmill.nif) split into static + spinning assets in memory.
         struct SpinChild { std::uint32_t assetIndex{}; RigidSpin spin{}; };
@@ -3079,8 +3108,25 @@ namespace snan::viewer
                 : EncodeSnowMaterial(swld.snowMaterials[i], noiseSlice, info.maxAngle));
         }
         std::map<std::uint32_t, UnresolvedParentSummary> unresolved;
+        std::size_t skippedPlacements = 0;
+        // Bound the extra memory by the number of FX references even for a
+        // wildcard matching every tree. An SFX-only REFR can be named directly.
+        std::unordered_map<std::uint32_t, bool> skipFx;
+        if (rules && fx) {
+            for (const auto& instance : fx->instances)
+                if (instance.formId) skipFx.emplace(instance.formId, rules->MatchesRef(instance.formId));
+        }
+        const auto skipPlacement = [&](const world::WorldInstance& wi) {
+            if (!rules || !((wi.meshIndex < meshCount && excludedNifs[wi.meshIndex]) ||
+                            rules->MatchesBase(wi.baseFormId) || rules->MatchesRef(wi.formId)))
+                return false;
+            ++skippedPlacements;
+            if (auto it = skipFx.find(wi.formId); it != skipFx.end()) it->second = true;
+            return true;
+        };
         s.instances.reserve(swld.instances.size() + swld.cityHouses.size() + (s.parents ? s.parents->questTrees.size() : 0));
         for (const auto& wi : swld.instances) {
+            if (skipPlacement(wi)) continue;
             if (wi.meshIndex < meshCount && excluded[wi.meshIndex]) {
                 ++s.filteredInstances;
                 continue;
@@ -3173,6 +3219,7 @@ namespace snan::viewer
         // mesh name or FormID. Its instance and the shared asset are untouched.
         for (const auto& house : swld.cityHouses) {
             const auto& wi = house.child;
+            if (skipPlacement(wi)) continue;
             const auto asset = assetOfMesh[wi.meshIndex]; // Validated SWLD plus matching manifest length above.
             if (asset == kInvalidCell || manifest.meshes[wi.meshIndex].sourceHash != house.sourceHash ||
                 s.assets[asset].sourceHash != house.sourceHash || s.assets[asset].materials.empty() ||
@@ -3202,6 +3249,18 @@ namespace snan::viewer
                 s.instances.push_back(inst);
             }
         }
+        std::size_t skippedFx = 0;
+        if (fx && !skipFx.empty()) {
+            skippedFx = std::erase_if(fx->instances, [&](const world::FxInstance& instance) {
+                const auto it = skipFx.find(instance.formId);
+                return it != skipFx.end() && it->second;
+            });
+        }
+        s.fx = std::move(fx);
+        spdlog::info("[Exclusions] world={:08X} rules={} placementsSkipped={} distantFxSkipped={}",
+                     swld.worldspaceFormId, rules ? rules->Size() : 0, skippedPlacements, skippedFx);
+
+        // Quest trees have their own validated ownership and never take user filters.
         // Only inherited exterior coordinates, on a separate worldspace.
         // A grid bit would mask the tree at exactly the point at which no
         // equivalent native Tamriel REFR can take over. The condition is
@@ -3235,9 +3294,11 @@ namespace snan::viewer
         if (options.runtimeWorldspace && !s.texturedMaterials)
             return fail("No world materials resolve in the diffuse atlas " + autocook::Utf8(atlasPath.filename()) + ".");
         if (s.instances.empty()) {
+            if (skippedPlacements) return fail("No renderable placements remain after applying [Exclusions].");
             return fail("No renderable placements: every referenced mesh failed to load.");
         }
-        s.worldExtent = std::max(maxXY[0] - minXY[0], maxXY[1] - minXY[1]);
+        if (minXY[0] <= maxXY[0])
+            s.worldExtent = std::max(maxXY[0] - minXY[0], maxXY[1] - minXY[1]);
 
         // Default vista: Whiterun on Tamriel when present; otherwise placement midpoint for any worldspace.
         XMFLOAT3 target = cityCenter;

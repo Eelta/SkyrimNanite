@@ -1,5 +1,6 @@
 #include "Config.h"
 #include "EnbExterior.h"
+#include "viewer/ExclusionRules.h"
 #include <SimpleIni.h>
 #include <algorithm>
 #include <bit>
@@ -36,6 +37,27 @@ float Config::DebugPosition(double seconds) const noexcept {
     return static_cast<float>(0.5 - 0.42 * std::cos(std::fmod(seconds, 7.0) * (6.283185307179586 / 7.0)));
 }
 
+float NativeGrassSettings::Limit(float maxDistance, unsigned gridLength) const noexcept {
+    if (!gridLength || !std::isfinite(start) || !std::isfinite(range) || start < 0.f || range < 0.f)
+        return 0.f;
+    // A player at the corner of the centre cell can see one extra half-cell on
+    // each axis. If even the start of the fade is beyond that corner, stay strict.
+    // iGrassCellRadius controls placement, not a circular cutoff in the shader.
+    const float corner = std::sqrt(2.f) * (static_cast<float>(gridLength) + 1.f) * 2048.f;
+    const float end = start + range;
+    return start < corner && end > 0.f && end < maxDistance ? end : 0.f;
+}
+
+double NativeGrassSettings::FadeInSeconds() const noexcept {
+    return enableFade == 0 || !std::isfinite(fadeInTime) ? 0. : std::clamp<double>(fadeInTime, 0., 3.);
+}
+
+void Config::ResolveNativeGrass(const NativeGrassSettings& live, unsigned gridLength) noexcept {
+    if (!autoNativeGrassLimit) return;
+    nativeGrassLimit = live.Limit(grassMaxDistance, gridLength);
+    nativeGrassFadeRange = nativeGrassLimit > 0.f ? live.range : 0.f;
+}
+
 std::uint64_t Config::BenchmarkPreset() const noexcept {
     // Explicit, versioned field order. Avoid hashing padding or string pointers.
     const std::uint32_t words[]{
@@ -70,6 +92,8 @@ std::uint64_t Config::BenchmarkPreset() const noexcept {
     if (nearFeatures) hash = (hash ^ (0x4E440000u | nearFeatures)) * 1099511628211ull;
     if (grassFullDistance != 0.f) hash = (hash ^ std::bit_cast<std::uint32_t>(grassFullDistance)) * 1099511628211ull;
     if (grassBrightness != 1.f) hash = (hash ^ std::bit_cast<std::uint32_t>(grassBrightness)) * 1099511628211ull;
+    if (autoNativeGrassLimit)
+        hash = (hash ^ 0x47524153u ^ std::bit_cast<std::uint32_t>(nativeGrassFadeRange)) * 1099511628211ull;
     // Legacy presets have full projected snow and no canopy fade.
     if (directionalSnowStrength != 1.f || treeCanopyFadeDistance != 0.f) {
         hash = (hash ^ std::bit_cast<std::uint32_t>(directionalSnowStrength)) * 1099511628211ull;
@@ -330,6 +354,28 @@ bool Config::Save(const std::filesystem::path& own, std::span<const Change> chan
     return ini.SaveFile(own.c_str()) >= 0;
 }
 
+static std::shared_ptr<const viewer::ExclusionRules> LoadExclusions(const std::filesystem::path& file) {
+    // Only this section is additive. Keep multi-key mode out of the normal last-value-wins settings.
+    CSimpleIniA lists(true, true);
+    (void)lists.LoadFile(file.c_str());
+    (void)lists.LoadFile(CustomIni(file).c_str());
+    const auto separate = file.parent_path() / (file.stem().wstring() + L"_Exclude" + file.extension().wstring());
+    (void)lists.LoadFile(separate.c_str());
+    using Rules = viewer::ExclusionRules;
+    Rules rules;
+    const auto read = [&](const char* key, Rules::Kind kind) {
+        CSimpleIniA::TNamesDepend values;
+        lists.GetAllValues("Exclusions", key, values);
+        for (const auto& value : values) rules.Add(kind, value.pItem);
+    };
+    read("ExcludeNif", Rules::Kind::Nif);
+    read("ExcludeBaseFormID", Rules::Kind::Base);
+    read("ExcludeRefFormID", Rules::Kind::Ref);
+    read("ExcludeBase", Rules::Kind::Base);
+    read("ExcludeRef", Rules::Kind::Ref);
+    return rules.Size() ? std::make_shared<const Rules>(std::move(rules)) : nullptr;
+}
+
 std::optional<Config> Config::Load(const std::filesystem::path& file, const std::filesystem::path& own,
                                    const Environment& environment) {
     CSimpleIniA ini;
@@ -356,6 +402,7 @@ std::optional<Config> Config::Load(const std::filesystem::path& file, const std:
         if (text == "auto") ini.SetValue(section, key, value);
     }
     Config c;
+    c.exclusions = LoadExclusions(file);
     if (const auto key = Hotkey::Parse(ini.GetValue(section, "MenuKey", ""))) c.menuKey = *key;
     if (const auto key = Hotkey::Parse(ini.GetValue(section, "CompactMenuKey", ""))) c.compactMenuKey = *key;
     if (const auto key = Hotkey::Parse(ini.GetValue(section, "ToggleKey", ""))) c.toggleKey = *key;
@@ -474,9 +521,20 @@ std::optional<Config> Config::Load(const std::filesystem::path& file, const std:
     const auto brightness = ini.GetDoubleValue(section, "GrassBrightness", c.grassBrightness);
     if (std::isfinite(brightness) && brightness >= 0.25 && brightness <= 2.0)
         c.grassBrightness = static_cast<float>(brightness);
-    const auto nativeLimit = ini.GetDoubleValue(section, "NativeGrassLimit", 0.0);
-    if (std::isfinite(nativeLimit) && nativeLimit >= 1024.0 && nativeLimit < c.grassMaxDistance)
-        c.nativeGrassLimit = static_cast<float>(nativeLimit);
+    // Resolve "auto" on the frame thread, after grass plugins have applied their overrides.
+    // Invalid explicit entries retain the old, strict behaviour.
+    std::string_view limit = ini.GetValue(section, "NativeGrassLimit", "auto");
+    limit = limit.substr(0, limit.find(';'));
+    while (!limit.empty() && (limit.back() == ' ' || limit.back() == '\t')) limit.remove_suffix(1);
+    c.autoNativeGrassLimit = std::ranges::equal(limit, std::string_view{"auto"},
+        [](unsigned char a, char b) { return std::tolower(a) == b; });
+    if (!c.autoNativeGrassLimit) {
+        float value{};
+        const auto end = limit.data() + limit.size();
+        const auto parsed = std::from_chars(limit.data(), end, value);
+        if (parsed.ec == std::errc{} && parsed.ptr == end && value > 0.f && value < c.grassMaxDistance)
+            c.nativeGrassLimit = value;
+    }
     const auto groundFade = ini.GetDoubleValue(section, "GroundFadeSeconds", c.groundFadeSeconds);
     if (std::isfinite(groundFade)) c.groundFadeSeconds = static_cast<float>(std::clamp(groundFade, 0.0, 30.0));
     const auto fullDistance = ini.GetDoubleValue(section, "GrassFullDistance", 0.0);

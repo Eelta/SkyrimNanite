@@ -96,6 +96,16 @@ cbuffer GrassCB : register(b3)
     float  GrassBrightnessScale;
 };
 
+// Optional SKSE NativeGrassBuffer. The viewer, replay, photo comparisons and
+// strict mode leave this slot empty. They continue to use GrassCB alone.
+cbuffer NativeGrassCB : register(b13)
+{
+    float NativeGrassEnd;
+    float NativeGrassRange;
+    uint NativeGrassTag;
+    uint NativeGrassAuto;
+};
+
 uint  GrassMeshIndex(uint packed)   { return packed & 0xFF; }
 float GrassYaw(uint packed)         { return (float)((packed >> 8) & 0xFF) * (6.28318530718f / 255.0f); }
 float GrassScale(uint packed)       { return 0.25f + (float)((packed >> 16) & 0xFF) * (2.0f / 255.0f); }
@@ -210,7 +220,10 @@ void CSGrassCull(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     const uint cellBit = work.z;
     const uint cellWord = cellBit == NANITE_INVALID_CELL ? 0u : cellBit >> 5;
     const bool loaded = cellBit != NANITE_INVALID_CELL && ((CellMask[cellWord] >> (cellBit & 31)) & 1) == 0;
-    if (loaded && GrassNativeLimit <= 0.0f)
+    const bool live = NativeGrassTag == 0x534E4752u;
+    const float end = live ? NativeGrassEnd : GrassNativeLimit;
+    const float range = live ? NativeGrassRange : 0.0f;
+    if (loaded && end <= 0.0f)
     {
         if (gi == 0) CountGrass(GRASS_STAT_ACTIVE_CELL, work.y);
         return;
@@ -224,7 +237,8 @@ void CSGrassCull(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
                                      float(work.w >> 16u) * 4.0f - 65536.0f);
         const float radius = float(work.w & 65535u);
         const float d = length(CameraPos - center);
-        [branch] if (d > GrassMaxDistance + radius || (loaded && d + radius < GrassNativeLimit)
+        // A high alpha threshold can end coverage as early as the fade start.
+        [branch] if (d > GrassMaxDistance + radius || (loaded && d + radius < end - range)
                      || !SphereInFrustum(center, radius))
             return;
     }
@@ -239,7 +253,8 @@ void CSGrassCull(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     }
     const uint idx = work.x + gi;
     const GrassInstance inst = GrassInstances[idx];
-    if (leaving < 1.0f && frac(dot(floor(inst.pos.xy), float2(0.754877f, 0.569840f))) >= leaving)
+    const bool handedOff = leaving < 1.0f && frac(dot(floor(inst.pos.xy), float2(0.754877f, 0.569840f))) >= leaving;
+    if (handedOff && end <= 0.0f)
     {
         CountGrass(GRASS_STAT_ACTIVE_CELL, 1);
         return;
@@ -251,7 +266,9 @@ void CSGrassCull(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     }
     const GrassMesh mesh = GrassMeshes[meshIndex];
     const float dist = length(inst.pos - CameraPos);
-    [branch] if (loaded)
+    // A transitioning cell is still visible in CellMask. Only thin the roots
+    // Skyrim can take over, or the far ones vanish and pop back one second later.
+    [branch] if (loaded || handedOff)
     {
         // Native fade can use the length of projected xyz, even at the
         // edges of an ultrawide display. Require both distances to clear
@@ -270,7 +287,13 @@ void CSGrassCull(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         // Fade in by root with a stable rank while the player approaches
         // the boundary. A streaming slot or a draw index can be recycled.
         const float rank = frac(dot(floor(inst.pos.xy), float2(0.0625f, 0.38671875f)));
-        if (nearest <= GrassNativeLimit + 512.0f * rank)
+        // Skyrim multiplies texture alpha by (1 - saturate((length(clip.xyz)
+        // - start) / range)) and a separate per-instance fade. Even an opaque
+        // texel with a fully grown instance fails the NIF alpha test past this
+        // distance. Manual limits have range zero and keep their exact cutoff.
+        const float limit = end - range * saturate(mesh.alphaThreshold);
+        // A zero alpha reference can pass even with a fully faded vertex.
+        if ((live && NativeGrassAuto && mesh.alphaThreshold <= 0.0f) || nearest <= limit + 512.0f * rank)
         {
             CountGrass(GRASS_STAT_ACTIVE_CELL, 1);
             return;
