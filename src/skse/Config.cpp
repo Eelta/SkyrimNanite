@@ -87,7 +87,8 @@ std::uint64_t Config::BenchmarkPreset() const noexcept {
         (unsigned(compactWorkBuffers) << 10) | (unsigned(walkTrace) << 11) |
         (unsigned(doubleTriangleCapacity) << 12) | (unsigned(nativeLighting) << 13) |
         (unsigned(enbShading) << 14) | (unsigned(reuseDistantGrass) << 15) |
-        (unsigned(groundShadows) << 16) | (unsigned(softwareRaster) << 17);
+        (unsigned(groundShadows) << 16) | (unsigned(softwareRaster) << 17) |
+        (unsigned(shadowRangeHandoff) << 18);
     if (softwareRaster && forceSm5Raster) hash = (hash ^ 0x534D3500u) * 1099511628211ull;
     if (nearFeatures) hash = (hash ^ (0x4E440000u | nearFeatures)) * 1099511628211ull;
     if (grassFullDistance != 0.f) hash = (hash ^ std::bit_cast<std::uint32_t>(grassFullDistance)) * 1099511628211ull;
@@ -495,6 +496,7 @@ std::optional<Config> Config::Load(const std::filesystem::path& file, const std:
     c.compactWorkBuffers = c.doubleTriangleCapacity || ini.GetBoolValue(section, "CompactWorkBuffers", c.compactWorkBuffers);
     c.walkTrace = ini.GetBoolValue(section, "WalkTrace", c.walkTrace);
     c.objectHandoff = ini.GetBoolValue(section, "ObjectHandoff", c.objectHandoff);
+    c.shadowRangeHandoff = ini.GetBoolValue(section, "ShadowRangeHandoff", c.shadowRangeHandoff);
     c.seasons = ini.GetBoolValue(section, "Seasons", c.seasons);
     c.terrainShadows = ini.GetBoolValue(section, "TerrainShadows", c.terrainShadows);
     c.reuseDistantGrass = ini.GetBoolValue(section, "ReuseDistantGrass", c.reuseDistantGrass);

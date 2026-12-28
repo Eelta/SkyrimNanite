@@ -145,6 +145,7 @@ struct Config {
     bool nativeLighting = false;
     bool walkTrace = false;
     bool objectHandoff = true;
+    bool shadowRangeHandoff = false; // Keep drawing distant copies over loaded cells beyond fShadowDistance (off by default to preserve ENB Terrain Blending).
     bool evenGroundNoise = true; // Use noise.dds of the build, which exists if the mods' own darkens distant ground.
     // Large lists use most F keys, and those mods rarely look at Shift.
     Hotkey menuKey{0x24, false, true, false};   // Shift+Home

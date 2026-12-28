@@ -4045,6 +4045,15 @@ TEST_CASE("Exterior panes keep the same depth handoff at night and during the da
     frame.nativeShadowRange = 8145.f;
     DirectX::XMStoreFloat4x4(&frame.projMat, DirectX::XMMatrixPerspectiveFovLH(1.f, 1.f, 15.f, 353840.f));
     frame.viewProjMat = frame.projMat;
+    // Default (ShadowRangeHandoff=false): GroundShadows keeps distant sun shadows active without
+    // overdrawing loaded active cells via nativeShadowRange / ObjectDepthPull.
+    {
+        const auto p = NaniteRuntimeBackend::MakeRenderParams(frame, false);
+        CHECK(p.groundShadows);
+        CHECK(p.distantSunShadows);
+        CHECK(p.nativeShadowRange == 0.f);
+    }
+    frame.settings.shadowRangeHandoff = true;
     for (const auto eye : {DirectX::XMFLOAT3{2500, -24000, 1500}, DirectX::XMFLOAT3{15250, -11000, -1100}}) {
         frame.posAdjust = eye;
         for (const float hour : {14.1f, 23.f}) {

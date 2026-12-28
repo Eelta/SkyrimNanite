@@ -1505,7 +1505,7 @@ void UpdateObjectHandoff(RE::TESWorldSpace* world, SkyrimFrameSnapshot& f) {
         return state;
     };
     // Only where the finished native copy is shaded like ours, and both go through the plain composite.
-    const bool blend = f.settings.groundShadows && f.nativeShadowRange > 0.f && !f.nativeLighting;
+    const bool blend = f.settings.groundShadows && f.settings.shadowRangeHandoff && f.nativeShadowRange > 0.f && !f.nativeLighting;
     runtime.objectHandoff.dissolveSeconds = blend ? .6 : 0.;
     const auto s = runtime.objectHandoff.Update(f.frameNumber,
         std::chrono::duration<double>(start.time_since_epoch()).count(), runtime.realCells, runtime.partialCells,

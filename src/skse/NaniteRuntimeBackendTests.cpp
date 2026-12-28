@@ -663,6 +663,162 @@ TEST_CASE("Shipped ENB ground shadows advance the distant sun fade on the main f
     CHECK(renderer.DistantSunRefreshes() == 2);
 }
 
+TEST_CASE("Native sun shadow mask preserves newly-loaded-cell and low-object distant shadows while leaving close native cascades clean", "[gpu][distant-sun]") {
+    using namespace snan::viewer;
+    const auto settings = Config::Load(fs::path(PROJECT_ROOT) / "package/SKSE/Plugins/SkyrimNanite.ini", {}, {.enb = true});
+    REQUIRE(settings);
+
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    UINT flags = 0;
+    if (FAILED(CreateStandaloneDevice(flags, &device, &context))) SKIP("No D3D11 adapter");
+
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = td.Height = 64;
+    td.ArraySize = td.MipLevels = td.SampleDesc.Count = 1;
+    td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET;
+    ComPtr<ID3D11Texture2D> color, depth;
+    ComPtr<ID3D11RenderTargetView> rtv;
+    ComPtr<ID3D11DepthStencilView> dsv;
+    REQUIRE(SUCCEEDED(device->CreateTexture2D(&td, nullptr, &color)));
+    REQUIRE(SUCCEEDED(device->CreateRenderTargetView(color.Get(), nullptr, &rtv)));
+    td.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+    td.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+    REQUIRE(SUCCEEDED(device->CreateTexture2D(&td, nullptr, &depth)));
+    REQUIRE(SUCCEEDED(device->CreateDepthStencilView(depth.Get(), nullptr, &dsv)));
+
+    D3D11NaniteRenderer renderer;
+    RendererConfig cfg;
+    cfg.width = cfg.height = 64;
+    cfg.chunkCapacity = cfg.survivorCapacity = cfg.visibleTriangleCapacity = 4096;
+    cfg.candidateCapacity = 256;
+    cfg.geometryPoolMB = 1;
+    const auto shaders = StandaloneShaders(fs::path(PROJECT_ROOT) / "src/viewer/Shaders");
+    std::string error;
+    REQUIRE(renderer.InitializeExternal(device.Get(), context.Get(), cfg, shaders, &error));
+
+    // Horizontal 600x600 slab at local z = 0 (radius ~424 > 48-unit two-texel caster threshold).
+    snan::SnanAsset slab;
+    slab.aabbMin[0] = -300.f; slab.aabbMin[1] = -300.f; slab.aabbMin[2] = -1.f;
+    slab.aabbMax[0] = 300.f;  slab.aabbMax[1] = 300.f;  slab.aabbMax[2] = 1.f;
+    slab.boundingSphere[3] = 425.f;
+    slab.vertices.resize(4);
+    const XMFLOAT3 corners[4] = {{-300.f, -300.f, 0.f}, {300.f, -300.f, 0.f}, {300.f, 300.f, 0.f}, {-300.f, 300.f, 0.f}};
+    for (int i = 0; i < 4; ++i) {
+        slab.vertices[i].pos[0] = corners[i].x;
+        slab.vertices[i].pos[1] = corners[i].y;
+        slab.vertices[i].pos[2] = corners[i].z;
+        slab.vertices[i].colorRgba8 = 0xFFFFFFFFu;
+    }
+    slab.packedTriangles = {0u | (1u << 8) | (2u << 16), 0u | (2u << 8) | (3u << 16)};
+    snan::SnanGpuCluster cl{};
+    cl.vertexOffset = 0;
+    cl.triangleOffset = 0;
+    cl.packedCounts = snan::PackClusterCounts(4u, 2u);
+    cl.packedMeta = snan::PackClusterMeta(0u, 0u, 0u);
+    cl.aabbMin[0] = -300.f; cl.aabbMin[1] = -300.f; cl.aabbMin[2] = -1.f;
+    cl.aabbMax[0] = 300.f;  cl.aabbMax[1] = 300.f;  cl.aabbMax[2] = 1.f;
+    cl.radius = 425.f;
+    cl.refinedGroup = -1;
+    cl.parentGroup = 0;
+    cl.packedCone = 0x7F000000u;
+    slab.clusters.push_back(cl);
+    snan::SnanGpuGroup grp{};
+    grp.clusterOffset = 0;
+    grp.clusterCount = 1;
+    grp.radius = 425.f;
+    grp.error = 1e30f;
+    slab.groups.push_back(grp);
+    snan::SnanMaterialRecord mat{};
+    slab.materials.push_back(mat);
+    snan::SnanSubmeshRecord sub{};
+    sub.groupCount = 1;
+    sub.clusterCount = 1;
+    sub.levelCount = 1;
+    for (int i = 0; i < 3; ++i) { sub.aabbMin[i] = slab.aabbMin[i]; sub.aabbMax[i] = slab.aabbMax[i]; }
+    slab.submeshes.push_back(sub);
+
+    const auto assetId = renderer.AddAsset(slab);
+    renderer.AddInstance(assetId, Store(XMMatrixTranslation(0.f, 0.f, 0.f)));
+    REQUIRE(renderer.CommitScene(&error));
+
+    SkyrimFrameSnapshot f;
+    f.settings = *settings;
+    f.rtWidth = f.rtHeight = 64;
+    f.mainRTV = rtv.Get();
+    f.mainDSV = dsv.Get();
+    f.viewport = {0, 0, 64, 64, 0, 1};
+    FillCamera(f, {0.f, 0.f, 9000.f}, {0.f, 0.f, 0.f}, 1.f);
+    f.sunColor = {1.f, 1.f, 1.f};
+    f.sunDir = {0.f, 0.f, -1.f}; // straight overhead
+    f.frameNumber = 1;
+    const auto p = NaniteRuntimeBackend::MakeRenderParams(f, false);
+    context->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH, 1.f, 0);
+    REQUIRE(renderer.RenderIntoExternalTargets(p));
+    REQUIRE(renderer.DistantSunReady());
+    REQUIRE(renderer.ReadbackDistantSunChunks() == 1);
+
+    // Build reusable R8 shadow mask + R32F native depth + staging readback.
+    D3D11_TEXTURE2D_DESC md{};
+    md.Width = md.Height = 64;
+    md.ArraySize = md.MipLevels = md.SampleDesc.Count = 1;
+    md.Format = DXGI_FORMAT_R8_UNORM;
+    md.BindFlags = D3D11_BIND_RENDER_TARGET;
+    ComPtr<ID3D11Texture2D> maskTex, maskRead, depthTex;
+    ComPtr<ID3D11RenderTargetView> maskRtv;
+    ComPtr<ID3D11ShaderResourceView> depthSrv;
+    REQUIRE(SUCCEEDED(device->CreateTexture2D(&md, nullptr, &maskTex)));
+    REQUIRE(SUCCEEDED(device->CreateRenderTargetView(maskTex.Get(), nullptr, &maskRtv)));
+    md.BindFlags = 0;
+    md.Usage = D3D11_USAGE_STAGING;
+    md.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    REQUIRE(SUCCEEDED(device->CreateTexture2D(&md, nullptr, &maskRead)));
+
+    D3D11_TEXTURE2D_DESC dd{};
+    dd.Width = dd.Height = 64;
+    dd.ArraySize = dd.MipLevels = dd.SampleDesc.Count = 1;
+    dd.Format = DXGI_FORMAT_R32_FLOAT;
+    dd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    REQUIRE(SUCCEEDED(device->CreateTexture2D(&dd, nullptr, &depthTex)));
+    REQUIRE(SUCCEEDED(device->CreateShaderResourceView(depthTex.Get(), nullptr, &depthSrv)));
+
+    auto sampleMask = [&](float eyeZ, float planeZ, float nativeRange) -> float {
+        constexpr float zFar = 20000.f;
+        const float depthVal = (eyeZ - planeZ) / zFar;
+        const std::vector<float> zbuf(64 * 64, depthVal);
+        context->UpdateSubresource(depthTex.Get(), 0, nullptr, zbuf.data(), 64 * sizeof(float), 0);
+        const float ones[4]{1.f, 1.f, 1.f, 1.f};
+        context->ClearRenderTargetView(maskRtv.Get(), ones);
+        NativeSunView nv;
+        nv.target = maskRtv.Get();
+        nv.depth = depthSrv.Get();
+        nv.viewport = {0, 0, 64, 64, 0, 1};
+        XMStoreFloat4x4(&nv.viewProj, XMMatrixOrthographicRH(512.f, 512.f, 0.f, zFar));
+        nv.eye = {0.f, 0.f, eyeZ};
+        nv.nativeRange = nativeRange;
+        REQUIRE(renderer.ShadeNativeSun(nv));
+        context->CopyResource(maskRead.Get(), maskTex.Get());
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        REQUIRE(SUCCEEDED(context->Map(maskRead.Get(), 0, D3D11_MAP_READ, 0, &mapped)));
+        const auto* bytes = static_cast<const std::uint8_t*>(mapped.pData);
+        const float val = bytes[32 * mapped.RowPitch + 32] / 255.f;
+        context->Unmap(maskRead.Get(), 0);
+        return val;
+    };
+
+    // 1. Sunlit top face above the caster (5 units above slab at 9000 u): stays lit.
+    CHECK(sampleMask(9000.f, 5.f, 8192.f) >= 0.95f);
+    // 2. Low-object distant contact shadow (45 units below slab at 9000 u): preserved.
+    CHECK(sampleMask(9000.f, -45.f, 8192.f) <= 0.10f);
+    // 3. Tall caster shadow (200 units below slab at 9000 u): full crisp distant shadow preserved.
+    CHECK(sampleMask(9000.f, -200.f, 8192.f) <= 0.10f);
+    // 4. Newly loaded cell boundary (5500 u > 0.65 * 8192): distant shadow covers before native cascade arrives.
+    CHECK(sampleMask(5500.f, -200.f, 8192.f) <= 0.10f);
+    // 5. Close native shadow cascade range (3500 u < 0.50 * 8192): native cascades stay untouched.
+    CHECK(sampleMask(3500.f, -200.f, 8192.f) >= 0.99f);
+}
+
 TEST_CASE("Split views preserve the host lighting path and render lit reflections", "[inspection]") {
     SkyrimFrameSnapshot f;
     FillCamera(f, {20000, -14000, 3500}, {20000, 0, 0}, 16.0f / 9.0f);

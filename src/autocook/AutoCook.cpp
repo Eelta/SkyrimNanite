@@ -204,6 +204,21 @@ Settings Settings::Load(const fs::path& ini, const fs::path& own) {
                 s.worlds = std::move(defaults);
             }
         }
+        if (const char* v = in.GetValue(section, "ExcludeWorlds")) {
+            s.excludeWorlds.clear();
+            for (std::string_view rest = v; !rest.empty();) {
+                const auto sep = rest.find_first_of(",;");
+                const auto name = trim(rest.substr(0, sep));
+                if (worldName(name)) {
+                    const auto id = lower(name);
+                    auto world = id == "tamriel" || id == "0x3c" || id == "0x0000003c" || id == "0000003c" ? "Tamriel" : std::string(name);
+                    if (std::ranges::none_of(s.excludeWorlds, [&](const auto& w) { return lower(w) == lower(world); }))
+                        s.excludeWorlds.push_back(std::move(world));
+                }
+                if (sep == rest.npos) break;
+                rest.remove_prefix(sep + 1);
+            }
+        }
     }
     return s;
 }
@@ -320,6 +335,7 @@ Plan MakePlan(const Game& game, const Settings& settings) {
     Plan plan;
     plan.detail = settings.detail;
     plan.worlds = settings.worlds;
+    plan.excludeWorlds = settings.excludeWorlds;
     plan.discover = settings.discover;
     plan.visited = settings.discover && settings.visited;
     plan.automatic = settings.automatic;
@@ -328,6 +344,8 @@ Plan MakePlan(const Game& game, const Settings& settings) {
     // both the launcher and builder agree on exactly which worlds to expect.
     std::erase_if(plan.worlds, [&](const auto& world) {
         const auto name = lower(world);
+        if (std::ranges::any_of(plan.excludeWorlds, [&](const auto& ex) { return lower(ex) == name; }))
+            return true;
         return (name == "dlc2solstheimworld" && !isFile(game.data / L"Dragonborn.esm")) ||
                (name == "dlc01falmervalley" && !isFile(game.data / L"Dawnguard.esm"));
     });
@@ -405,20 +423,48 @@ bool QueueVisit(const fs::path& profile, const Candidate& world) noexcept try {
     return false;
 } catch (...) { return false; }
 
+std::vector<std::string> FilterExplicitWorlds(const Plan& plan, const std::vector<world::WorldspaceSummary>& worlds) {
+    if (plan.excludeWorlds.empty() || plan.worlds.empty()) return plan.worlds;
+    std::unordered_set<std::uint32_t> excludedIds;
+    std::unordered_set<std::string> excludedNames;
+    for (const auto& spec : plan.excludeWorlds) {
+        excludedNames.insert(lower(spec));
+        try { excludedIds.insert(world::ResolveWorldspaceSpec(worlds, spec)); }
+        catch (const std::runtime_error&) {}
+    }
+    std::vector<std::string> kept;
+    kept.reserve(plan.worlds.size());
+    for (const auto& spec : plan.worlds) {
+        if (excludedNames.contains(lower(spec))) continue;
+        bool excluded = false;
+        try { excluded = excludedIds.contains(world::ResolveWorldspaceSpec(worlds, spec)); }
+        catch (const std::runtime_error&) {}
+        if (!excluded) kept.push_back(spec);
+    }
+    return kept;
+}
+
 Selection SelectWorlds(const Plan& plan, const std::vector<world::WorldspaceSummary>& worlds,
                        std::span<const Candidate> visits) {
     Selection result;
     if (!plan.discover) return result;
-    std::unordered_set<std::uint32_t> selected;
+    std::unordered_set<std::uint32_t> selected, excluded;
+    std::unordered_set<std::string> excludedNames;
     for (const auto& spec : plan.worlds) {
         try { selected.insert(world::ResolveWorldspaceSpec(worlds, spec)); }
         catch (const std::runtime_error&) {} // The explicit cook will report a missing or ambiguous world.
+    }
+    for (const auto& spec : plan.excludeWorlds) {
+        excludedNames.insert(lower(spec));
+        try { excluded.insert(world::ResolveWorldspaceSpec(worlds, spec)); }
+        catch (const std::runtime_error&) {}
     }
     // Order from EnumerateWorldspaces: Tamriel, then most active references first.
     // Empty padding can add thousands of grid cells. Require authored LAND and placements.
     unsigned automatic = 0;
     for (const auto& w : worlds) {
         if (!w.hasLodCandidate || (w.flags & 0x30u) || w.landCellCount < 64 || w.refCount < 1000) continue;
+        if (excluded.contains(w.formId) || excludedNames.contains(lower(w.editorId))) continue;
         Candidate c{w.formId, w.editorId, w.ownerPlugin};
         if (!valid(c)) continue;
         const bool visited = plan.visited && contains(visits, c);
@@ -444,6 +490,14 @@ std::uint64_t InputKey(const Game& game, const Plan& plan) {
     for (const auto* names : {&plan.seasons, &plan.worlds}) {
         key.Number(names->size());
         for (const auto& name : *names) key.Text(lower(name));
+    }
+    if (!plan.excludeWorlds.empty()) {
+        auto sorted = plan.excludeWorlds;
+        for (auto& name : sorted) name = lower(name);
+        std::ranges::sort(sorted);
+        key.Text("exclude-worlds-1");
+        key.Number(sorted.size());
+        for (const auto& name : sorted) key.Text(name);
     }
     // The order of all plugins and which of them load. Comments and line endings do not matter.
     for (const auto& file : {game.pluginLists / L"plugins.txt", game.data.parent_path() / L"Skyrim.ccc"}) {

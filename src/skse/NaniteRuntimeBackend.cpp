@@ -386,7 +386,8 @@ viewer::ExternalRenderParams NaniteRuntimeBackend::MakeRenderParams(const Skyrim
     if (mainLit && !f.fullGeometry && f.settings.distantRenderScale == 1.f && f.communityShaders)
         p.nativeLighting = f.nativeLighting;
     if (p.nativeLighting) p.smoothCellHandoff = p.landSurface = p.preserveNativeDepthTies = false;
-    if (!f.parentLod && p.groundShadows && f.settings.objectHandoff && !p.nativeLighting) p.nativeShadowRange = f.nativeShadowRange;
+    if (!f.parentLod && p.groundShadows && f.settings.objectHandoff && f.settings.shadowRangeHandoff && !p.nativeLighting)
+        p.nativeShadowRange = f.nativeShadowRange;
     p.mainFrameNumber = f.frameNumber;
     if (!f.parentLod && mainLit && f.settings.objectHandoff && !f.fullGeometry)
         p.objectHandoff = f.objectHandoff;

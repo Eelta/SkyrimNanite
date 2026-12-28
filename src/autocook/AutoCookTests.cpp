@@ -244,6 +244,89 @@ TEST_CASE("New lands need authored terrain and placements within the active grid
     CHECK(SelectWorlds(p, worlds, result.remaining).cook.size() == 3);
 }
 
+TEST_CASE("ExcludeWorlds removes blacklisted worlds from default, auto and visited plans without altering empty InputKey", "[synthetic][autocook]") {
+    Folder temp;
+    const auto game = makeGame(temp.path);
+    write(game.data / "Dragonborn.esm", "TES4");
+    write(game.data / "Dawnguard.esm", "TES4");
+    const auto ini = temp.path / "mod.ini", own = temp.path / "own.ini";
+    write(ini, "[Cache]\nWorlds=auto\nExcludeWorlds=\n");
+    const auto baseline = MakePlan(game, Settings::Load(ini, own));
+    const auto baseKey = InputKey(game, baseline);
+    CHECK(baseline.excludeWorlds.empty());
+    CHECK(baseline.worlds == std::vector<std::string>{"Tamriel", "DLC2SolstheimWorld", "DLC01FalmerValley"});
+
+    // Empty ExcludeWorlds must match an INI that omits the key entirely (no forced rebuild on upgrade).
+    write(ini, "[Cache]\nWorlds=auto\n");
+    CHECK(InputKey(game, MakePlan(game, Settings::Load(ini, own))) == baseKey);
+
+    write(temp.path / "mod_Custom.ini", "[Cache]\nExcludeWorlds=DLC01FalmerValley, Island2; 0x00000003\n");
+    const auto filtered = MakePlan(game, Settings::Load(ini, own));
+    CHECK(filtered.worlds == std::vector<std::string>{"Tamriel", "DLC2SolstheimWorld"});
+    CHECK(filtered.excludeWorlds == std::vector<std::string>{"DLC01FalmerValley", "Island2", "0x00000003"});
+    CHECK(InputKey(game, filtered) != baseKey);
+
+    auto land = [](std::uint32_t id, std::uint32_t terrain, std::uint32_t refs) {
+        world::WorldspaceSummary w;
+        w.formId = id;
+        w.ownerPlugin = "Isles.esm";
+        w.editorId = "Island" + std::to_string(id);
+        w.cellCount = 4096;
+        w.landCellCount = terrain;
+        w.refCount = refs;
+        w.hasLodCandidate = true;
+        return w;
+    };
+    const std::vector worlds{land(1, 512, 45000), land(2, 512, 40000), land(3, 512, 35000),
+                             land(4, 512, 30000), land(5, 512, 26000)};
+    const std::vector<Candidate> visits{{2, "Island2", "Isles.esm"}};
+    const auto sel = SelectWorlds(filtered, worlds, visits);
+    // Island2 (by EditorID) and Island3 (by FormID) are excluded and do not consume auto slots; 1, 4, 5 fill the 3 slots.
+    REQUIRE(sel.cook.size() == 3);
+    CHECK(sel.cook[0].id == 1);
+    CHECK(sel.cook[1].id == 4);
+    CHECK(sel.cook[2].id == 5);
+    CHECK(sel.visited.empty());
+    CHECK(sel.remaining.empty());
+
+    // Reordering ExcludeWorlds must not change InputKey.
+    const auto filteredKey = InputKey(game, filtered);
+    write(temp.path / "mod_Custom.ini", "[Cache]\nExcludeWorlds=0x00000003, DLC01FalmerValley; Island2\n");
+    CHECK(InputKey(game, MakePlan(game, Settings::Load(ini, own))) == filteredKey);
+
+    // Hex FormID exclusions also filter default/explicit worlds (and reverse FormID-in-Worlds / EditorID-in-ExcludeWorlds).
+    std::vector<world::WorldspaceSummary> allWorlds = worlds;
+    auto named = [](std::uint32_t id, std::string editor, std::string owner) {
+        world::WorldspaceSummary w;
+        w.formId = id;
+        w.editorId = std::move(editor);
+        w.ownerPlugin = std::move(owner);
+        w.cellCount = 4096;
+        w.landCellCount = 512;
+        w.refCount = 50000;
+        w.hasLodCandidate = true;
+        return w;
+    };
+    allWorlds.push_back(named(0x0000003Cu, "Tamriel", "Skyrim.esm"));
+    allWorlds.push_back(named(0x04000800u, "DLC2SolstheimWorld", "Dragonborn.esm"));
+    allWorlds.push_back(named(0x02000800u, "DLC01FalmerValley", "Dawnguard.esm"));
+
+    write(temp.path / "mod_Custom.ini", "[Cache]\nExcludeWorlds=0x04000800\n");
+    const auto byFormId = MakePlan(game, Settings::Load(ini, own));
+    CHECK(FilterExplicitWorlds(byFormId, allWorlds) == std::vector<std::string>{"Tamriel", "DLC01FalmerValley"});
+
+    write(temp.path / "mod_Custom.ini", "[Cache]\nWorlds=Tamriel, 0x04000800\nExcludeWorlds=DLC2SolstheimWorld\n");
+    const auto reverseMix = MakePlan(game, Settings::Load(ini, own));
+    CHECK(FilterExplicitWorlds(reverseMix, allWorlds) == std::vector<std::string>{"Tamriel"});
+
+    // Excluding all three default worlds with Worlds=auto still allows discovery of modded worlds.
+    write(temp.path / "mod_Custom.ini", "[Cache]\nExcludeWorlds=Tamriel, DLC2SolstheimWorld, DLC01FalmerValley\n");
+    const auto onlyModded = MakePlan(game, Settings::Load(ini, own));
+    CHECK(onlyModded.worlds.empty());
+    CHECK(onlyModded.discover);
+    CHECK(SelectWorlds(onlyModded, allWorlds, {}).cook.size() == 3);
+}
+
 TEST_CASE("Visits persist once and follow the owner across slot changes and removals", "[synthetic][autocook]") {
     Folder temp;
     const auto profile = temp.path / "cache";

@@ -4,13 +4,15 @@ UE5 Nanite-inspired virtualized meshlet DAGs, continuous screen-space error LOD,
 
 ## One-click mod
 
-Version 0.2.6 fills gaps beyond Skyrim's grass fade, checks local water
-heights for elevated streams, reduces GPU memory use, and fixes plugin
-master detection (USSEP / `Skyrim.ccc` / implicit masters) plus lenient
-skipping of malformed worldspace records. You can exclude individual
-distant meshes, base forms or references in `SkyrimNanite_Custom.ini`.
-See the [INI examples](package/SKSE/Plugins/SkyrimNanite.ini).
-Existing 0.2.1–0.2.5 caches work with the same mods and build settings.
+Version 0.2.7 fixes dark checkerboard and patchy rock/wall artifacts under ENB
+(especially with ENB Terrain Blending) by turning off legacy active-cell
+`ShadowRangeHandoff` depth-pull overdraw by default while keeping distant
+ground shadows active, adds `ExcludeWorlds` in `[Cache]` (EditorIDs or hex
+FormIDs), and updates hardware triangle emission to 32-lane grouping. You can
+also exclude individual distant meshes, base forms or references in
+`SkyrimNanite_Custom.ini`. See the [INI examples](package/SKSE/Plugins/SkyrimNanite.ini).
+Existing 0.2.1–0.2.6 caches work without rebuilding when mods, build settings
+and `ExcludeWorlds` stay unchanged.
 
 Install one zip with Mod Organizer 2 or Vortex and start the game. The
 first launch builds the distance from the installed mods in a small window,

@@ -143,8 +143,10 @@ void Prepare(const fs::path& gameFolder, Startup& s) {
     }
     const auto settings = autocook::Settings::Load(s.ini, s.own);
     const auto plan = autocook::MakePlan(game, settings);
-    if (plan.worlds.empty()) {
-        s.status = "None of the selected DLC worlds are installed";
+    if (plan.worlds.empty() && !plan.discover) {
+        s.status = plan.excludeWorlds.empty()
+            ? "None of the selected DLC worlds are installed"
+            : "All selected worlds are excluded";
         spdlog::info("[Cache] {}", s.status);
         return;
     }

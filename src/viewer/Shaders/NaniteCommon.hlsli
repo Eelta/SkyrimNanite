@@ -18,6 +18,9 @@
 // ---------------------------------------------------------------------------
 #define NANITE_MAX_BUCKETS          64
 #define NANITE_DISPATCH_ROW_GROUPS  32768
+// Indexed emission has at most 2^21 survivors. Narrow rows limit idle
+// groups to 255 when an indirect dispatch overflows the first dimension.
+#define NANITE_INDEX_ROW_GROUPS     256u
 #define NANITE_INVALID_CELL         0xFFFFFFFF
 #define NANITE_CLUSTER_INDEX_MASK   0x00FFFFFF
 #define NANITE_CANDIDATE_DEFERRED   0x80000000
@@ -495,6 +498,15 @@ float3 TransformNormal(NaniteInstance inst, float3 n)
 uint LinearGroupIndex(uint3 groupId)
 {
     return groupId.y * NANITE_DISPATCH_ROW_GROUPS + groupId.x;
+}
+
+uint EmitGroupIndex(uint3 groupId)
+{
+#if NANITE_INDEXED
+    return groupId.y * NANITE_INDEX_ROW_GROUPS + groupId.x;
+#else
+    return LinearGroupIndex(groupId);
+#endif
 }
 
 // ---------------------------------------------------------------------------
