@@ -45,28 +45,29 @@ BuilderActivity Activity(HANDLE job, HANDLE process, const fs::path& log) {
 
 BuilderResult RunBuilder(const fs::path& gameFolder, const fs::path& ini, const std::string& reason, const fs::path& log) {
     const auto virtualExe = gameFolder / L"Data/SKSE/Plugins/SkyrimNanite/Tools/SkyrimNaniteBuilder.exe";
-    // From its real folder it finds the other tools next to it, whatever the mod manager does.
-    auto exe = autocook::PhysicalPath(virtualExe);
-    if (exe.empty()) exe = virtualExe;
+    const bool usvfs = ::GetModuleHandleW(L"usvfs_x64.dll") != nullptr;
     const auto quote = [](const std::wstring& s) { return L" \"" + s + L"\""; };
     auto text = reason;
     std::erase(text, '"');
-    std::wstring command = L"\"" + exe.wstring() + L"\" --game" + quote(gameFolder.wstring()) + L" --ini" + quote(ini.wstring()) +
-                           L" --reason" + quote(autocook::FromUtf8(text).wstring()) + L" --parent " +
-                           std::to_wstring(::GetCurrentProcessId());
-    STARTUPINFOW start{sizeof(start)};
-    start.dwFlags = STARTF_USESHOWWINDOW;
-    start.wShowWindow = SW_SHOWNORMAL;
+    const auto args = L" --game" + quote(gameFolder.wstring()) + L" --ini" + quote(ini.wstring()) +
+                      L" --reason" + quote(autocook::FromUtf8(text).wstring()) + L" --parent " +
+                      std::to_wstring(::GetCurrentProcessId());
     PROCESS_INFORMATION info{};
-    spdlog::info("[Cache] Starting {}", autocook::Utf8(exe));
-    FlushLog();
-    if (!::CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_SUSPENDED, nullptr,
-                          exe.parent_path().c_str(), &start, &info)) {
+    const auto create = [&](const fs::path& exe) -> DWORD {
+        // CreateProcessW can modify its command line, even on a failed attempt.
+        auto command = L"\"" + exe.wstring() + L"\"" + args;
+        STARTUPINFOW start{sizeof(start)};
+        start.dwFlags = STARTF_USESHOWWINDOW;
+        start.wShowWindow = SW_SHOWNORMAL;
+        spdlog::info("[Cache] Starting {} (USVFS={})", autocook::Utf8(exe), usvfs);
+        FlushLog();
+        if (::CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_SUSPENDED, nullptr,
+                             exe.parent_path().c_str(), &start, &info)) return ERROR_SUCCESS;
         const auto error = ::GetLastError();
-        spdlog::error("[Cache] Cannot start {}: error {}", autocook::Utf8(exe), error);
-        const bool missing = error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND || error == ERROR_DIRECTORY;
-        return {missing ? BuilderResult::Missing : BuilderResult::Blocked, error};
-    }
+        spdlog::warn("[Cache] CreateProcessW failed for {} (Win32 error {})", autocook::Utf8(exe), error);
+        return error;
+    };
+    if (auto failure = TryBuilderPaths(virtualExe, autocook::PhysicalPath(virtualExe), usvfs, create)) return *failure;
     Handle process(info.hProcess), thread(info.hThread);
     // Closing the game must not leave a build behind that nobody waits for.
     Handle job(::CreateJobObjectW(nullptr, nullptr));
@@ -128,6 +129,8 @@ void Prepare(const fs::path& gameFolder, Startup& s) {
     const auto id = autocook::ProfileId(game, mo2);
     s.own = autocook::OwnSettings(id);
     const auto config = Config::Load(s.ini, s.own, s.environment);
+    if (std::error_code ec; std::filesystem::is_regular_file(CustomIni(s.ini), ec))
+        spdlog::info("[Config] {} wins over {}", autocook::Utf8(CustomIni(s.ini).filename()), autocook::Utf8(s.ini.filename()));
     if (HasKitCache(game.data)) {
         s.status = "Uses the build in the Data folder, which another mod installed";
         spdlog::info("[Cache] {}", s.status);

@@ -1,4 +1,5 @@
 #include "GroundFade.h"
+#include "HookTargets.h"
 #include "viewer/ThinGrass.h"
 #include "ActiveCellMask.h"
 #include "ParentLod.h"
@@ -24,8 +25,10 @@
 #include "world/WorldCacheFormat.h"
 #include <bit>
 #include "PhotoControls.h"
+#include "../../tests/TestHostShaders.inl"
 #include "TerrainNodeGuards.h"
 #include "WaterReflection.h"
+#include "viewer/NativeLighting.h"
 #include "viewer/TerrainLighting.h"
 #include <catch2/catch_test_macros.hpp>
 #include <d3dcompiler.h>
@@ -34,6 +37,200 @@
 
 using namespace snan::skse;
 using Microsoft::WRL::ComPtr;
+
+TEST_CASE("Deferred pass ownership survives only a verified Community Shaders chain", "[deferred-ownership]") {
+    // Only module identities are used. No shader loader, trampoline or device.
+    int modules[4]{};
+    const auto cs = reinterpret_cast<HMODULE>(&modules[0]);
+    const auto terrain = reinterpret_cast<HMODULE>(&modules[1]);
+    const auto game = reinterpret_cast<HMODULE>(&modules[2]);
+    const auto self = reinterpret_cast<HMODULE>(&modules[3]);
+    snan::viewer::DeferredPassOwnership pass;
+    // The anchor stays with the game unless a section says otherwise, so only the call itself counts.
+    const auto owns = [&](HMODULE renderer, HMODULE site, bool plugin, HMODULE anchor) {
+        return pass.OwnsCall({.renderer = renderer, .game = game, .self = self, .site = site, .anchor = anchor, .sitePlugin = plugin});
+    };
+    const auto dormant = [&](HMODULE renderer, HMODULE site, HMODULE anchor) {
+        return pass.Dormant({.renderer = renderer, .game = game, .self = self, .site = site, .anchor = anchor});
+    };
+    SECTION("Direct CS at DataLoaded also works without the earlier observation") {
+        CHECK(owns(cs, cs, true, cs));
+        CHECK(owns(cs, cs, false, game));
+        CHECK_FALSE(owns(cs, terrain, true, game));
+        CHECK_FALSE(dormant(cs, cs, cs));
+    }
+    SECTION("A later SKSE plugin wraps the CS call observed at PostPostLoad") {
+        pass.ObservePostPostLoad(cs, cs);
+        CHECK(owns(cs, terrain, true, game));
+        CHECK_FALSE(owns(cs, game, false, game));
+        CHECK_FALSE(owns(cs, nullptr, true, game));
+        CHECK_FALSE(owns(nullptr, terrain, true, game));
+        CHECK_FALSE(owns(game, terrain, true, terrain));
+    }
+    SECTION("The other call that CS patches shows that it is behind a third mod") {
+        // Also for a mod that was there before our own look at PostPostLoad, and for one that is no SKSE plugin.
+        pass.ObservePostPostLoad(cs, terrain);
+        CHECK(owns(cs, terrain, true, cs));
+        CHECK(owns(cs, terrain, false, cs));
+        CHECK_FALSE(owns(cs, terrain, true, terrain));
+        CHECK_FALSE(owns(cs, terrain, true, nullptr));
+        // Not for a call that went back to the game, our own hook, an unknown stub or a missing renderer.
+        CHECK_FALSE(owns(cs, game, false, cs));
+        CHECK_FALSE(owns(cs, self, true, cs));
+        CHECK_FALSE(owns(cs, nullptr, false, cs));
+        CHECK_FALSE(owns(nullptr, terrain, true, nullptr));
+        CHECK_FALSE(dormant(cs, terrain, cs));
+        CHECK_FALSE(dormant(cs, game, cs));
+    }
+    SECTION("CS that turned its own hooks off is refused and recognized") {
+        // As without EngineFixes.dll: it is loaded, and both calls are still the game's.
+        pass.ObservePostPostLoad(cs, game);
+        CHECK_FALSE(owns(cs, game, false, game));
+        CHECK(dormant(cs, game, game));
+        CHECK_FALSE(dormant(nullptr, game, game));
+        CHECK_FALSE(dormant(cs, nullptr, nullptr));
+        // Another mod at the call does not make it a deferred pass.
+        CHECK_FALSE(owns(cs, terrain, true, game));
+    }
+    SECTION("ENB with a dormant CS DLL has no deferred pass") {
+        pass.ObservePostPostLoad(cs, game);
+        const bool owned = owns(cs, terrain, true, game);
+        CHECK_FALSE(owned);
+        LightingFallback lighting;
+        lighting.SetHost({.loaded = true, .enb = true, .ownsPass = owned});
+        CHECK_FALSE(lighting.CommunityShaders());
+    }
+}
+
+TEST_CASE("A hooked call is followed to its module through every known kind of stub", "[deferred-ownership]") {
+    using namespace snan::skse::safe_hook;
+    constexpr std::size_t size = 4096;
+    struct Code {
+        std::uint8_t* at = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, size, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+        ~Code() { VirtualFree(at, 0, MEM_RELEASE); }
+        std::uintptr_t Address(std::size_t offset) const { return reinterpret_cast<std::uintptr_t>(at + offset); }
+        void Write(std::size_t offset, std::initializer_list<int> bytes) {
+            for (const int b : bytes) at[offset++] = static_cast<std::uint8_t>(b);
+        }
+        void Relative(std::size_t offset, int opcode, std::size_t to) {
+            const auto rel = static_cast<std::int32_t>(to) - static_cast<std::int32_t>(offset + 5);
+            Write(offset, {opcode});
+            std::memcpy(at + offset + 1, &rel, 4);
+        }
+        void Absolute(std::size_t offset, std::initializer_list<int> before, std::uintptr_t to, std::initializer_list<int> after = {}) {
+            Write(offset, before);
+            std::memcpy(at + offset + before.size(), &to, 8);
+            Write(offset + before.size() + 8, after);
+        }
+    } code;
+    REQUIRE(code.at);
+    const auto system = GetModuleHandleW(L"ntdll.dll");
+    const auto target = reinterpret_cast<std::uintptr_t>(GetProcAddress(system, "NtClose"));
+    REQUIRE(target);
+    code.Relative(0, 0xE8, 64);
+    CHECK(DirectCallTarget(code.Address(0)) == code.Address(64));
+    CHECK(CallOwner(code.Address(0)) == nullptr); // Nothing at the stub yet.
+
+    SECTION("jmp [rip], as SKSE's trampoline and Community Shaders write it") {
+        code.Absolute(64, {0xFF, 0x25, 0, 0, 0, 0}, target);
+        CHECK(EntryJumpTarget(code.Address(64)) == target);
+    }
+    SECTION("mov rax, imm64; jmp rax") { code.Absolute(64, {0x48, 0xB8}, target, {0xFF, 0xE0}); }
+    SECTION("mov r10, imm64; jmp r10") { code.Absolute(64, {0x49, 0xBA}, target, {0x41, 0xFF, 0xE2}); }
+    SECTION("mov r11, imm64; jmp r11") { code.Absolute(64, {0x49, 0xBB}, target, {0x41, 0xFF, 0xE3}); }
+    SECTION("the shortest form at the very end of its memory") {
+        code.Relative(0, 0xE8, size - 12);
+        code.Absolute(size - 12, {0x48, 0xB8}, target, {0xFF, 0xE0});
+    }
+    SECTION("one mod in front of another") {
+        code.Relative(64, 0xE9, 128);
+        code.Absolute(128, {0x49, 0xBB}, code.Address(192), {0x41, 0xFF, 0xE3});
+        code.Absolute(192, {0xFF, 0x25, 0, 0, 0, 0}, target);
+    }
+    CHECK(CallOwner(code.Address(0)) == system);
+
+    // What is not such a call or stub has no owner, and a circle ends.
+    code.Relative(0, 0xE8, 64);
+    code.Absolute(64, {0x48, 0xB8}, target, {0xFF, 0xE1}); // jmp rcx
+    CHECK(CallOwner(code.Address(0)) == nullptr);
+    code.Absolute(64, {0x49, 0xBA}, target, {0x41, 0xFF, 0xE3}); // loads r10, jumps to r11
+    CHECK(CallOwner(code.Address(0)) == nullptr);
+    code.Absolute(64, {0x48, 0xB8}, 16, {0xFF, 0xE0});
+    CHECK(CallOwner(code.Address(0)) == nullptr);
+    code.Relative(64, 0xE9, 128);
+    code.Relative(128, 0xE9, 64);
+    CHECK(CallOwner(code.Address(0)) == nullptr);
+    code.Relative(0, 0xE9, 64);
+    CHECK(CallOwner(code.Address(0)) == nullptr);
+    CHECK(CallOwner(0) == nullptr);
+    CHECK(FormatEntryBytesHex(code.Address(0), 2) == "E9 3B");
+    CHECK(FormatEntryBytesHex(16, 2) == "<unreadable>");
+}
+
+TEST_CASE("Open Shaders keeps its runtime switch for linear lighting and compiles without a warning", "[community-lighting]") {
+    namespace fs = std::filesystem;
+    struct Folder {
+        fs::path path = fs::current_path() / ("open-shaders-" + std::to_string(GetCurrentProcessId()));
+        ~Folder() { std::error_code ec; fs::remove_all(path, ec); }
+    } folder;
+    const auto host = folder.path / "Shaders", plugin = folder.path / "SKSE/SkyrimNanite";
+    const auto settings = folder.path / "SKSE/CommunityShaders/SettingsUser.json";
+    const auto shaders = fs::path(PROJECT_ROOT) / "src/viewer/Shaders";
+    fs::create_directories(host);
+    fs::create_directories(plugin / "Shaders");
+    fs::create_directories(settings.parent_path());
+    fs::copy_file(shaders / "NativeSurface.hlsli", plugin / "Shaders/NativeSurface.hlsli");
+    WriteOpenShadersHost(host);
+    std::string error, warnings;
+    UINT mipBiasRow = 36;
+    // The macros of the real build, checked in front of the real shader.
+    const auto compile = [&](std::string_view contract) {
+        std::ofstream(plugin / "Shaders/CommunityLighting.hlsl") << contract << '\n' << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
+        error = warnings = {};
+        return snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings).has_value();
+    };
+    constexpr auto dynamic = R"(
+#if !defined(SNAN_DYNAMIC_LL) || !defined(SNAN_COLOR_MANAGEMENT) || !defined(SNAN_TONEMAP_OWNER) || !defined(GRASS_LIGHTING) || !defined(IBL)
+#error Expected Open Shaders with all of its features
+#endif
+#if defined(ENABLE_LL) || defined(ENABLE_ACESCG)
+#error The host defines these itself
+#endif)";
+    for (const auto* json : {"{}", R"({"General":{"Post Processing Mode":"PostProcessing"},"Linear Lighting":{"enableACEScg":true}})",
+                             R"({"Disable at Boot":{"LinearLighting":true}})"}) {
+        CAPTURE(json);
+        std::ofstream(settings) << json;
+        const bool compiled = compile(dynamic);
+        INFO(error);
+        REQUIRE(compiled);
+        CHECK(warnings == "");
+        CHECK(error == "");
+        CHECK(mipBiasRow == 0);
+    }
+    // Before 2.27 there was no adapter.
+    fs::rename(host / "Common/ColorManagement.hlsli", host / "adapter");
+    const bool older = compile("#if !defined(SNAN_DYNAMIC_LL) || defined(SNAN_COLOR_MANAGEMENT)\n#error Expected Open Shaders without the adapter\n#endif");
+    INFO(error);
+    REQUIRE(older);
+    CHECK(warnings == "");
+    fs::rename(host / "adapter", host / "Common/ColorManagement.hlsli");
+    // The same headers taken for Community Shaders 2.x. This is what 0.2.4 did.
+    std::string color{std::istreambuf_iterator<char>(std::ifstream(host / "Common/Color.hlsli").rdbuf()), {}};
+    const auto name = color.find("float3 DiffuseToWorking(");
+    REQUIRE(name != color.npos);
+    std::ofstream(host / "Common/Color.hlsli") << color.insert(name + 6, " ");
+    std::ofstream(settings) << "{}";
+    CHECK_FALSE(compile("#if defined(SNAN_DYNAMIC_LL) || !defined(ENABLE_LL)\n#error Expected the compile time switch\n#endif"));
+    CHECK(error.contains("ENABLE_LL"));
+    CHECK(error.contains("DiffuseToWorking"));
+    // Community Shaders 2.x itself keeps its compile time switch.
+    for (const auto* feature : {"IBL", "GrassLighting"}) fs::remove_all(host / feature);
+    WriteTestHostShaders(host / "Common");
+    std::ofstream(host / "Common/ColorManagement.hlsli") << '\n'; // Its Color.hlsli has everything.
+    const bool community = compile("#if defined(SNAN_DYNAMIC_LL) || !defined(ENABLE_LL)\n#error Expected Community Shaders\n#endif");
+    INFO(error);
+    CHECK(community);
+}
 
 TEST_CASE("Session support block contains the selected renderer and excludes profile paths", "[stability]") {
     diagnostics::Session session;
@@ -499,6 +696,74 @@ TEST_CASE("Without native grass ours follows the objects", "[grass-handoff]") {
     tracker.Update(0., cells, 0., mask);
     CHECK_FALSE(mask.IsVisible(0, 0));
     CHECK(mask.IsVisible(1, 0));
+}
+
+TEST_CASE("DynDOLOD windmill fans hand off only while their replacement is live", "[object-handoff][spin-handoff]") {
+    using snan::viewer::MakeSkyrimRefTransform;
+    using snan::viewer::SceneInstance;
+    // Tamriel Pelagia and Battle-Born. DynDOLOD.esm replaces these temporary
+    // REFRs with buried XMarkers. The ESP's new FullLOD refs retain their poses
+    // (including Pelagia's .81 scale), with slightly rounded angles.
+    constexpr std::uint32_t tamriel = 0x3c, pelagia = 0x96272, battleBorn = 0xc8e6b;
+    constexpr std::uint32_t livePelagia = 0xae0e6147, liveBattleBorn = 0xae0e5da9;
+    const float p[]{19353.375f, -18577.371f, -3727.9143f}, b[]{33187.56f, -7081.2446f, -3632.9368f};
+    const auto pose = [](const float* position, float angle, float scale) {
+        const float rotation[]{0.f, 0.f, angle};
+        return MakeSkyrimRefTransform(position, rotation, scale);
+    };
+    SceneInstance fan, other, tower;
+    fan.formId = pelagia;
+    fan.world = pose(p, 4.35058975f, .81f);
+    fan.spin.omega = 1.f;
+    other.formId = battleBorn;
+    other.world = pose(b, 2.41318703f, 1.f);
+    other.spin.omega = -.3f;
+    tower.formId = 0x5ca6c;
+    tower.world = fan.world; // Even a static sharing the origin must not be matched.
+    const std::array cooked{other, fan, tower, fan}; // includes a split animated placement
+    const std::array proxies{DynamicLodPlacement{tamriel, liveBattleBorn, pose(b, 2.41318631f, 1.f)},
+                             DynamicLodPlacement{tamriel, livePelagia, pose(p, 4.35058928f, .81f)}};
+    const auto bound = BindSpins(tamriel, cooked, proxies).replacements;
+    REQUIRE(bound.size() == 2);
+    CHECK(bound[0].cooked == pelagia);
+    CHECK(bound[0].live == livePelagia);
+    CHECK(bound[1].cooked == battleBorn);
+    CHECK(bound[1].live == liveBattleBorn);
+
+    SpinHandoff handoff;
+    const std::array native{tower.formId, 0xf0000u};
+    const auto one = handoff.Hidden(native, bound, [](auto id) { return id == livePelagia; });
+    CHECK(std::ranges::equal(one, std::array{tower.formId, pelagia, 0xf0000u}));
+    // A city using the parent dataset has no ordinary live-reference scan.
+    const auto both = handoff.Hidden({}, bound, [](auto) { return true; });
+    CHECK(std::ranges::equal(both, std::array{pelagia, battleBorn}));
+    const auto distant = handoff.Hidden(native, bound, [](auto) { return false; });
+    CHECK(std::ranges::equal(distant, native));
+    CHECK(handoff.Hidden({}, bound, [](auto) { return false; }).empty());
+    const std::array alreadyHidden{pelagia, battleBorn};
+    CHECK(std::ranges::equal(handoff.Hidden(alreadyHidden, bound, [](auto) { return true; }), alreadyHidden));
+
+    CHECK(BindSpins(0x1a26f, cooked, proxies).replacements.empty());
+    const auto vanilla = BindSpins(tamriel, cooked, {});
+    CHECK(vanilla.replacements.empty());
+    CHECK(vanilla.Spinning(pelagia));
+    CHECK(vanilla.Spinning(battleBorn));
+    CHECK_FALSE(vanilla.Spinning(tower.formId));
+    CHECK(vanilla.originals.size() == 2);
+    auto regenerated = proxies;
+    regenerated[0].form = 0xac0c957d;
+    regenerated[1].form = 0xac0c98ea;
+    const auto rebound = BindSpins(tamriel, cooked, regenerated).replacements;
+    REQUIRE(rebound.size() == 2);
+    CHECK(rebound[0].live == regenerated[1].form);
+    CHECK(rebound[1].live == regenerated[0].form);
+    auto unrelated = proxies;
+    unrelated[0].transform._43 += 1.f;
+    unrelated[1].transform = pose(p, 4.f, .81f);
+    CHECK(BindSpins(tamriel, cooked, unrelated).replacements.empty());
+    auto ambiguous = cooked;
+    ambiguous[3].formId = 0x1234;
+    CHECK(BindSpins(tamriel, ambiguous, proxies).replacements.size() == 1);
 }
 
 TEST_CASE("Object handoff follows each eligible REFR including split geometry", "[object-handoff]") {
@@ -2166,6 +2431,133 @@ TEST_CASE("The shipped INI picks settings for the renderer and the build, and th
     CHECK(reset->debugSplitFeatherPx == 0.f);
     CHECK_FALSE(reset->debugSplitSweep);
     CHECK(reset->BenchmarkPreset() == enb->BenchmarkPreset());
+}
+
+TEST_CASE("SkyrimNanite_Custom.ini wins over the shipped INI, and the panel's choices win over both", "[config]") {
+    namespace fs = std::filesystem;
+    struct Folder {
+        fs::path path = fs::current_path() / ("custom-ini-" + std::to_string(GetCurrentProcessId()));
+        ~Folder() { std::error_code ec; fs::remove_all(path, ec); }
+    } folder;
+    const auto text = [](const fs::path& file) {
+        std::ifstream in(file, std::ios::binary);
+        return std::string{std::istreambuf_iterator<char>(in), {}};
+    };
+    const auto shipped = fs::path(PROJECT_ROOT) / "package/SKSE/Plugins/SkyrimNanite.ini";
+    CHECK(CustomIni(L"D:/Data/SKSE/Plugins/SkyrimNanite.ini") == L"D:/Data/SKSE/Plugins/SkyrimNanite_Custom.ini");
+    CHECK(CustomIni({}).empty());
+    CHECK_FALSE(fs::exists(CustomIni(shipped))); // A release with this file would replace the user's.
+
+    const auto ini = folder.path / "Data/SkyrimNanite.ini", custom = CustomIni(ini);
+    const auto own = folder.path / "user/profile.ini"; // Nobody has made this folder yet.
+    fs::create_directories(ini.parent_path());
+    fs::copy_file(shipped, ini);
+    const auto load = [&] {
+        auto config = Config::Load(ini, own, {.enb = true});
+        REQUIRE(config);
+        return *config;
+    };
+    const auto before = load();
+    CHECK(before.grassBrightness == 1.f);
+    CHECK(before.groundShadows);
+
+    const std::string mine = "; my values\r\n[SkyrimNanite]\r\nGrassBrightness=1.4\r\nGroundShadows=false\r\nToggleKey=Ctrl+F6\r\n"
+                             "GrassMaxDistance=auto\r\n[Cache]\r\nCachePath=D:\\Mine\r\n";
+    std::ofstream(custom, std::ios::binary) << mine;
+    auto config = load();
+    CHECK(config.grassBrightness == 1.4f);
+    CHECK_FALSE(config.groundShadows);
+    CHECK(config.toggleKey == Hotkey{VK_F6, true, false, false});
+    CHECK(config.grassMaxDistance == 47000.f); // auto means the same in every file.
+    CHECK(config.enbLighting);                 // Not in the file, so as shipped.
+    CHECK(config.menuKey == before.menuKey);
+
+    // Saving from the panel. An update may replace the first file, and the second is the user's alone.
+    const std::vector<Config::Change> first{{"SkyrimNanite", "GrassBrightness", "0.80"}, {"Cache", "Detail", "high"}};
+    REQUIRE(Config::Save(own, first));
+    CHECK(load().grassBrightness == .8f);
+    CHECK_FALSE(load().groundShadows);
+    const std::vector<Config::Change> second{{"SkyrimNanite", "GroundShadows", "true"}};
+    REQUIRE(Config::Save(own, second));
+    CHECK(load().groundShadows);
+    CHECK(load().grassBrightness == .8f); // Earlier choices stay.
+    CHECK(text(custom) == mine);
+    CHECK(text(ini) == text(shipped));
+    const std::vector<Config::Change> back{{"SkyrimNanite", "GrassBrightness", ""}};
+    REQUIRE(Config::Save(own, back));
+    CHECK(load().grassBrightness == 1.4f);
+
+    // Undo my changes goes back to the user's file, not past it.
+    REQUIRE(Config::Save(own, {}, true));
+    config = load();
+    CHECK(config.grassBrightness == 1.4f);
+    CHECK_FALSE(config.groundShadows);
+    CHECK(text(custom) == mine);
+    // It does not stand in for a missing INI.
+    fs::remove(ini);
+    CHECK_FALSE(Config::Load(ini, own));
+    fs::copy_file(shipped, ini);
+    fs::remove(custom);
+    CHECK(load().BenchmarkPreset() == before.BenchmarkPreset());
+}
+
+TEST_CASE("Two keys open the settings, and the second gives way to an older one", "[config]") {
+    const auto path = std::filesystem::current_path() / ("menu-keys-" + std::to_string(GetCurrentProcessId()) + ".ini");
+    struct Cleanup {
+        std::filesystem::path path;
+        ~Cleanup() { std::error_code ec; std::filesystem::remove(path, ec); }
+    } cleanup{path};
+    const auto load = [&](std::string_view keys) {
+        std::ofstream(path) << "[SkyrimNanite]\n" << keys;
+        auto config = Config::Load(path);
+        REQUIRE(config);
+        return *config;
+    };
+    const Hotkey home{VK_HOME, false, true, false}, compact{'N', true, true, false};
+    for (const auto& c : {Config{}, load(""), *Config::Load(std::filesystem::path(PROJECT_ROOT) / "package/SKSE/Plugins/SkyrimNanite.ini")}) {
+        CHECK(c.menuKey == home);
+        CHECK(c.compactMenuKey == compact);
+        CHECK(c.MenuKeys() == "Shift+Home or Ctrl+Shift+N");
+    }
+    CHECK(load("CompactMenuKey=Alt+Shift+P\n").compactMenuKey == Hotkey{'P', false, true, true});
+    CHECK(load("CompactMenuKey=nonsense\n").compactMenuKey == compact);
+    CHECK(load("CompactMenuKey=none\n").MenuKeys() == "Shift+Home");
+    CHECK(load("MenuKey=none\n").MenuKeys() == "Ctrl+Shift+N");
+    CHECK(load("MenuKey=none\nCompactMenuKey=none\n").MenuKeys().empty());
+    // Someone may have these keys in use since before there was a second one.
+    CHECK(load("MenuKey=Ctrl+Shift+N\n").MenuKeys() == "Ctrl+Shift+N");
+    const auto taken = load("ToggleKey=Ctrl+Shift+N\n");
+    CHECK(taken.toggleKey == compact);
+    CHECK(taken.compactMenuKey == Hotkey{});
+
+    // A keyboard with these keys down.
+    std::vector<int> keys;
+    const auto down = [&](int key) { return std::ranges::find(keys, key) != keys.end(); };
+    bool homeHeld{}, compactHeld{};
+    const auto press = [&](std::vector<int> now) {
+        keys = std::move(now);
+        const bool first = home.Pressed(down, homeHeld), second = compact.Pressed(down, compactHeld);
+        return std::pair{first, second};
+    };
+    using Result = std::pair<bool, bool>;
+    CHECK(press({VK_SHIFT, VK_HOME}) == Result{true, false});
+    CHECK(press({VK_SHIFT, VK_HOME}) == Result{false, false}); // Once for each press.
+    CHECK(press({VK_SHIFT}) == Result{false, false});
+    CHECK(press({VK_SHIFT, VK_HOME}) == Result{true, false});
+    CHECK(press({}) == Result{false, false});
+    CHECK(press({VK_CONTROL, VK_SHIFT}) == Result{false, false});
+    CHECK(press({VK_CONTROL, VK_SHIFT, 'N'}) == Result{false, true});
+    CHECK(press({}) == Result{false, false});
+    // Other modifiers belong to other mods. Adding the right ones later is no new press.
+    for (const auto& other : std::vector<std::vector<int>>{{'N'}, {VK_SHIFT, 'N'}, {VK_CONTROL, 'N'}, {VK_CONTROL, VK_SHIFT, VK_MENU, 'N'},
+                                                           {VK_HOME}, {VK_CONTROL, VK_SHIFT, VK_HOME}, {VK_SHIFT, VK_MENU, VK_HOME}}) {
+        CHECK(press(other) == Result{false, false});
+        CHECK(press({VK_CONTROL, VK_SHIFT, other.back()}) == Result{false, false});
+        CHECK(press({}) == Result{false, false});
+    }
+    bool held{};
+    keys = {0};
+    CHECK_FALSE(Hotkey{}.Pressed(down, held)); // A key that is switched off.
 }
 
 TEST_CASE("Hotkeys are read as they are written") {

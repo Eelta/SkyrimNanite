@@ -2,6 +2,7 @@
 #include "Startup.h"
 #include "RasterStatus.h"
 #include <d3d11.h>
+#include <array>
 #include <optional>
 #include <string>
 #include <vector>
@@ -11,11 +12,7 @@ namespace snan::skse {
 // is open, and needs no other mod. Game thread only.
 class SettingsPanel {
   public:
-    struct Change {
-        const char* section;
-        const char* key;
-        std::string value; // Empty goes back to the mod's own setting.
-    };
+    using Change = Config::Change;
     // Drags affect the next frame. Only released values reach the player's INI.
     struct Preview {
         std::optional<float> grassBrightness, debugSplit, debugSplitFeatherPx;
@@ -41,7 +38,7 @@ class SettingsPanel {
     static bool ListenToInput();
     static bool Open();
     // Presses of these stay between the player and this mod. F9 alone would load the last quicksave.
-    static void KeepKeys(const Hotkey& menu, const Hotkey& toggle);
+    static void KeepKeys(const std::array<Hotkey, 3>& keys);
     static void Toggle();
     static Result Draw(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11RenderTargetView* target, const View& view);
     static void Shutdown();

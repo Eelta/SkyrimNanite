@@ -1,5 +1,5 @@
 #include "viewer/D3D11NaniteRenderer.h"
-#include "viewer/StandaloneD3D11.h"
+#include "TestDevice.h"
 #include "world/FxCatalog.h"
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_message.hpp>
@@ -17,8 +17,7 @@ TEST_CASE("Changing cell owners blends only matching surfaces and preserves dept
 {
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
-    UINT flags = D3D11_CREATE_DEVICE_DEBUG;
-    if (FAILED(CreateStandaloneDevice(flags, &dev, &ctx))) SKIP("No D3D11 adapter");
+    test::MakeDevice(dev, ctx);
     constexpr UINT size = 64;
     auto surface = [&](DXGI_FORMAT format, UINT bind) {
         D3D11_TEXTURE2D_DESC d{};

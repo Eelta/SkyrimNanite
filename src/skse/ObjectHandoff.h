@@ -11,6 +11,30 @@
 #include <vector>
 
 namespace snan::skse {
+struct SpinReplacement {
+    std::uint32_t cooked{}, live{};
+};
+
+// FullLOD proxies can attach or disappear without a cell crossing. Check only
+// matched references, including when a city is displaying its parent's dataset.
+// Both inputs are sorted by cooked FormID. Keep the original span when possible.
+class SpinHandoff {
+  public:
+    template<class Visible>
+    std::span<const std::uint32_t> Hidden(std::span<const std::uint32_t> native,
+                                          std::span<const SpinReplacement> replacements, Visible visible) {
+        live_.clear();
+        for (const auto& [cooked, proxy] : replacements)
+            if ((live_.empty() || live_.back() != cooked) && visible(proxy)) live_.push_back(cooked);
+        if (live_.empty()) return native;
+        merged_.clear();
+        std::ranges::set_union(native, live_, std::back_inserter(merged_));
+        return merged_;
+    }
+  private:
+    std::vector<std::uint32_t> live_, merged_;
+};
+
 enum class LodDraw { None, Objects, Trees };
 // The game's distant objects hang below its own LOD nodes and belong to no reference. A material alone proves
 // nothing: a full model can use one too, as the aqueduct of Northern Scenery does, and must stay visible.

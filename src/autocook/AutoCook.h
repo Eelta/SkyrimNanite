@@ -19,7 +19,8 @@ enum class Detail { Auto, High, Balanced };
 Detail ParseDetail(std::string_view text);
 const char* Name(Detail detail);
 
-// Section [Cache] of SkyrimNanite.ini, then of the user's own file for this profile.
+// Section [Cache] of SkyrimNanite.ini, then of SkyrimNanite_Custom.ini next to it, then of what the player chose in
+// the builder's window for all profiles, and in the game for this one. Later files win.
 struct Settings {
     bool automatic = true;
     bool seasons = true;

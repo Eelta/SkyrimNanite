@@ -1,6 +1,6 @@
 #include "viewer/LandPass.h"
 #include "viewer/D3D11NaniteRenderer.h"
-#include "viewer/StandaloneD3D11.h"
+#include "TestDevice.h"
 #include "pipeline/DistantTextureAtlas.h"
 #include "world/LandSurface.h"
 #include <catch2/catch_test_macros.hpp>
@@ -62,8 +62,7 @@ TEST_CASE("LAND pass draws painted quadrants while preserving near depth, native
     REQUIRE(world::SaveLandSurface(files.root / "world.land", land, {atlas.paths, atlas.pixels}, 60, 17) == 2);
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
-    UINT flags = 0;
-    if (FAILED(CreateStandaloneDevice(flags, &dev, &ctx))) SKIP("No hardware D3D11 adapter");
+    test::MakeDevice(dev, ctx, 0);
     auto pass = LandPass::Load(dev.Get(), StandaloneShaders(SNAN_SHADER_DIR), files.root, 60, 17);
     REQUIRE(pass);
     constexpr UINT side = 64;

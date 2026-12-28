@@ -1,5 +1,5 @@
 #include "viewer/D3D11NaniteRenderer.h"
-#include "viewer/StandaloneD3D11.h"
+#include "TestDevice.h"
 #include <catch2/catch_message.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <array>
@@ -13,8 +13,7 @@ TEST_CASE("Predictive streaming refines the first visible frame of a camera turn
 {
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
-    UINT flags = D3D11_CREATE_DEVICE_DEBUG;
-    if (FAILED(CreateStandaloneDevice(flags, &dev, &ctx))) SKIP("No D3D11 adapter");
+    test::MakeDevice(dev, ctx);
     constexpr UINT size = 128;
     D3D11_TEXTURE2D_DESC desc{};
     desc.Width = desc.Height = size;

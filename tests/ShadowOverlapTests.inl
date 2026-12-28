@@ -4,8 +4,7 @@ TEST_CASE("Shadow overlap keeps a native edge caster without duplicating its col
 {
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
-    UINT flags = D3D11_CREATE_DEVICE_DEBUG;
-    if (FAILED(CreateStandaloneDevice(flags, &dev, &ctx))) SKIP("No D3D11 adapter");
+    test::MakeDevice(dev, ctx);
     constexpr unsigned size = 128;
     auto color = MakeColorTarget(dev.Get(), size, size, DXGI_FORMAT_R16G16B16A16_FLOAT);
     auto depth = MakeDepthTarget(dev.Get(), size, size);

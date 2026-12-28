@@ -13,10 +13,7 @@ TEST_CASE("Two full index windows double the cold triangle limit without growing
     if (forceFallback) cfg.survivorCapacity = (1u << 22) + 1u; // exceeds the indexed slot limit
     D3D11NaniteRenderer r;
     std::string err;
-    if (!r.Initialize(cfg, &err)) {
-        if (err.find("D3D11CreateDevice") != std::string::npos) SKIP("No hardware adapter");
-        FAIL(err);
-    }
+    test::CheckInitialized(r.Initialize(cfg, &err), err);
     REQUIRE(r.IndexedObjects() == !forceFallback);
     REQUIRE(r.CompactWorkBuffers() == !forceFallback);
     CHECK(r.VisibleTriangleCapacity() == (forceFallback ? original : 2u * original));
@@ -118,10 +115,7 @@ TEST_CASE("Compact object indices preserve capacity through a cold start and Hi-
         cfg.visibleTriangleCapacity = limit;
         D3D11NaniteRenderer r;
         std::string err;
-        if (!r.Initialize(cfg, &err)) {
-            if (err.find("D3D11CreateDevice") != std::string::npos) SKIP("No hardware adapter");
-            FAIL(err);
-        }
+        test::CheckInitialized(r.Initialize(cfg, &err), err);
         REQUIRE(r.IndexedObjects());
         REQUIRE(r.CompactWorkBuffers() == (windows > 1));
         REQUIRE(r.IndexWindowCount() == windows);

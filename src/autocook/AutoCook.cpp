@@ -1,5 +1,6 @@
 #include "AutoCook.h"
 #include "pipeline/ProfileSources.h"
+#include "skse/Config.h"
 #include "skse/SessionDiagnostics.h"
 #include "world/EsmWorldScanner.h"
 #ifndef NOMINMAX
@@ -163,7 +164,7 @@ const char* Name(Detail detail) {
 
 Settings Settings::Load(const fs::path& ini, const fs::path& own) {
     Settings s;
-    for (const auto& file : {ini, GlobalSettings(), own}) {
+    for (const auto& file : {ini, skse::CustomIni(ini), GlobalSettings(), own}) {
         if (file.empty()) continue;
         CSimpleIniA in(true);
         if (in.LoadFile(file.c_str()) < 0) continue;

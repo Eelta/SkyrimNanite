@@ -40,12 +40,12 @@ ImGuiKey Translate(std::uint32_t scan) {
     }
 }
 
-// Both shortcuts, packed so that the input thread can read them at any time.
+// The shortcuts, packed so that the input thread can read them at any time.
 struct OwnKey {
     std::atomic<std::uint32_t> packed{};
     bool held{};
 };
-std::array<OwnKey, 2> ownKeys;
+std::array<OwnKey, 3> ownKeys;
 
 std::uint32_t Pack(const Hotkey& h) {
     if (!h.key) return 0;
@@ -327,11 +327,12 @@ void Contents(const SettingsPanel::View& v, SettingsPanel::Result& r) {
 
     ImGui::Separator();
     if (ImGui::Button("Undo my changes")) r.reset = true;
-    Hint("Goes back to the settings the mod came with.");
+    Hint("Goes back to SkyrimNanite.ini, and to your SkyrimNanite_Custom.ini if you have one.");
     ImGui::SameLine();
     if (ImGui::Button("Close")) open.store(false);
     ImGui::SameLine();
-    ImGui::TextDisabled("Esc or %s", s.menuKey.Text().c_str());
+    const auto keys = s.MenuKeys();
+    ImGui::TextDisabled(keys.empty() ? "Esc" : "Esc or %s", keys.c_str());
 }
 } // namespace
 
@@ -341,9 +342,8 @@ bool SettingsPanel::ListenToInput() {
     devices->PrependEventSink<RE::InputEvent*>(&listener);
     return true;
 }
-void SettingsPanel::KeepKeys(const Hotkey& menu, const Hotkey& toggle) {
-    ownKeys[0].packed.store(Pack(menu));
-    ownKeys[1].packed.store(Pack(toggle));
+void SettingsPanel::KeepKeys(const std::array<Hotkey, 3>& keys) {
+    for (std::size_t i = 0; i < keys.size(); ++i) ownKeys[i].packed.store(Pack(keys[i]));
 }
 bool SettingsPanel::Open() { return open.load(std::memory_order_relaxed); }
 void SettingsPanel::Toggle() {

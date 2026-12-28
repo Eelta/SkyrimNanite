@@ -8,6 +8,8 @@ namespace snan::skse {
 void InstallEarlyHooks(Startup startup, std::unique_ptr<IRuntimeNaniteBackend> backend = {});
 // Any thread. The build that was checked at startup turned out not to match the loaded game.
 void ReportStaleBuild(const std::string& reason);
+// Observe Community Shaders before DataLoaded plugins can wrap its deferred pass.
+void ObserveNativeLightingHook();
 void InstallLateHooks();
 void InvalidateWorld(bool loadingSave);
 // Seasons of Skyrim keeps a season per save. An empty name starts a new game.

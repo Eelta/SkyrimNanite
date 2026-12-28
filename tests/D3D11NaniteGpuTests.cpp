@@ -1,4 +1,4 @@
-// SkyrimNanite Stage 1 - headless D3D11 GPU tests (real hardware adapter; skipped only if none exists).
+// SkyrimNanite Stage 1 - headless D3D11 tests. They run on the software device unless TestDevice.h is told otherwise.
 
 #include "viewer/BenchmarkSamples.h"
 #include "viewer/MaterialDetail.h"
@@ -8,7 +8,7 @@
 #include "world/FxCatalog.h"
 #include "world/EmittanceCatalog.h"
 #include "world/EsmWorldScanner.h"
-#include "viewer/StandaloneD3D11.h"
+#include "TestDevice.h"
 #include "viewer/ReplayFrame.h"
 #include "viewer/TreeCanopy.h"
 #include "viewer/TreeSupport.h"
@@ -48,12 +48,7 @@ namespace
         cfg.height = h;
         cfg.indexedObjects = indexedObjects;
         std::string err;
-        if (!r->Initialize(cfg, &err)) {
-            if (err.find("D3D11CreateDevice") != std::string::npos) {
-                SKIP("No hardware D3D11 adapter available: " << err);
-            }
-            FAIL("Renderer initialization failed: " << err);
-        }
+        test::CheckInitialized(r->Initialize(cfg, &err), err);
         return r;
     }
 
@@ -99,6 +94,62 @@ namespace
         }
         return r.ReadbackLastFrameStats();
     }
+
+    // SNAN_REQUIRE_NVAPI=1 makes a fallback to SM5 a failure. The software device never has the extension.
+    void CheckRequiredNvapi(D3D11NaniteRenderer& r)
+    {
+        if (!GetEnvironmentVariableW(L"SNAN_REQUIRE_NVAPI", nullptr, 0)) return;
+        if (test::IsSoftware(r.Device())) {
+            CHECK_FALSE(r.UsingNvapiRaster());
+            WARN("SNAN_REQUIRE_NVAPI skipped: NVAPI needs the real adapter. Set SNAN_TEST_D3D11_HW=1 as well.");
+            return;
+        }
+        REQUIRE(r.UsingNvapiRaster());
+    }
+}
+
+TEST_CASE("Tests get software devices without the debug layer unless told otherwise", "[stage1][test-device]")
+{
+    struct Switch
+    {
+        const wchar_t* name;
+        wchar_t before[32]{};
+        DWORD length;
+        explicit Switch(const wchar_t* n) : name(n), length(GetEnvironmentVariableW(n, before, ARRAYSIZE(before))) {}
+        ~Switch() { SetEnvironmentVariableW(name, length ? before : nullptr); }
+        void operator=(const wchar_t* value) { REQUIRE(SetEnvironmentVariableW(name, value)); }
+    } warp(L"SNAN_TEST_D3D11_WARP"), hardware(L"SNAN_TEST_D3D11_HW"), debug(L"SNAN_TEST_D3D11_DEBUG");
+    const bool realHardware = test::HardwareTests(), realDebug = TestSwitch(L"SNAN_TEST_D3D11_DEBUG");
+    const auto choose = [&](const wchar_t* w, const wchar_t* h, const wchar_t* d) {
+        warp = w;
+        hardware = h;
+        debug = d;
+        const auto c = ChooseStandaloneDevice(D3D11_CREATE_DEVICE_DEBUG | D3D11_CREATE_DEVICE_BGRA_SUPPORT);
+        CHECK((c.flags & D3D11_CREATE_DEVICE_BGRA_SUPPORT) != 0);
+        return std::pair{ c.software, (c.flags & D3D11_CREATE_DEVICE_DEBUG) != 0 };
+    };
+    CHECK(choose(nullptr, nullptr, nullptr) == std::pair{ false, true }); // the viewer and tools
+    CHECK(choose(nullptr, nullptr, L"1") == std::pair{ false, true });
+    CHECK(choose(L"1", nullptr, nullptr) == std::pair{ true, false });
+    CHECK(choose(L"1", nullptr, L"1") == std::pair{ true, true });
+    CHECK(choose(L"1", L"1", nullptr) == std::pair{ false, false });
+    CHECK(choose(nullptr, L"1", L"1") == std::pair{ false, true });
+    CHECK(choose(L"1", L"0", L"0") == std::pair{ true, false });
+    CHECK(choose(L"1", L"10", L"yes") == std::pair{ true, false });
+
+    // Code that asks D3D11 itself is refused before any driver loads, whatever the switches say by now.
+    ComPtr<ID3D11Device> device;
+    const auto ask = [&](D3D_DRIVER_TYPE type, UINT flags) {
+        return D3D11CreateDevice(nullptr, type, nullptr, flags, nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, nullptr);
+    };
+    choose(nullptr, L"1", L"1");
+    if (!realHardware) {
+        CHECK(ask(D3D_DRIVER_TYPE_HARDWARE, 0) == DXGI_ERROR_UNSUPPORTED);
+        CHECK(ask(D3D_DRIVER_TYPE_HARDWARE, D3D11_CREATE_DEVICE_DEBUG) == DXGI_ERROR_UNSUPPORTED);
+        CHECK(ask(D3D_DRIVER_TYPE_UNKNOWN, 0) == DXGI_ERROR_UNSUPPORTED);
+    }
+    if (!realDebug) CHECK(ask(D3D_DRIVER_TYPE_WARP, D3D11_CREATE_DEVICE_DEBUG) == DXGI_ERROR_SDK_COMPONENT_MISSING);
+    CHECK_FALSE(device);
 }
 
 TEST_CASE("Offline finest cut keeps every original cluster in both pine materials", "[stage1][cpu][reference-still]")
@@ -249,11 +300,12 @@ TEST_CASE("Viewer benchmark excludes unusable GPU timing frames from every pass"
 // -----------------------------------------------------------------------------------------------
 // 1. Shader compilation, renderer init, procedural DAG assets
 // -----------------------------------------------------------------------------------------------
-TEST_CASE("Stage1: shaders compile and renderer initializes on the hardware adapter", "[stage1][gpu]")
+TEST_CASE("Stage1: shaders compile and renderer initializes on the test device", "[stage1][gpu]")
 {
     auto r = MakeRenderer(640, 360);
     std::printf("[init] adapter: %s\n", r->AdapterName().c_str());
     REQUIRE(r->Device() != nullptr);
+    CHECK((test::HardwareTests() || test::IsSoftware(r->Device())));
 
     for (ProceduralShape shape : { ProceduralShape::Rock, ProceduralShape::Boulder, ProceduralShape::Mountain, ProceduralShape::Tower,
                                    ProceduralShape::PineTree, ProceduralShape::TerrainTile, ProceduralShape::Wall, ProceduralShape::HeroRock }) {
@@ -1568,8 +1620,7 @@ TEST_CASE("TREE crowns shade ambient and rotated sunlight before exterior fog re
 {
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
-    UINT flags = D3D11_CREATE_DEVICE_DEBUG;
-    if (FAILED(CreateStandaloneDevice(flags, &dev, &ctx))) SKIP("No D3D11 adapter");
+    const UINT flags = test::MakeDevice(dev, ctx);
     constexpr UINT w = 512, h = 256;
     auto color = MakeColorTarget(dev.Get(), w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
     auto depth = MakeDepthTarget(dev.Get(), w, h);
@@ -2013,10 +2064,7 @@ TEST_CASE("Terrain lighting updates on a worker and hides stale masks after a ti
 {
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
-    UINT flags = D3D11_CREATE_DEVICE_DEBUG;
-    if (FAILED(CreateStandaloneDevice(flags, dev.GetAddressOf(), ctx.GetAddressOf()))) {
-        SKIP("No hardware D3D11 adapter available");
-    }
+    test::MakeDevice(dev, ctx);
     world::TerrainHeightfield ridge{-512, -256, 5, 3, std::vector<std::uint16_t>(15, 32768)};
     for (int i : {4, 9, 14}) ridge.samples[i] = 36000;
     TerrainLighting lighting(std::move(ridge), false);
@@ -2098,8 +2146,7 @@ TEST_CASE("Full geometry accumulates original clusters, honors both masks and re
 {
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
-    UINT flags = D3D11_CREATE_DEVICE_DEBUG;
-    if (FAILED(CreateStandaloneDevice(flags, &device, &context))) SKIP("No D3D11 adapter");
+    const UINT flags = test::MakeDevice(device, context);
     const auto scene = BuildSingleHeroFlyInScene();
     const auto& rock = scene.assets.front();
     UINT original = 0;
@@ -2239,8 +2286,7 @@ TEST_CASE("Reused grass matches a full draw of a still view and follows visible 
 {
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
-    UINT flags = D3D11_CREATE_DEVICE_DEBUG;
-    if (FAILED(CreateStandaloneDevice(flags, &device, &context))) SKIP("No D3D11 adapter");
+    const UINT flags = test::MakeDevice(device, context);
     constexpr UINT w = 961, h = 301;
     RendererConfig cfg;
     cfg.width = w;
@@ -2356,14 +2402,9 @@ TEST_CASE("Grand: InitializeExternal + RenderIntoExternalTargets composite into 
 {
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
-    UINT flags = D3D11_CREATE_DEVICE_DEBUG;
-    const HRESULT hr = CreateStandaloneDevice(flags, dev.GetAddressOf(), ctx.GetAddressOf());
-    REQUIRE(hr != DXGI_ERROR_NOT_FOUND);
-    if (FAILED(hr)) {
-        SKIP("No hardware D3D11 adapter available");
-    }
+    const UINT flags = test::MakeDevice(dev, ctx);
     const bool debugLayer = flags != 0;
-    std::printf("[external] borrowed device, debug layer %s\n", debugLayer ? "ON" : "unavailable");
+    std::printf("[external] borrowed device, debug layer %s\n", debugLayer ? "ON" : "OFF");
 
     constexpr UINT W = 640, H = 360;
     SimTarget color = MakeColorTarget(dev.Get(), W, H, DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -3297,14 +3338,9 @@ namespace
         RendererConfig cfg;
         cfg.width = w;
         cfg.height = h;
-        cfg.enableDebugLayer = true;   // falls back silently when the SDK layers are missing
+        cfg.enableDebugLayer = true;   // only with SNAN_TEST_D3D11_DEBUG=1 and the SDK layers
         std::string err;
-        if (!r->Initialize(cfg, &err)) {
-            if (err.find("D3D11CreateDevice") != std::string::npos) {
-                SKIP("No hardware D3D11 adapter available: " << err);
-            }
-            FAIL("Renderer initialization failed: " << err);
-        }
+        test::CheckInitialized(r->Initialize(cfg, &err), err);
         ComPtr<ID3D11InfoQueue> queue;
         debugLayer = SUCCEEDED(r->Device()->QueryInterface(IID_PPV_ARGS(&queue)));
         r->SetGeometryStreaming(poolBytes, budgetBytes);
@@ -3456,7 +3492,7 @@ TEST_CASE("Hybrid D32 coverage, HW cutouts and phase-two software disocclusion",
     settings.forceSm5Raster = forceSm5;
     const auto mixed = RenderAndRead(*renderer, camera, settings);
     if (forceSm5) REQUIRE_FALSE(renderer->UsingNvapiRaster());
-    else if (GetEnvironmentVariableW(L"SNAN_REQUIRE_NVAPI", nullptr, 0)) REQUIRE(renderer->UsingNvapiRaster());
+    else CheckRequiredNvapi(*renderer);
     REQUIRE(mixed.raw[kStatSoftwareClusters] == 2);
     REQUIRE(mixed.raw[kStatSoftwareTriangles] == 4);
     REQUIRE(mixed.VisibleTriangles() == 8);
@@ -3512,8 +3548,7 @@ TEST_CASE("Live inspection preserves lit pixels and blends only visible meshlets
 {
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
-    UINT flags = D3D11_CREATE_DEVICE_DEBUG;
-    REQUIRE(SUCCEEDED(CreateStandaloneDevice(flags, &dev, &ctx)));
+    const UINT flags = test::MakeDevice(dev, ctx);
     constexpr UINT w = 480, h = 270;
     auto hdr = MakeColorTarget(dev.Get(), w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
     auto target = MakeColorTarget(dev.Get(), w, h, DXGI_FORMAT_R8G8B8A8_UNORM);
@@ -3703,8 +3738,7 @@ TEST_CASE("Cooked Tamriel meshes resolve into borrowed color, normal and depth t
     REQUIRE(scene.assets.size() == 128);
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
-    UINT flags = D3D11_CREATE_DEVICE_DEBUG;
-    REQUIRE(SUCCEEDED(CreateStandaloneDevice(flags, &dev, &ctx)));
+    const UINT flags = test::MakeDevice(dev, ctx);
     constexpr UINT w = 640, h = 320;
     auto color = MakeColorTarget(dev.Get(), w, h, DXGI_FORMAT_R8G8B8A8_UNORM);
     auto normal = MakeColorTarget(dev.Get(), w, h, DXGI_FORMAT_R8G8B8A8_UNORM);
@@ -3824,7 +3858,7 @@ TEST_CASE("Dense subpixel grid covers the same samples across both DAG cuts", "[
         const auto automatic = RenderAndRead(renderer, camera, settings, 3);
         REQUIRE(automatic.OverflowFlags() == 0);
         REQUIRE(automatic.raw[kStatSoftwareTriangles] == hybrid.raw[kStatSoftwareTriangles]);
-        if (GetEnvironmentVariableW(L"SNAN_REQUIRE_NVAPI", nullptr, 0)) REQUIRE(renderer.UsingNvapiRaster());
+        CheckRequiredNvapi(renderer);
         CHECK(renderer.ComputeDispatchesLastFrame() + unsigned(renderer.UsingNvapiRaster()) == dispatches);
         std::vector<float> autoZ;
         std::vector<std::uint32_t> autoColor;
@@ -4031,7 +4065,7 @@ TEST_CASE("Stage2d: tiny-budget GPU paged streaming renders pinned roots on fram
     const auto& ss0 = r->StreamingStats();
     std::printf("[stream] scene %.2f MiB static geometry, pool %.2f MiB (%u slots), pinned roots %u / %u groups (%.3f MiB), debug layer %s\n",
         static_cast<double>(staticBytes) / 1048576.0, ss0.poolBudgetMB, ss0.poolSlotsTotal, ss0.pinnedRootGroups, ss0.totalGroups, ss0.pinnedMB,
-        debugLayer ? "ON" : "unavailable");
+        debugLayer ? "ON" : "OFF");
     CHECK(staticBytes > kPool);
     CHECK(ss0.poolBudgetMB <= 2.0 + 1e-9);
     CHECK(ss0.residentGroups == ss0.pinnedRootGroups);
@@ -4679,12 +4713,7 @@ TEST_CASE("Stage2e: GPU distant grass culls active cells and max distance, alpha
 {
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
-    UINT flags = D3D11_CREATE_DEVICE_DEBUG;
-    const HRESULT hr = CreateStandaloneDevice(flags, dev.GetAddressOf(), ctx.GetAddressOf());
-    REQUIRE(hr != DXGI_ERROR_NOT_FOUND);
-    if (FAILED(hr)) {
-        SKIP("No hardware D3D11 adapter available");
-    }
+    const UINT flags = test::MakeDevice(dev, ctx);
     const bool debugLayer = flags != 0;
 
     constexpr UINT W = 641, H = 361;
@@ -5439,8 +5468,7 @@ TEST_CASE("ReloadShaders atomically recompiles and rolls back on compile error",
 {
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
-    UINT flags = D3D11_CREATE_DEVICE_DEBUG;
-    if (FAILED(CreateStandaloneDevice(flags, &dev, &ctx))) SKIP("No D3D11 adapter");
+    const UINT flags = test::MakeDevice(dev, ctx);
 
     namespace fs = std::filesystem;
     const fs::path srcDir = StandaloneShaders(SNAN_SHADER_DIR);
@@ -5569,7 +5597,7 @@ TEST_CASE("ReloadShaders atomically recompiles and rolls back on compile error",
     fs::copy_file(srcDir / "NvAtomic64.hlsli", tempDir / "NvAtomic64.hlsli");
     REQUIRE(renderer.ReloadShaders(&err));
     CHECK(draw() == portable);
-    if (GetEnvironmentVariableW(L"SNAN_REQUIRE_NVAPI", nullptr, 0)) REQUIRE(renderer.UsingNvapiRaster());
+    CheckRequiredNvapi(renderer);
 
     if (flags) CHECK(renderer.DrainDebugMessages().empty());
     renderer.Shutdown();
@@ -6595,8 +6623,7 @@ TEST_CASE("Dense FX skip only instances hidden in both depth targets", "[stage1]
 {
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
-    UINT flags = D3D11_CREATE_DEVICE_DEBUG;
-    if (FAILED(CreateStandaloneDevice(flags, &dev, &ctx))) SKIP("No D3D11 adapter");
+    test::MakeDevice(dev, ctx);
     RendererConfig cfg;
     cfg.width = 512;
     cfg.height = 256;
@@ -6750,8 +6777,7 @@ TEST_CASE("Native detail fades authored highlights and grazing leaf filtering in
 {
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
-    UINT flags = D3D11_CREATE_DEVICE_DEBUG;
-    if (FAILED(CreateStandaloneDevice(flags, &dev, &ctx))) SKIP("No D3D11 adapter");
+    test::MakeDevice(dev, ctx);
     constexpr UINT w = 256, h = 128;
     auto color = MakeColorTarget(dev.Get(), w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
     auto depth = MakeDepthTarget(dev.Get(), w, h);
@@ -6944,8 +6970,7 @@ TEST_CASE("Native detail selects one DAG level by camera distance at a fixed pro
 {
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
-    UINT flags = D3D11_CREATE_DEVICE_DEBUG;
-    if (FAILED(CreateStandaloneDevice(flags, &dev, &ctx))) SKIP("No D3D11 adapter");
+    test::MakeDevice(dev, ctx);
     constexpr UINT size = 128;
     auto color = MakeColorTarget(dev.Get(), size, size, DXGI_FORMAT_R16G16B16A16_FLOAT);
     auto depth = MakeDepthTarget(dev.Get(), size, size);
@@ -7013,8 +7038,7 @@ TEST_CASE("Grass brightness and the host's LOD sliders each scale only their own
 {
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
-    UINT flags = D3D11_CREATE_DEVICE_DEBUG;
-    if (FAILED(CreateStandaloneDevice(flags, &device, &context))) SKIP("No D3D11 adapter");
+    test::MakeDevice(device, context);
     constexpr UINT w = 961, h = 301; // wide enough for the renderer to reuse distant grass
     RendererConfig cfg;
     cfg.width = w;
@@ -7046,6 +7070,8 @@ TEST_CASE("Grass brightness and the host's LOD sliders each scale only their own
     TempDir host("snan_brightness");
     const auto common = host.path / "Common";
     WriteTestHostShaders(common);
+    TempDir openHost("snan_brightness_open");
+    WriteOpenShadersHost(openHost.path);
     NativeLightingInputs native;
     native.targets[0] = color.rtv.Get();
     const float shared[37 * 4]{};
@@ -7064,11 +7090,12 @@ TEST_CASE("Grass brightness and the host's LOD sliders each scale only their own
         return Picture{ReadTexels32(device.Get(), context.Get(), color.tex.Get()),
                        ReadTexels32(device.Get(), context.Get(), depth.tex.Get())};
     };
-    for (const auto mode : {"forward", "legacy", "linear"}) {
+    for (const auto mode : {"forward", "legacy", "linear", "open"}) {
         CAPTURE(mode);
         if (std::string_view(mode) != "forward") {
             if (std::string_view(mode) == "linear") std::ofstream(common / "ColorManagement.hlsli") << '\n';
-            const bool loaded = r.LoadNativeLighting(std::filesystem::path(PROJECT_ROOT) / "src/viewer", host.path, &error);
+            const bool loaded = r.LoadNativeLighting(std::filesystem::path(PROJECT_ROOT) / "src/viewer",
+                                                     std::string_view(mode) == "open" ? openHost.path : host.path, &error);
             INFO(error);
             REQUIRE(loaded);
             p.nativeLighting = &native;
@@ -7169,8 +7196,7 @@ TEST_CASE("Incompatible PhysicalSky shader retries native lighting without PHYSI
 {
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
-    UINT flags = D3D11_CREATE_DEVICE_DEBUG;
-    if (FAILED(CreateStandaloneDevice(flags, &device, &context))) SKIP("No D3D11 adapter");
+    test::MakeDevice(device, context);
 
     TempDir host("snan_physsky_retry");
     WriteTestHostShaders(host.path / "Common");
@@ -7197,8 +7223,7 @@ TEST_CASE("A render-scale view inside display-size targets matches targets of it
 {
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
-    UINT flags = D3D11_CREATE_DEVICE_DEBUG;
-    if (FAILED(CreateStandaloneDevice(flags, &device, &context))) SKIP("No D3D11 adapter");
+    test::MakeDevice(device, context);
     auto* dev = device.Get();
     auto* ctx = context.Get();
     constexpr UINT w = 1280, h = 720;
@@ -7409,8 +7434,7 @@ TEST_CASE("Grass drawn after the native pass keeps the view that pass was drawn 
 {
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
-    UINT flags = D3D11_CREATE_DEVICE_DEBUG;
-    if (FAILED(CreateStandaloneDevice(flags, &device, &context))) SKIP("No D3D11 adapter");
+    test::MakeDevice(device, context);
     constexpr UINT w = 1280, h = 626, displayW = 1920, displayH = 1080; // 626 rows: DLSS Balanced
     RendererConfig cfg;
     cfg.width = displayW;
@@ -7489,8 +7513,13 @@ TEST_CASE("Compile the installed Community Shaders resolve", "[.][community-ligh
     const bool lodSliders = layout.contains("float LODObjectBrightness;") && layout.contains("float LODObjectGamma;") &&
                             fs::exists(fs::path(host) / "Features/LODBlending.ini");
     CAPTURE(lodSliders);
+    // Open Shaders decides on linear lighting in its own Color.hlsli. No Community or Bottled Shaders may look like it.
+    std::ifstream colorFile(fs::path(host) / "Common/Color.hlsli");
+    const bool dynamicLinear = std::string{std::istreambuf_iterator<char>(colorFile), {}}.contains("float3 DiffuseToWorking(");
+    WARN((dynamicLinear ? "Runtime linear lighting (Open Shaders): " : "Community Shaders color API: ") << fs::path(host).string());
     auto check = [&](const char* config, std::string contract) {
         INFO(config);
+        contract += std::format("\n#if {}defined(SNAN_DYNAMIC_LL)\n#error Wrong kind of linear lighting\n#endif", dynamicLinear ? "!" : "");
         contract += std::format("\n#if {}defined(SNAN_LOD_OBJECT)\n#error Expected the host's LOD brightness only where it is active\n#endif",
                                 lodSliders && !std::string_view(config).contains("\"LODBlending\":true") ? "!" : "");
         std::ofstream(settings) << config;
@@ -7504,7 +7533,15 @@ TEST_CASE("Compile the installed Community Shaders resolve", "[.][community-ligh
         CHECK(renderer->NativeLightingLoaded());
     };
     // 1.x reads its LL switch at runtime. 2.x also has compile-time permutations.
-    if (fs::exists(fs::path(host) / "Common/ColorManagement.hlsli")) {
+    if (dynamicLinear) {
+        for (const auto* config : {R"({"General":{"Post Processing Mode":"PostProcessing"}})", R"({"Linear Lighting":{"enableACEScg":1}})",
+                                   R"({"Disable at Boot":{"LinearLighting":true}})",
+                                   R"({"Disable at Boot":{"PostProcessing":true,"PhysicalSky":true,"ExponentialHeightFog":true,"GrassLighting":true,"Effects11":true}})"})
+            check(config, R"(
+#if defined(ENABLE_LL) || defined(ENABLE_ACESCG)
+#error The host defines these itself
+#endif)");
+    } else if (fs::exists(fs::path(host) / "Common/ColorManagement.hlsli")) {
         check(R"({"General":{"Post Processing Mode":"PostProcessing"}})", R"(
 #if !defined(ENABLE_LL) || defined(ENABLE_ACESCG)
 #error Expected linear sRGB
