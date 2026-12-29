@@ -83,7 +83,7 @@ bool MayCover(uint tri, bool twoSided)
 void StoreTriangle(uint dst, uint slot, uint tri)
 {
     const uint3 local = (tri >> uint3(0,8,16)) & 255u;
-    Indices.Store3(dst * 4u, (slot << 10u) | local);
+    Indices.Store3(dst * 4u, (slot << SURVIVOR_LOCAL_VERTEX_BITS) | local);
 }
 
 [numthreads(32, 1, 1)]
