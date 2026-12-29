@@ -20,7 +20,7 @@ Detail ParseDetail(std::string_view text);
 const char* Name(Detail detail);
 
 // Section [Cache] of SkyrimNanite.ini, then of SkyrimNanite_Custom.ini next to it, then of what the player chose in
-// the builder's window for all profiles, and in the game for this one. Later files win.
+// the builder's window for all profiles, and in the game for this one (plus opt-in renderer inputs). Later files win.
 struct Settings {
     bool automatic = true;
     bool seasons = true;
@@ -30,6 +30,7 @@ struct Settings {
     fs::path location; // Empty chooses a drive.
     std::vector<std::string> worlds{"Tamriel", "DLC2SolstheimWorld", "DLC01FalmerValley"};
     std::vector<std::string> excludeWorlds;
+    bool virtualTerrain{};
     static Settings Load(const fs::path& ini, const fs::path& own);
 };
 
@@ -61,6 +62,7 @@ struct Plan {
     std::vector<std::string> worlds;
     std::vector<std::string> excludeWorlds;
     bool discover{}, visited{}, automatic{true};
+    bool virtualTerrain{};
     std::uint32_t AtlasSize() const { return detail == Detail::High ? 512 : 256; }
     std::uint32_t GrassStride() const { return detail == Detail::High ? 1 : 3; }
 };
@@ -139,7 +141,9 @@ void SaveRecord(const fs::path& profileFolder, const Record& record);
 struct Failure {
     std::uint64_t key{};
     std::string message;
+    std::uint64_t contentHash{}; // Plugin/archive size+mtime fingerprint (0 for legacy failed.ini).
 };
+std::uint64_t FailureFingerprint(const Game& game);
 std::optional<Failure> LoadFailure(const fs::path& profileFolder);
 void SaveFailure(const fs::path& profileFolder, const Failure& failure);
 

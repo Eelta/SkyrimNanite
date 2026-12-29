@@ -10,7 +10,7 @@ ByteAddressBuffer PackedVis       : register(t21);
 
 float2 ScreenPoint(float4 clip)
 {
-    return round((clip.xy / clip.w * float2(1,-1) + 1.f) * float2(ScreenWidth, ScreenHeight) * 128.f) / 256.f;
+    return SnapRasterPosition(clip.xy * rcp(clip.w)) * (1.f / 256.f);
 }
 
 float Cross2(float2 a, float2 b)
@@ -48,7 +48,8 @@ PSOut VisResolvePS(float4 pos : SV_Position, out float depth : SV_Depth)
     // load directly to oDepth returned unrelated bits. Valid D32 winners
     // are already in [0,1], so this clamp leaves their bits unchanged.
     depth = saturate(asfloat(vis.y));
-    const uint2 key = SwSurvivors[(id - 1u) >> 8u];
+    uint2 key = SwSurvivors[(id - 1u) >> 8u];
+    key.y &= NANITE_CLUSTER_INDEX_MASK;
     const SnanGpuCluster cluster = Clusters[key.y];
     const uint packed = Triangles[cluster.triangleOffset + ((id - 1u) & 255u)];
     const VSOut a = ResolveVertex(key, cluster, packed & 255u);

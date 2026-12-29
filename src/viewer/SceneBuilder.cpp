@@ -3118,6 +3118,9 @@ namespace snan::viewer
         }
         const auto skipPlacement = [&](const world::WorldInstance& wi) {
             if (!rules || !((wi.meshIndex < meshCount && excludedNifs[wi.meshIndex]) ||
+                            (rules->ExcludeTrees() &&
+                             (wi.type == world::FormType::Tree ||
+                              (wi.meshIndex < meshCount && swld.meshes[wi.meshIndex].type == world::FormType::Tree))) ||
                             rules->MatchesBase(wi.baseFormId) || rules->MatchesRef(wi.formId)))
                 return false;
             ++skippedPlacements;
@@ -3138,13 +3141,17 @@ namespace snan::viewer
             }
             SceneInstance inst;
             inst.assetIndex = asset;
-            inst.world = MakeSkyrimRefTransform(wi.pos.data(), wi.rot.data(), wi.scale > 0.0f ? wi.scale : 1.0f);
+            const float instScale = wi.scale > 0.0f ? wi.scale : 1.0f;
+            inst.world = MakeSkyrimRefTransform(wi.pos.data(), wi.rot.data(), instScale);
             inst.cellIndex = CellGridIndex(wi.cellX, wi.cellY);
             inst.treePlacement = wi.type == world::FormType::Tree;
             inst.formId = wi.formId;
             inst.worldFlags = wi.flags;
             inst.cellX = static_cast<std::int16_t>(std::clamp(wi.cellX, -32768, 32767));
             inst.cellY = static_cast<std::int16_t>(std::clamp(wi.cellY, -32768, 32767));
+            inst.baseFormId = wi.baseFormId;
+            inst.rotation = wi.rot;
+            inst.scale = instScale;
             if (originalCounts[asset]) {
                 const auto it = ranges.find(wi.baseFormId);
                 inst.materials = it == ranges.end() ? InstanceMaterials{0u, originalCounts[asset]} : it->second;
@@ -3336,7 +3343,8 @@ namespace snan::viewer
         for (const auto& inst : scene.instances) {
             renderer.AddInstance(inst.assetIndex, inst.world, inst.cellIndex, inst.snow, inst.condition,
                                  inst.treePlacement, inst.questTree, inst.materials, inst.emittanceIndex, inst.spin,
-                                 inst.formId, inst.worldFlags, inst.cellX, inst.cellY);
+                                 inst.formId, inst.worldFlags, inst.cellX, inst.cellY,
+                                 inst.baseFormId, inst.rotation, inst.scale);
         }
         const bool ok = scene.parents ? renderer.CommitScene(outError, InitialParentMask(*scene.parents))
                                       : renderer.CommitScene(outError);
@@ -3362,7 +3370,8 @@ namespace snan::viewer
         for (const auto& inst : scene.instances) {
             renderer.AddInstance(inst.assetIndex, inst.world, inst.cellIndex, inst.snow, inst.condition,
                                  inst.treePlacement, inst.questTree, inst.materials, inst.emittanceIndex, inst.spin,
-                                 inst.formId, inst.worldFlags, inst.cellX, inst.cellY);
+                                 inst.formId, inst.worldFlags, inst.cellX, inst.cellY,
+                                 inst.baseFormId, inst.rotation, inst.scale);
         }
         const bool ok = scene.parents ? renderer.CommitScene(outError, InitialParentMask(*scene.parents))
                                       : renderer.CommitScene(outError);

@@ -334,6 +334,7 @@ struct PendingSwap {
 struct TextureSet {
     uint32_t winningSlot{};
     std::string diffuse, normal, mask, environment;
+    bool landscapeOnly{}; // Set when parallax TX04 or standalone TX02 was ignored for landscape consumers.
 };
 bool textureName(Bytes bytes, std::string& out) {
     if (bytes.size() < 6 || bytes.size() > 260 || bytes.back() || !out.empty()) return false;
@@ -676,6 +677,21 @@ struct Scanner : LoadOrder {
     LandSurface* landSurface{};
     std::unordered_map<uint32_t, uint32_t> landTextures;
     std::unordered_map<uint32_t, std::string> landDiffuse;
+    struct LandInputs {
+        std::unordered_map<uint32_t, std::string> normal;
+        std::unordered_map<uint32_t, std::optional<float>> water;
+        std::optional<float> defaultWater, lodWater;
+        bool noWater{};
+        static std::optional<float> height(Bytes v, size_t offset = 0) {
+            if (v.size() != offset + 4) return {};
+            const float h = field<float>(v, offset);
+            // Includes invalid/sentinel XCLW values. Geometry has the same
+            // representable interval and never depends on a water plane.
+            if (!(h > -65536.f && h < 65536.f)) return {};
+            return h;
+        }
+    };
+    std::optional<LandInputs> landInputs;
     ParentCatalog* parents{};
     QuestTreePlan* quest{};
     EmittanceCatalog* emittance{};
@@ -784,16 +800,22 @@ struct Scanner : LoadOrder {
                 case tag("TX00"): valid &= textureName(v, set.diffuse); break;
                 case tag("TX01"): valid &= textureName(v, set.normal); break;
                 case tag("TX02"): valid &= textureName(v, set.mask); break;
+                case tag("TX04"): set.landscapeOnly = true; break; // Parallax height map is close-range only.
                 case tag("TX05"): valid &= textureName(v, set.environment); break;
                 case tag("DNAM"):
                     valid &= !haveFlags && v.size() == 2 && field<uint16_t>(v) == 0;
                     haveFlags = true;
                     break;
-                default: valid = false; // CLUT, decals, extra channels, scripts, unknown data
+                default: valid = false; // CLUT (TX03), decals, extra channels, scripts, unknown data
                 }
             });
         } catch (const std::runtime_error&) {
             return; // An unsupported winner must never expose an older TXST.
+        }
+        // Standalone shine/env mask without an environment map is ignored for landscape TXSTs only.
+        if (set.environment.empty() && !set.mask.empty()) {
+            set.mask.clear();
+            set.landscapeOnly = true;
         }
         if (valid && !set.diffuse.empty() && !set.normal.empty() && set.mask.empty() == set.environment.empty())
             textureSets.emplace(key, std::move(set));
@@ -807,11 +829,13 @@ struct Scanner : LoadOrder {
             !(base.maxAngle > 0 && base.maxAngle <= 180))) return;
         const auto it = swaps.find(base.formId);
         if (it == swaps.end()) return;
+        const bool isLandscape = IsLandscapeMesh(base.path);
         std::vector<AlternateTexture> out;
         for (const auto& pending : it->second) {
             auto set = textureSets.find(pending.textureSet);
             if (set == textureSets.end()) return;
             const auto& t = set->second;
+            if (t.landscapeOnly && !isLandscape) return;
             out.push_back({pending.index, pending.shape, t.diffuse, t.normal, t.mask, t.environment});
         }
         base.alternateTextures = std::move(out);
@@ -965,12 +989,15 @@ struct Scanner : LoadOrder {
                 });
             }
             if (ltex) landTextures.erase(key);
-            else landDiffuse.erase(key);
-            // This diffuse-only path does not loosen the strict alternate
+            else {
+                landDiffuse.erase(key);
+                if (landInputs) landInputs->normal.erase(key);
+            }
+            // The landscape path does not loosen the strict alternate
             // texture-set checks used for original object materials.
             if (strictForm(local) && !(flags & (0x20 | 0x800))) {
-                uint32_t count = 0, target = 0;
-                std::string diffuse;
+                uint32_t count = 0, target = 0, normals = 0;
+                std::string diffuse, normal;
                 subrecords(payload(bytes, flags), [&](uint32_t sub, Bytes v) {
                     if (ltex && sub == tag("TNAM")) {
                         ++count;
@@ -978,10 +1005,15 @@ struct Scanner : LoadOrder {
                     } else if (!ltex && sub == tag("TX00")) {
                         ++count;
                         textureName(v, diffuse);
+                    } else if (landInputs && !ltex && sub == tag("TX01")) {
+                        ++normals;
+                        textureName(v, normal);
                     }
                 });
                 if (count == 1 && target) landTextures.emplace(key, target);
                 if (count == 1 && !diffuse.empty()) landDiffuse.emplace(key, std::move(diffuse));
+                if (landInputs && normals == 1 && !normal.empty())
+                    landInputs->normal.emplace(key, std::move(normal));
             }
             if (ltex) return;
         }
@@ -1035,7 +1067,10 @@ struct Scanner : LoadOrder {
             if (haveWeather && bestWeather) regionWeather[key] = bestWeather;
             return;
         }
-        if (terrain && id == tag("CELL")) terrainCells.erase(resolve(local));
+        if (terrain && id == tag("CELL")) {
+            terrainCells.erase(resolve(local));
+            if (landInputs) landInputs->water.erase(resolve(local));
+        }
         if (terrain && id == tag("LAND")) {
             const auto key = resolve(local);
             lands.erase(key); // A later record may delete, move or remove VHGT.
@@ -1224,11 +1259,20 @@ struct Scanner : LoadOrder {
                 }
             }
             if (!(flags & 0x20) && result.worldspaceFormId && key == result.worldspaceFormId) {
+                if (landInputs) {
+                    landInputs->defaultWater.reset();
+                    landInputs->lodWater.reset();
+                    landInputs->noWater = false;
+                }
                 subrecords(payload(bytes, flags), [&](uint32_t sub, Bytes v) {
                     if (sub == tag("EDID")) {
                         auto edid = str(v);
                         if (!edid.empty()) result.worldspaceEditorId = std::move(edid);
                     }
+                    if (!landInputs) return;
+                    if (sub == tag("DNAM")) landInputs->defaultWater = LandInputs::height(v, 4);
+                    if (sub == tag("NAM4")) landInputs->lodWater = LandInputs::height(v);
+                    if (sub == tag("DATA") && !v.empty()) landInputs->noWater = (v[0] & 8) != 0;
                 });
             }
             if (const auto* spec = trackCity(key) ? citySpecForWorld(key) : nullptr) {
@@ -1253,6 +1297,8 @@ struct Scanner : LoadOrder {
             }
         } else if (id == tag("CELL") && ctx.world && selected(ctx.world)) {
             Cell cell{};
+            std::optional<float> water;
+            bool hasWater = false;
             cell.world = ctx.world;
             cell.deleted = (flags & 0x20) != 0;
             cell.disabled = (flags & 0x800) != 0;
@@ -1262,6 +1308,8 @@ struct Scanner : LoadOrder {
                     cell.y = field<int32_t>(v, 4);
                     cell.grid = !(flags & 0x400);
                 }
+                if (landInputs && sub == tag("DATA") && !v.empty()) hasWater = (v[0] & 0x0b) == 2;
+                if (landInputs && sub == tag("XCLW")) water = LandInputs::height(v);
                 if (swapFiles.empty()) return;
                 if (sub == tag("EDID") && !cell.deleted) places[lowerText(str(v))] = resolve(local);
                 if (sub == tag("XLCN") && v.size() == 4) cell.location = resolve(field<uint32_t>(v));
@@ -1269,8 +1317,10 @@ struct Scanner : LoadOrder {
                     for (size_t i = 0; i + 4 <= v.size(); i += 4) cell.regions.push_back(resolve(field<uint32_t>(v, i)));
             });
             cells[resolve(local)] = cell;
-            if (terrain && ctx.world == result.worldspaceFormId && cell.grid && !cell.deleted && !(flags & 0x800))
+            if (terrain && ctx.world == result.worldspaceFormId && cell.grid && !cell.deleted && !(flags & 0x800)) {
                 terrainCells.emplace(resolve(local), cell);
+                if (landInputs && hasWater) landInputs->water.emplace(resolve(local), water);
+            }
         } else if ((id == tag("REFR") || (parents && actor)) && refGroup) {
             auto key = resolve(local);
             // A persistent marker in another world or an interior can control
@@ -2073,10 +2123,21 @@ struct Scanner : LoadOrder {
         // Match the shadow grid's last-writer rule. Propagate each winner
         // to already processed neighbours, including diagonal corners.
         auto& tiles = landSurface->tiles;
+        if (landInputs) landSurface->materials.emplace();
         for (auto* land : sorted) {
             const auto& c = terrainCells.at(land->cell);
             if (c.x < -128 || c.x >= 128 || c.y < -128 || c.y >= 128) continue;
             auto& tile = tiles[{c.x, c.y}];
+            if (landInputs) landSurface->materials->nativeEdges.erase({c.x, c.y});
+            if (landInputs && !landInputs->noWater) {
+                auto& planes = landSurface->materials->water;
+                planes.erase({c.x, c.y});
+                const auto it = landInputs->water.find(land->cell);
+                if (it != landInputs->water.end()) {
+                    const auto fallback = landInputs->defaultWater ? landInputs->defaultWater : landInputs->lodWater;
+                    if (const auto plane = it->second ? it->second : fallback) planes[{c.x, c.y}] = *plane;
+                }
+            }
             tile = *land->detail;
             land->detail.reset();
             for (int dy = -1; dy <= 1; ++dy) for (int dx = -1; dx <= 1; ++dx) {
@@ -2086,7 +2147,13 @@ struct Scanner : LoadOrder {
                 for (int y = dy > 0 ? 32 : 0; y <= (dy < 0 ? 0 : 32); ++y) {
                     for (int x = dx > 0 ? 32 : 0; x <= (dx < 0 ? 0 : 32); ++x) {
                         const auto dst = size_t((y - dy * 32) * 33 + x - dx * 32);
-                        other->second.samples[dst].height = tile.samples[size_t(y * 33 + x)].height;
+                        auto& previous = other->second.samples[dst].height;
+                        const auto winner = tile.samples[size_t(y * 33 + x)].height;
+                        // Up to three successive neighbours can write the
+                        // same corner. Preserve the cell's first value.
+                        if (landInputs && previous != winner)
+                            landSurface->materials->nativeEdges[other->first].try_emplace(uint16_t(dst), previous);
+                        previous = winner;
                     }
                 }
             }
@@ -2103,8 +2170,13 @@ struct Scanner : LoadOrder {
                 }
                 for (const auto form : q.layers) {
                     if (const auto it = landTextures.find(form); it != landTextures.end()) {
-                        if (const auto d = landDiffuse.find(it->second); d != landDiffuse.end())
+                        if (const auto d = landDiffuse.find(it->second); d != landDiffuse.end()) {
                             landSurface->diffuse.emplace(form, d->second);
+                            if (landInputs) {
+                                const auto n = landInputs->normal.find(it->second);
+                                if (n != landInputs->normal.end()) landSurface->materials->normal.emplace(form, n->second);
+                            }
+                        }
                     }
                 }
             }
@@ -2737,6 +2809,7 @@ WorldScan::WorldScan(const std::vector<fs::path>& plugins, uint32_t worldspaceFo
     scanner.cityBuildings = options.cityBuildings;
     scanner.quest = options.quest;
     scanner.landSurface = one ? options.landSurface : nullptr;
+    if (scanner.landSurface && options.landMaterials) scanner.landInputs.emplace();
     scanner.terrain = !one ? nullptr : !options.terrain && options.landSurface ? &impl_->heights : options.terrain;
     scanner.collectTerrainStatics = scanner.terrain && options.collectTerrainStatics;
     scanner.collectStaticLights = one && options.collectStaticLights;

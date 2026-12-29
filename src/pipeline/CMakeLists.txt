@@ -23,7 +23,7 @@ foreach(t nifly meshoptimizer PipelineCodecs)
     target_compile_options(${t} PRIVATE /W0 /MP /FS)
 endforeach()
 add_library(SkyrimNanitePipelineLib STATIC WorldCooker.cpp LandscapeMaterials.cpp DistantTextureAtlas.cpp
-    ../world/TerrainShadow.cpp ../world/LandSurface.cpp
+    ../world/TerrainShadow.cpp ../world/LandSurface.cpp ../world/VirtualTerrain.cpp VirtualTerrainMaterials.cpp
     GroundNoise.cpp GrassCacheBuilder.cpp GrassLod.h GrassLod.cpp GrassLodBaker.cpp ../core/SgrsFormat.cpp ../world/CgidGrassLoader.cpp
     ../core/SnanFormat.cpp ../core/DagBuilder.cpp ../core/NifLoader.cpp
     ../world/Mo2Profile.cpp ../world/BsaReader.cpp ../world/EsmWorldScanner.cpp ../world/WorldCacheFormat.cpp)

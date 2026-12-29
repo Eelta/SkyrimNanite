@@ -12,3 +12,10 @@ __pycache__/
 *.png
 *.bmp
 *.dmp
+verification/lorerim-*/
+# Keep per-run captures and machine-specific benchmark workspaces local.
+/verification/bench-*-???????/
+/verification/lorerim-run[0-9]*.json
+/verification/lorerim-run[0-9]*-driver.txt
+/verification/nolvus-run[0-9]*.json
+/verification/nolvus-run[0-9]*/

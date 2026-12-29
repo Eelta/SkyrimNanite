@@ -43,9 +43,14 @@ ImGuiKey Translate(std::uint32_t scan) {
 // The shortcuts, packed so that the input thread can read them at any time.
 struct OwnKey {
     std::atomic<std::uint32_t> packed{};
+    std::atomic<std::uint64_t> triggeredAtMs{};
     bool held{};
 };
 std::array<OwnKey, 3> ownKeys;
+// Modifier state tracked directly from the synchronized DirectInput event stream so
+// quick Ctrl+Shift+F9 taps never leak F9 Quick Load if modifiers lift before dispatch,
+// while clearing cleanly on focus loss (Alt-Tab) and timing out stale bits.
+HotkeyModifierTracker diMods;
 
 std::uint32_t Pack(const Hotkey& h) {
     if (!h.key) return 0;
@@ -55,14 +60,19 @@ std::uint32_t Pack(const Hotkey& h) {
     return code | std::uint32_t(h.ctrl) << 8 | std::uint32_t(h.shift) << 9 | std::uint32_t(h.alt) << 10;
 }
 // From a press with the right modifiers until the key is up again.
-bool IsOwnKey(const RE::ButtonEvent& button) {
+bool IsOwnKey(const RE::ButtonEvent& button, std::uint64_t now) {
     for (auto& own : ownKeys) {
         const auto key = own.packed.load(std::memory_order_relaxed);
         if (!key || (key & 0xFF) != button.GetIDCode()) continue;
-        const auto down = [](int vk) { return (::GetAsyncKeyState(vk) & 0x8000) != 0; };
+        const auto asyncDown = [](int vk) { return (::GetAsyncKeyState(vk) & 0x8000) != 0; };
+        const bool ctrl = diMods.Ctrl(asyncDown(VK_CONTROL), now);
+        const bool shift = diMods.Shift(asyncDown(VK_SHIFT), now);
+        const bool alt = diMods.Alt(asyncDown(VK_MENU), now);
+        const auto trig = own.triggeredAtMs.load(std::memory_order_relaxed);
+        const bool recentTrigger = trig != 0 && now >= trig && (now - trig) <= HotkeyModifierTracker::kMaxStaleMs;
         if (button.IsDown())
-            own.held = down(VK_CONTROL) == bool(key & 0x100) && down(VK_SHIFT) == bool(key & 0x200) && down(VK_MENU) == bool(key & 0x400);
-        if (own.held) {
+            own.held = recentTrigger || (ctrl == bool(key & 0x100) && shift == bool(key & 0x200) && alt == bool(key & 0x400));
+        if (own.held || recentTrigger) {
             if (button.IsUp()) own.held = false;
             return true;
         }
@@ -79,11 +89,14 @@ class Input final : public RE::BSTEventSink<RE::InputEvent*> {
         // The game still sees keys go up, or it would think that a key held while opening is held forever.
         auto** link = const_cast<RE::InputEvent**>(events);
         const std::scoped_lock guard(input.lock);
+        const auto now = ::GetTickCount64();
         for (auto* event = *events; event;) {
             auto* next = event->next;
             bool keep = !shown;
             const auto* button = event->AsButtonEvent();
-            if (button && event->GetDevice() == RE::INPUT_DEVICE::kKeyboard && IsOwnKey(*button)) keep = false;
+            if (button && event->GetDevice() == RE::INPUT_DEVICE::kKeyboard)
+                diMods.Observe(button->GetIDCode(), !button->IsUp(), now);
+            if (button && event->GetDevice() == RE::INPUT_DEVICE::kKeyboard && IsOwnKey(*button, now)) keep = false;
             else if (!shown) {
                 // Nothing to do.
             } else if (button) {
@@ -268,6 +281,8 @@ void Contents(const SettingsPanel::View& v, SettingsPanel::Result& r) {
     if (!enabled || !v.ready || !v.fallback.empty()) ImGui::TextDisabled("Inactive");
     else if (v.raster.mode == Mode::Waiting) ImGui::TextDisabled("Waiting for main view");
     else if (v.raster.mode == Mode::Hardware) ImGui::TextUnformatted("HW");
+    else if (v.raster.mode == Mode::Coverage)
+        ImGui::Text("Hybrid (Coverage)   SW %u   HW %u", v.raster.software, v.raster.hardware);
     else ImGui::Text("Hybrid (%s)   SW %u   HW %u", v.raster.mode == Mode::Nvapi ? "NVAPI 64-bit" : "SM5",
                      v.raster.software, v.raster.hardware);
     Hint("Triangles in the last completed main view. Excludes grass and terrain.");
@@ -351,6 +366,13 @@ bool SettingsPanel::ListenToInput() {
 }
 void SettingsPanel::KeepKeys(const std::array<Hotkey, 3>& keys) {
     for (std::size_t i = 0; i < keys.size(); ++i) ownKeys[i].packed.store(Pack(keys[i]));
+}
+void SettingsPanel::NoteKeyTriggered(std::size_t index) {
+    if (index < ownKeys.size()) ownKeys[index].triggeredAtMs.store(::GetTickCount64(), std::memory_order_relaxed);
+}
+void SettingsPanel::SyncModifiers(bool foreground, bool ctrl, bool shift, bool alt) {
+    const std::scoped_lock guard(input.lock);
+    diMods.Sync(foreground, ctrl, shift, alt, ::GetTickCount64());
 }
 bool SettingsPanel::Open() { return open.load(std::memory_order_relaxed); }
 void SettingsPanel::Toggle() {

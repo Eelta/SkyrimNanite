@@ -1,6 +1,7 @@
 #include "NaniteRuntimeBackend.h"
 #include "CellWaterHeight.h"
 #include "autocook/AutoCook.h"
+#include "FrameBenchmark.h"
 #include "FrameHitch.h"
 #include "PhotoCapture.h"
 #include "PhotoControls.h"
@@ -209,8 +210,7 @@ struct NaniteRuntimeBackend::ExteriorUpload {
                                                   "world.semi", "world.sani", "world.sfx", "world.land", "land.satl", "world.slit"};
     // A season folder takes most of its texture slices from the world's own files.
     static constexpr std::array kSharedTopFiles{"diffuse.satl", "normal.satl"};
-    static constexpr std::size_t kTopFileCount =
-        kRequiredTopFiles.size() + kOptionalTopFiles.size() + kSharedTopFiles.size();
+    static constexpr std::array kTerrainFiles{"world.svt", "world.svm", "terrain-diffuse.satl", "terrain-normal.satl"};
 
     explicit ExteriorUpload(UploadSettings s) : settings(s) {}
     std::uint32_t worldId{};
@@ -230,40 +230,44 @@ struct NaniteRuntimeBackend::ExteriorUpload {
         return worldId == id && season == wanted && cfg.diskBackedStreaming && settings == UploadSettings(cfg);
     }
 
-    static std::vector<pipeline::ProfileSources::Entry> IdentifyTopFiles(const std::filesystem::path& dir) {
+    bool UsesTerrain() const noexcept { return settings.virtualTerrain && worldId == 0x3cu; }
+    std::size_t TopFileCount() const noexcept {
+        return kRequiredTopFiles.size() + kOptionalTopFiles.size() + kSharedTopFiles.size() +
+            (UsesTerrain() ? kTerrainFiles.size() : 0);
+    }
+    std::vector<pipeline::ProfileSources::Entry> IdentifyTopFiles() const {
         std::vector<pipeline::ProfileSources::Entry> result;
-        result.reserve(kTopFileCount);
+        result.reserve(TopFileCount());
         for (auto name : kRequiredTopFiles)
             result.push_back(pipeline::IdentifyProfileFile(name, dir / name));
         for (auto name : kOptionalTopFiles)
             result.push_back(pipeline::IdentifyProfileFile(name, dir / name, true));
         for (auto name : kSharedTopFiles)
             result.push_back(pipeline::IdentifyProfileFile(std::string("shared-") + name, dir.parent_path() / name, true));
+        if (UsesTerrain())
+            for (auto name : kTerrainFiles) result.push_back(pipeline::IdentifyProfileFile(name, dir / name, true));
         return result;
     }
 
     // Run on the loader. world.ssrc binds the input table to
     // SWLD, SMAN, SPAR and SMTL. Also check the actual output files used by
     // this upload, including the deferred geometry that may still be read.
-    static std::vector<pipeline::ProfileSources::Entry> IdentifyFiles(
-        const std::filesystem::path& dir, const viewer::DiskBackingStore& store,
-        std::stop_token stop, bool comparing) {
-        auto result = IdentifyTopFiles(dir);
-        result.reserve(kTopFileCount + store.files.size());
+    std::vector<pipeline::ProfileSources::Entry> IdentifyFiles(std::stop_token stop, bool comparing) const {
+        auto result = IdentifyTopFiles();
+        result.reserve(TopFileCount() + disk->files.size());
         // A rebuilt SMAN can legitimately omit an old file. A missing
         // comparison entry forces a fresh load of the current manifest.
-        auto meshes = pipeline::IdentifyCookedMeshes(store.files, comparing, stop);
+        auto meshes = pipeline::IdentifyCookedMeshes(disk->files, comparing, stop);
         if (stop.stop_requested()) return {};
         result.append_range(std::views::as_rvalue(meshes));
         return result;
     }
 
-    static std::vector<pipeline::ProfileSources::Entry> Snapshot(
-        const std::filesystem::path& dir, const viewer::DiskBackingStore& store,
-        std::stop_token stop, std::uint64_t started, bool comparing = false) {
+    std::vector<pipeline::ProfileSources::Entry> Snapshot(
+        std::stop_token stop, std::uint64_t started, bool comparing = false) const {
         std::vector<pipeline::ProfileSources::Entry> result;
         try {
-            result = IdentifyFiles(dir, store, stop, comparing);
+            result = IdentifyFiles(stop, comparing);
         } catch (const std::runtime_error& e) {
             // Identity support is an extra condition for reuse. A virtual
             // filesystem may allow the normal verified load but lack file IDs.
@@ -380,6 +384,12 @@ viewer::ExternalRenderParams NaniteRuntimeBackend::MakeRenderParams(const Skyrim
     }
     if (p.groundShadows) p.skyCover = f.skyCover;
     p.landSurface = mainLit && f.settings.landSurface;
+    if (f.settings.virtualTerrain && mainLit && !f.fullGeometry && !f.parentLod &&
+        f.worldspaceFormId == 0x3cu && f.settings.distantRenderScale == 1.f && f.virtualTerrainGrid) {
+        p.virtualTerrainGrid = f.virtualTerrainGrid;
+        p.virtualTerrainEnb = f.virtualTerrainEnb && f.settings.enbLighting && !f.communityShaders && !f.nativeLighting;
+        p.landSurface = false;
+    }
     p.smoothCellHandoff = !f.parentLod && mainLit && f.settings.smoothCellHandoff && p.repairWaterHorizon &&
         f.settings.syncMainCopies && f.settings.distantRenderScale == 1.f;
     // The full-screen resolve matches one private pixel to one host pixel.
@@ -727,6 +737,7 @@ void NaniteRuntimeBackend::ReleaseExterior() {
     renderer_.ClearFxCatalog();
     renderer_.ClearGrass();
     renderer_.SetLandSurface({});
+    renderer_.SetVirtualTerrain({});
     renderer_.SetTerrain({});
     renderer_.SetCellWater({});
     renderer_.ReleaseSceneBuffers();
@@ -812,9 +823,9 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
             // table and verify all live sources + cooked .snan meshes in one parallel pass.
             bool topMatches = false;
             bool boundManifestsMatch = false;
-            if (suspended->sources && suspended->files.size() == ExteriorUpload::kTopFileCount + suspended->disk->files.size()) {
+            if (suspended->sources && suspended->files.size() == suspended->TopFileCount() + suspended->disk->files.size()) {
                 try {
-                    const auto topNow = ExteriorUpload::IdentifyTopFiles(dir);
+                    const auto topNow = suspended->IdentifyTopFiles();
                     for (const auto& entry : topNow)
                         if (entry.changed > started)
                             throw std::runtime_error("Exterior cache changed during load: " + entry.path);
@@ -832,7 +843,7 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
             }
             if (boundManifestsMatch && topMatches) {
                 const auto data = dataDir_.parent_path().parent_path().parent_path();
-                const auto expectedMeshes = std::span(suspended->files).subspan(ExteriorUpload::kTopFileCount);
+                const auto expectedMeshes = std::span(suspended->files).subspan(suspended->TopFileCount());
                 const bool meshesOk = pipeline::CheckLiveSourcesAndMeshes(
                     *suspended->sources, data, fullPlugins_, lightPlugins_, suspended->disk->files,
                     expectedMeshes, started, stop, Match());
@@ -862,7 +873,7 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
             if (stop.stop_requested()) return {};
             if (!checkedOrder) throw std::runtime_error("Missing source table on exterior return");
             if (*checkedOrder == suspended->order &&
-                suspended->files == ExteriorUpload::Snapshot(dir, *suspended->disk, stop, started, true)) {
+                suspended->files == suspended->Snapshot(stop, started, true)) {
                 dataset->upload = suspended;
                 dataset->reuse = true;
                 if (suspended->catalog)
@@ -1109,6 +1120,7 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
             spdlog::warn("[GlowAtlas] unavailable: {}", e.what());
         }
         if (stop.stop_requested()) return {};
+        dataset->verifiedTerrain = checkedOrder.has_value() && !dataset->terrain.samples.empty();
         if (complete && checkedOrder && dataset->scene.diskStore) {
             auto upload = std::make_shared<ExteriorUpload>(dataset->settings);
             upload->worldId = id;
@@ -1119,7 +1131,7 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
             upload->catalog = dataset->scene.parents;
             upload->emittance = dataset->scene.emittance;
             upload->sources = std::move(loadedSources);
-            upload->files = ExteriorUpload::Snapshot(dir, *upload->disk, stop, started);
+            upload->files = upload->Snapshot(stop, started);
             if (stop.stop_requested()) return {};
             if (!upload->files.empty()) dataset->upload = std::move(upload);
         }
@@ -1171,6 +1183,21 @@ void NaniteRuntimeBackend::StartLoad(std::uint32_t id, const Config& settings,
         std::unique_ptr<Dataset> dataset;
         try {
             dataset = load(stop);
+            if (dataset && dataset->settings.virtualTerrain && id == 0x3cu && !dataset->reuse &&
+                !dataset->restart && !stop.stop_requested()) {
+                try {
+                    if (!target || !dataset->verifiedTerrain)
+                        throw std::runtime_error("requires a verified profile, terrain horizon and background upload");
+                    auto terrain = viewer::VirtualTerrainPass::Load(target->Device(), dataDir_ / "Shaders",
+                        dir / "world.svt", id, dataset->scene.loadOrderHash);
+                    if (!terrain->HasMaterials()) throw std::runtime_error("missing terrain materials");
+                    spdlog::info("[VirtualTerrain] {:08X} cells={} clusters={} order={:016X}",
+                                 id, terrain->Data().pages.size(), terrain->Data().clusterCount, terrain->Data().order);
+                    dataset->virtualTerrain = std::move(terrain);
+                } catch (const std::exception& e) {
+                    spdlog::warn("[VirtualTerrain] retaining native distant ground: {}", e.what());
+                }
+            }
             if (dataset && dataset->settings.land && !dataset->reuse && !dataset->restart && !stop.stop_requested()) {
                 // No immediate-context calls here. On a driver without concurrent
                 // creates, use the original ground instead of blocking activation.
@@ -1384,16 +1411,29 @@ void NaniteRuntimeBackend::UploadPendingDataset(const Config& settings) {
         return;
     }
     const bool staged = bool(dataset->staged);
+    auto checkDeviceLost = [&](const char* stage) -> bool {
+        auto* dev = renderer_.Device();
+        if (!dev) return false;
+        const HRESULT reason = dev->GetDeviceRemovedReason();
+        if (SUCCEEDED(reason)) return false;
+        spdlog::error("[ExteriorCache] D3D11 device removed during {:08X} activation after stage={} reason=0x{:08X} "
+                      "(backgroundUpload={}), aborting activation",
+                      dataset->worldspaceFormId, stage, static_cast<std::uint32_t>(reason), staged);
+        ReleaseExterior();
+        return true;
+    };
     if (staged ? !renderer_.AdoptUpload(*dataset->staged) : !dataset->Prepare(renderer_)) {
         spdlog::error("Unable to activate {:08X}, keeping vanilla LOD", requestedWorld_);
         ReleaseExterior();
         return;
     }
+    if (checkDeviceLost(staged ? "AdoptUpload" : "Prepare")) return;
     renderer_.SetNormalAtlas(dataset->normalViews[0].Get(), dataset->normalViews[1].Get());
     renderer_.SetSurfaceLighting(dataset->lampView.Get(), dataset->maskViews[0].Get(), dataset->maskViews[1].Get());
     renderer_.SetLandSurface(std::move(dataset->land));
     if (!renderer_.SetCellWater(dataset->waterHeights))
         spdlog::warn("[Water] {:08X} using the sea level only: no texture", dataset->worldspaceFormId);
+    renderer_.SetVirtualTerrain(std::move(dataset->virtualTerrain));
     renderer_.SetDiffuseAtlas(dataset->diffuseViews[0].Get(), dataset->diffuseViews[1].Get());
     if (!dataset->glowBlobs.empty()) {
         std::string glowErr;
@@ -1410,6 +1450,7 @@ void NaniteRuntimeBackend::UploadPendingDataset(const Config& settings) {
     } else {
         renderer_.SetGlowAtlas(nullptr);
     }
+    if (checkDeviceLost("UploadGlowAtlas")) return;
     if (dataset->scene.fx && !dataset->scene.fx->instances.empty()) {
         std::string fxErr;
         const auto fxStart = std::chrono::steady_clock::now();
@@ -1427,6 +1468,7 @@ void NaniteRuntimeBackend::UploadPendingDataset(const Config& settings) {
     } else {
         renderer_.ClearFxCatalog();
     }
+    if (checkDeviceLost("UploadFxCatalog")) return;
     shadowBatcher_.SetDiffuseAtlas(dataset->diffuseViews[0].Get(), dataset->diffuseViews[1].Get());
     atlasSlices_ = std::move(dataset->atlasSlices);
     photoSources_.Reset();
@@ -1594,14 +1636,20 @@ void NaniteRuntimeBackend::Render(const SkyrimFrameSnapshot& frame, bool reflect
     }
     const auto trace = frame.settings.ImageTrace();
     const bool reference = trace == ImageTraceMode::Reference;
+    std::uint64_t terrainCapture{};
     if (!privatePass && !reflection && frame.settings.captureFrame != lastCapture_ && (reference || IsDatasetReady())) {
         lastCapture_ = frame.settings.captureFrame;
         if (lastCapture_ && !captureDir_.empty()) {
             try {
+                const auto tick = GetTickCount64();
                 const auto file = std::format("SkyrimNanite-View-{}-{}-{}.snview", GetCurrentProcessId(),
-                                              GetTickCount64(), lastCapture_);
+                                              tick, lastCapture_);
                 viewer::CaptureReplay(captureDir_ / file, *frame.context, params, frame.worldspaceFormId,
                                       frame.settings.grassMaxDistance);
+                // With the opt-in dataset resident, also retain the native
+                // control's final depth. Objects must contribute to both contours.
+                if (!frame.settings.benchmarkRun && !reference && renderer_.HasVirtualTerrain() &&
+                    (params.virtualTerrainGrid || !frame.settings.virtualTerrain)) terrainCapture = tick;
                 spdlog::info("[Capture] id={} frame={} file={}", lastCapture_, frame.frameNumber, file);
                 if (frame.settings.captureSceneColor) {
                     auto color = captureDir_ / file;
@@ -1611,6 +1659,7 @@ void NaniteRuntimeBackend::Render(const SkyrimFrameSnapshot& frame, bool reflect
                     if (trace != ImageTraceMode::Off)
                         imageTraceId_ = lastCapture_;
                 }
+                if (!terrainCapture && renderer_.HasVirtualTerrain()) spdlog::default_logger()->flush();
             } catch (const std::exception& e) {
                 spdlog::warn("[Capture] id={} failed: {}", lastCapture_, e.what());
             }
@@ -1649,6 +1698,26 @@ void NaniteRuntimeBackend::Render(const SkyrimFrameSnapshot& frame, bool reflect
         hasHiddenFormIds_ = true;
     }
     const bool tracing = !reflection && frameHitch.Active();
+    if (!reflection && !privatePass) {
+        if (auto m = renderer_.MeasureTerrain(frame.settings.benchmarkRun, FrameBenchmark::warmup,
+                                               FrameBenchmark::samples, frame.terrainCheckMs)) {
+            spdlog::info("[TerrainBench] run={} samples={} drawn={} rejected={} mainCpuMs={:.5f} mainGpuMs={:.5f} "
+                         "terrainCpuMs={:.5f} terrainGpuMs={:.5f} terrainBytes={} terrainCheckMs={:.5f}",
+                         m->run, m->samples, m->drawn, m->rejected, m->mainCpuMs, m->mainGpuMs, m->terrainCpuMs,
+                         m->terrainGpuMs, m->gpuBytes, m->terrainCheckMs);
+            spdlog::info("[TerrainTimes] run={} samples={} mainCpuP95Ms={:.5f} mainGpuP95Ms={:.5f} "
+                         "threadMedianMs={:.5f} threadP95Ms={:.5f} threadPeakMs={:.5f} "
+                         "gpuMedianMs={:.5f} gpuP95Ms={:.5f} gpuPeakMs={:.5f}",
+                         m->run, m->samples, m->mainThread.p95, m->mainGpu.p95, m->terrainThread.median,
+                         m->terrainThread.p95, m->terrainThread.peak, m->terrainGpu.median, m->terrainGpu.p95,
+                         m->terrainGpu.peak);
+            spdlog::info("[TerrainWork] run={} drawn={} readbacks={} stagingBytes={} triangles={} peakTriangles={} "
+                         "rescued={} stitches={} peakResident={} peakPaint={} uploads={} paintUploads={}",
+                         m->run, m->drawn, m->readbacks, m->stagingBytes, m->triangles, m->peakTriangles, m->rescued,
+                         m->stitches, m->peakResident, m->peakPaint, m->uploads, m->paintUploads);
+            spdlog::default_logger()->flush();
+        }
+    }
     const auto before = renderer_.NextFrameIndex();
     const auto grassBefore = tracing ? renderer_.GrassInfo().windowUpdates : 0;
     const float det = DirectX::XMVectorGetX(DirectX::XMMatrixDeterminant(DirectX::XMLoadFloat4x4(&frame.viewProjMat)));
@@ -1707,6 +1776,29 @@ void NaniteRuntimeBackend::Render(const SkyrimFrameSnapshot& frame, bool reflect
     if (!reflection) {
         ready_.store(true);
         resumedReady_ = false;
+        // The normal replay holds the engine depth before composition. Retain the
+        // paired result for hole and silhouette checks only on a requested capture.
+        if (terrainCapture) {
+            try {
+                const auto file = std::format("SkyrimNanite-View-{}-{}-{}.terrain", GetCurrentProcessId(),
+                                              terrainCapture, lastCapture_);
+                viewer::CaptureReplay(captureDir_ / file, *frame.context, params, frame.worldspaceFormId,
+                                      frame.settings.grassMaxDistance);
+                if (params.virtualTerrainGrid) {
+                    const auto stats = renderer_.ReadbackTerrainStats();
+                    const auto [x, y] = *params.virtualTerrainGrid;
+                    spdlog::info("[TerrainCapture] id={} frame={} grid={},{} triangles={} deferred={} rescued={} "
+                                 "resident={} uploaded={} bytes={} stitches={} file={}", lastCapture_, frame.frameNumber, x, y,
+                                 stats.triangles(), stats.deferred, stats.rescued, stats.resident, stats.uploaded,
+                                 stats.gpuBytes, stats.stitches, file);
+                } else {
+                    spdlog::info("[TerrainControl] id={} frame={} file={}", lastCapture_, frame.frameNumber, file);
+                }
+                spdlog::default_logger()->flush();
+            } catch (const std::exception& e) {
+                spdlog::warn("[TerrainCapture] id={} failed: {}", lastCapture_, e.what());
+            }
+        }
         if (params.photoTextures && params.photoTextures->survey)
             photoSources_.AfterDraw(params, frame.context, sourceCatalog_, dataDir_,
                                     upload_ ? upload_->dir : WorldDirectory(uploadedWorld_),
@@ -1894,7 +1986,12 @@ RasterStatus NaniteRuntimeBackend::MainRasterStatus() const {
     if (!IsDatasetReady() || !st.valid || st.frameIndex < firstPublicFrame_) return {};
     const auto sw = st.raw[viewer::kStatSoftwareTriangles];
     using Mode = RasterStatus::Mode;
-    return {st.nvapi ? Mode::Nvapi : sw ? Mode::Sm5 : Mode::Hardware, sw, st.VisibleTriangles() - sw};
+    using Backend = viewer::RasterBackend;
+    Mode mode = Mode::Hardware;
+    if (st.rasterBackend == Backend::Coverage) mode = Mode::Coverage;
+    else if (st.rasterBackend == Backend::Nvapi || st.nvapi) mode = Mode::Nvapi;
+    else if (st.rasterBackend == Backend::Sm5 || sw) mode = Mode::Sm5;
+    return {mode, sw, st.VisibleTriangles() - sw};
 }
 
 bool NaniteRuntimeBackend::IsDatasetReady() const {

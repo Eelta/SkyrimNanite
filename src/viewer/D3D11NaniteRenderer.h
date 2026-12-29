@@ -20,6 +20,7 @@
 #include "viewer/TerrainLighting.h"
 #include "viewer/DistantSun.h"
 #include "viewer/LandPass.h"
+#include "viewer/VirtualTerrainPass.h"
 #include "viewer/TreeCanopy.h"
 #include "viewer/PersistentRefCandidate.h"
 #include "viewer/GrassLeaving.h"
@@ -101,9 +102,15 @@ namespace snan::viewer
         inline constexpr std::uint32_t kP2Survivors = 20u;
         inline constexpr std::uint32_t kP2Instances = 24u;
         inline constexpr std::uint32_t kP1TotalTris = 28u;
+        inline constexpr std::uint32_t kSwTotal = 32u;
+        inline constexpr std::uint32_t kCoverageArgs = kSwTotal + 4u;
+        inline constexpr std::uint32_t kCoverageLimit = kCoverageArgs + 12u;
         inline constexpr std::uint32_t kBucketTris = 64u;
+        static_assert(kCoverageLimit + 4u <= kBucketTris);
         inline constexpr std::uint32_t kBucketBase = 576u;
         inline constexpr std::uint32_t kSizeBytes = 1088u;
+        static_assert(kMaxMaterialBuckets == 64u); // six bucket bits plus two coverage flags
+        static_assert(kBucketBase + 2u * kMaxMaterialBuckets * 4u == kSizeBytes);
     }
 
     namespace args
@@ -119,8 +126,7 @@ namespace snan::viewer
         inline constexpr std::uint32_t kSecondIndexWindowEmit = 84u;
         inline constexpr std::uint32_t kDrawBase = kSecondIndexWindowEmit + 12u * (kMaxIndexWindows - 1u);
         inline constexpr std::uint32_t kSwDepth = kDrawBase + kMaxIndexWindows * kMaxMaterialBuckets * 20u;
-        inline constexpr std::uint32_t kSwPayload = kSwDepth + 12u;
-        inline constexpr std::uint32_t kSizeBytes = kSwPayload + 12u;
+        inline constexpr std::uint32_t kSizeBytes = kSwDepth + 12u;
     }
 
     enum StatIndex : std::uint32_t
@@ -422,6 +428,8 @@ namespace snan::viewer
         HWND hwnd = nullptr;                    // nullptr -> headless offscreen renderer
         bool enableDebugLayer = false;
         bool enableTimestamps = true;
+        bool profileRaster = false;       // standalone only, including an empty draw outside the timed interval
+        bool visibilityOnly = false;      // pin requested single-pass or replay backend in tools
         std::uint32_t chunkCapacity = 1u << 20;            // per phase
         std::uint32_t candidateCapacity = 1u << 22;        // per phase
         std::uint32_t survivorCapacity = 1u << 21;         // per phase
@@ -601,6 +609,15 @@ namespace snan::viewer
         float fovYRadians = 1.0471976f;                // 60 degrees
         float zNear = 10.0f;
         float zFar = 1000000.0f;
+
+        // Standalone replay only. Preserve the game's jitter, asymmetric
+        // frustum and floating origin instead of rebuilding from Euler angles.
+        struct RelativeProjection {
+            DirectX::XMFLOAT4X4 viewProj;
+            DirectX::XMFLOAT3 posAdjust;
+            float projY;
+        };
+        std::optional<RelativeProjection> recorded;
     };
 
     struct RenderSettings
@@ -621,12 +638,26 @@ namespace snan::viewer
         bool enableDistantFx = true;
     };
 
+    enum class RasterBackend : std::uint8_t { Hardware, Nvapi, Sm5, Coverage };
+
+    [[nodiscard]] inline constexpr const char* RasterBackendName(RasterBackend backend) noexcept
+    {
+        switch (backend) {
+        case RasterBackend::Nvapi: return "NVAPI";
+        case RasterBackend::Sm5: return "SM5";
+        case RasterBackend::Coverage: return "Coverage";
+        default: return "HW";
+        }
+    }
+
     struct GpuFrameStats
     {
         bool valid = false;
         std::uint64_t frameIndex = 0;
         std::array<std::uint32_t, kStatCount> raw{};
-        bool nvapi = false;
+        bool nvapi = false; // compatibility with the runtime's per-frame raster counters
+        bool classifiedForRaster = false; // zero eligible clusters is also a valid scheduling hint
+        RasterBackend rasterBackend = RasterBackend::Hardware;
 
         [[nodiscard]] std::uint32_t VisibleInstances() const noexcept { return raw[kStatVisibleInstances]; }
         [[nodiscard]] std::uint32_t DagSelectedClusters() const noexcept { return raw[kStatDagSelectedClusters]; }
@@ -699,6 +730,13 @@ namespace snan::viewer
 
     struct GpuPassTimings
     {
+        // Subintervals of the original cull/draw timers. The empty control
+        // runs after the total timestamp and never contributes to totalMs.
+        struct Raster
+        {
+            double clearMs{}, hardware1Ms{}, software1Ms{}, hardware2Ms{}, software2Ms{};
+            double replayMs{}, resolveMs{}, emptyMs{};
+        } raster;
         bool valid = false;
         std::uint64_t frameIndex = 0;
         double phase1CullMs = 0.0;
@@ -755,7 +793,9 @@ namespace snan::viewer
         bool staticLights = false;
         bool surfaceMasks = false;
         bool landSurface = false;
+        std::optional<world::LandCoord> virtualTerrainGrid;
         bool smoothCellHandoff = false;
+        bool virtualTerrainEnb = false;
         std::uint64_t mainFrameNumber = 0;
         double mainFrameSeconds = 0; // monotonic time for the handoff fade and inspection sweep
         bool repairWaterHorizon = false;
@@ -908,8 +948,11 @@ namespace snan::viewer
         D3D11NaniteRenderer(const D3D11NaniteRenderer&) = delete;
         D3D11NaniteRenderer& operator=(const D3D11NaniteRenderer&) = delete;
 
-        // Returns false if no hardware D3D11 adapter exists (or creation fails); see outError.
-        [[nodiscard]] bool Initialize(const RendererConfig& config, std::string* outError = nullptr);
+        // Headless runs may reuse one device across consecutive renderers.
+        // Initialize takes exclusive use of its immediate context until Shutdown,
+        // including ClearState and Flush. Use InitializeExternal for a game device.
+        [[nodiscard]] bool Initialize(const RendererConfig& config, std::string* outError = nullptr,
+            ID3D11Device* headlessDevice = nullptr);
         // Borrowed-device mode (Skyrim): no device or swapchain creation, no ClearState on the borrowed context.
         // Shaders are compiled from shaderDir (e.g. <Skyrim>/Data/SKSE/Plugins/SkyrimNanite/Shaders).
         [[nodiscard]] bool InitializeExternal(ID3D11Device* borrowedDevice, ID3D11DeviceContext* borrowedContext,
@@ -946,7 +989,8 @@ namespace snan::viewer
         std::uint32_t AddInstance(std::uint32_t assetIndex, const DirectX::XMFLOAT4X4& world, std::uint32_t cellIndex = kInvalidCell,
             DirectX::XMFLOAT2 snow = {}, std::uint32_t condition = 0, bool treePlacement = false, bool questTree = false,
             InstanceMaterials materials = {}, std::uint8_t emittanceIndex = 0, RigidSpin spin = {},
-            std::uint32_t formId = 0, std::uint32_t worldFlags = 0, std::int16_t cellX = 0, std::int16_t cellY = 0);
+            std::uint32_t formId = 0, std::uint32_t worldFlags = 0, std::int16_t cellX = 0, std::int16_t cellY = 0,
+            std::uint32_t baseFormId = 0, const std::array<float, 3>& rotation = {}, float scale = 1.0f);
         [[nodiscard]] std::uint32_t AnimatedInstanceCount() const noexcept { return static_cast<std::uint32_t>(m_animatedInstances.size()); }
         [[nodiscard]] bool CommitScene(std::string* outError = nullptr, std::span<const std::uint32_t> conditions = {});
         // Frees the CPU copies kept for re-committing; the committed GPU scene stays renderable.
@@ -967,6 +1011,7 @@ namespace snan::viewer
         void SetHiddenFormIds(std::span<const std::uint32_t> formIds);
         [[nodiscard]] std::uint32_t HiddenInstanceCount() const noexcept { return static_cast<std::uint32_t>(m_hiddenInstances.size()); }
         [[nodiscard]] std::span<const PersistentRefCandidate> PersistentRefCandidates() const noexcept { return m_persistentRefs; }
+        [[nodiscard]] std::uint64_t SceneGeneration() const noexcept { return m_sceneGeneration; }
         [[nodiscard]] std::span<const ObjectPlacement> ObjectPlacements(std::uint32_t cell) const;
         [[nodiscard]] PlacementCoverage PhotoCoverage(std::uint32_t form, std::uint32_t cell) const;
         // Diffuse Texture2DArray (slice 0 = white). nullptr binds the internal 1x1 white single-slice fallback.
@@ -993,6 +1038,20 @@ namespace snan::viewer
         // and then only ExternalRenderParams::lodWaterHeight is known.
         bool SetCellWater(std::span<const float> heights) noexcept;
         [[nodiscard]] bool CellWaterReady() const noexcept { return bool(m_cellWater); }
+        void SetVirtualTerrain(std::unique_ptr<VirtualTerrainPass> pass) noexcept { m_virtualTerrain = std::move(pass); }
+        [[nodiscard]] bool HasVirtualTerrain() const noexcept { return m_virtualTerrain != nullptr; }
+        [[nodiscard]] bool PrepareTerrainBoundary(const world::TerrainBoundary& boundary, float& error) noexcept {
+            return m_virtualTerrain && m_virtualTerrain->PrepareBoundary(boundary, error);
+        }
+        // Explicit fixed-camera captures only. Like the grass counter readback, this waits for the GPU.
+        [[nodiscard]] TerrainStats ReadbackTerrainStats() const {
+            return m_virtualTerrain ? m_virtualTerrain->Readback(m_context.Get()) : TerrainStats{};
+        }
+        std::optional<TerrainTimings> MeasureTerrain(std::uint32_t run, unsigned warmup, unsigned samples,
+                                                      double checkMs = 0.) noexcept {
+            if (!m_virtualTerrain) return {};
+            return m_virtualTerrain->Benchmark(m_device.Get(), run, warmup, samples, checkMs);
+        }
         bool SetTerrain(world::TerrainHeightfield field, bool synchronous = false,
                         world::TerrainHeightfield casters = {}) noexcept;
         [[nodiscard]] bool TerrainShadowReady() const noexcept { return m_terrainBinding.current != nullptr; }
@@ -1119,6 +1178,12 @@ namespace snan::viewer
         // Synchronous (stalling) readbacks of the most recently rendered frame - deterministic tests/benchmark.
         [[nodiscard]] GpuFrameStats ReadbackLastFrameStats();
         [[nodiscard]] GpuPassTimings ReadbackLastFrameTimings();
+        // Standalone benchmarks can keep the GPU busy while draining the oldest
+        // submission. Fail if the requested frame has already left the ring.
+        [[nodiscard]] bool ReadbackFrame(std::uint64_t frameIndex, GpuFrameStats& stats, GpuPassTimings& timings);
+        // Change standalone measurement mode between batches on one device.
+        // The extra timestamp queries must have been reserved at initialization.
+        [[nodiscard]] bool SetRasterBenchmarkMode(bool profile, bool visibilityOnly);
         // Non-stalling: latest results that the 4-frame query ring has already resolved.
         [[nodiscard]] const GpuFrameStats& LatestStats() const noexcept { return m_latestStats; }
         [[nodiscard]] const GpuFrameStats& LatestMainStats() const noexcept { return m_latestMainStats; }
@@ -1135,10 +1200,17 @@ namespace snan::viewer
 
         // --- Introspection ---------------------------------------------------------------------
         [[nodiscard]] std::uint32_t IndirectDrawCallsLastFrame() const noexcept { return m_drawCallsLastFrame; }
-        [[nodiscard]] bool UsingNvapiRaster() const noexcept { return m_softwareRaster && m_packedRaster; }
-        [[nodiscard]] const char* ActiveRasterMode() const noexcept {
-            return UsingNvapiRaster() ? "NVAPI" : m_softwareRaster ? "SM5" : "HW";
+        // Allocated per-pixel queue and visibility bytes, including cached buffers.
+        [[nodiscard]] std::uint64_t VisibilityStorageBytes() const noexcept;
+        [[nodiscard]] bool UsingNvapiRaster() const noexcept { return m_softwareRaster && !m_indexedCoverage && m_packedRaster; }
+        // Submission state. Delayed statistics report the completed frame,
+        // including a hardware fallback when an index window fills up.
+        [[nodiscard]] RasterBackend ActiveRasterBackend() const noexcept {
+            if (!m_softwareRaster) return RasterBackend::Hardware;
+            if (m_indexedCoverage) return RasterBackend::Coverage;
+            return m_packedRaster ? RasterBackend::Nvapi : RasterBackend::Sm5;
         }
+        [[nodiscard]] const char* ActiveRasterMode() const noexcept { return RasterBackendName(ActiveRasterBackend()); }
         [[nodiscard]] std::uint32_t ComputeDispatchesLastFrame() const noexcept { return m_dispatchesLastFrame; }
         [[nodiscard]] bool IndexedObjects() const noexcept { return m_config.indexedObjects; }
         [[nodiscard]] bool CompactWorkBuffers() const noexcept { return m_config.compactWorkBuffers; }
@@ -1221,6 +1293,9 @@ namespace snan::viewer
             std::uint32_t worldFlags = 0;
             std::int16_t cellX = 0;
             std::int16_t cellY = 0;
+            std::uint32_t baseFormId = 0;
+            std::array<float, 3> rotation{};
+            float scale = 1.0f;
         };
 
         struct AnimatedInstance
@@ -1231,15 +1306,23 @@ namespace snan::viewer
             NaniteInstanceGpu templateGpu{};
         };
 
+        enum RasterStamp : std::size_t
+        {
+            ClearBegin, ClearEnd, RasterEnd, ReplayEnd, ResolveEnd,
+            EmptyBegin, EmptyEnd, RasterStampCount
+        };
+
         struct QuerySlot
         {
             ComPtr<ID3D11Query> disjoint;
             std::array<ComPtr<ID3D11Query>, 10> stamps;
+            std::array<ComPtr<ID3D11Query>, RasterStampCount> rasterStamps;
+            bool profileRaster = false;
             ComPtr<ID3D11Buffer> statsStaging;
             bool pending = false;
             bool retired = false;
             bool externalMain = false;
-            bool nvapi = false;
+            RasterBackend rasterBackend = RasterBackend::Hardware;
             bool safetyOnly = false;
             bool hasTimestamps = false;
             bool statsResolved = false;
@@ -1251,7 +1334,7 @@ namespace snan::viewer
 
         bool RenderExternalView(const ExternalRenderParams& params, bool prewarm, DebugMode inspect = DebugMode::Lit);
         bool PrepareInspection(const ExternalRenderParams& params, const DirectX::XMFLOAT4X4& projection);
-        bool CreateDevice(std::string* outError);
+        bool CreateDevice(std::string* outError, ID3D11Device* headlessDevice);
         bool CompileShaders(std::string* outError);
         bool CreateStaticResources(std::string* outError);
         bool CreateSizeDependentResources(std::string* outError);
@@ -1264,7 +1347,7 @@ namespace snan::viewer
         void UpdateFrameConstants(const Camera& camera, const RenderSettings& settings);
         void FinalizeFrameConstants(const RenderSettings& settings, bool reverseZ, bool useHiZ, bool sceneSeed);
         void UploadFrameConstants(const NaniteFrameConstants& constants);
-        void ExecutePasses(const RenderSettings& settings, const PassTargets& targets, bool useHiZ, bool updateHistory,
+        bool ExecutePasses(const RenderSettings& settings, const PassTargets& targets, bool useHiZ, bool updateHistory,
             bool drawGrass = false);
         bool EnsureExternalTargets(std::uint32_t width, std::uint32_t height, std::string* outError);
         void ShadeDistantColor(const ExternalRenderParams& params);
@@ -1284,10 +1367,12 @@ namespace snan::viewer
         void DrawPhase(std::uint32_t phase, const RenderSettings& settings, const PassTargets& targets);
         void DrawWindow(std::uint32_t phase, const RenderSettings& settings, const PassTargets& targets,
                         std::uint32_t drawTable);
-        void BuildHiZ(const PassTargets& targets, bool includeSoftware = false);
+        void BuildHiZ(const PassTargets& targets);
         ID3D11SamplerState* BindObjectTextures();
         bool EnsureSoftwareRaster(bool forceSm5);
-        void RasterSoftware(UINT phase, const PassTargets& targets, bool payload);
+        bool UpdateDrawConstants(const PassTargets& targets, UINT bucket, UINT phase, bool detailed);
+        void EmitCoveredIndices(bool frontCCW);
+        void RasterSoftware(const PassTargets& targets, bool payload);
         void ResolveSoftware(const PassTargets& targets);
         void BuildIndirectArgs(std::uint32_t counterOffset, std::uint32_t capacity, std::uint32_t itemsPerGroup, std::uint32_t argsOffset);
         void Dispatch2D(std::uint32_t groups);
@@ -1475,7 +1560,8 @@ namespace snan::viewer
         ComPtr<ID3D11ComputeShader> m_csBucketPrefix;
         ComPtr<ID3D11ComputeShader> m_csEmitTriangles;
         ComPtr<ID3D11ComputeShader> m_csHiZPair;
-        ComPtr<ID3D11ComputeShader> m_csHybridCull, m_csHybridPrefix, m_csSwDepth, m_csSwPayload;
+        ComPtr<ID3D11ComputeShader> m_csHybridCull, m_csHybridPrefix, m_csCoverageCull;
+        ComPtr<ID3D11ComputeShader> m_csSwDepth, m_csSwPayload, m_csEmitCovered;
         struct Inspection {
             ComPtr<ID3D11RenderTargetView> rtv;
             ComPtr<ID3D11ShaderResourceView> srv, scene;
@@ -1490,11 +1576,12 @@ namespace snan::viewer
         GpuBuffer m_visPacked;
         bool m_nvapiProbed = false;
         bool m_packedRaster = false;
+        bool m_indexedCoverage = false;
         bool m_softwareRaster = false;
         ComPtr<ID3D11ComputeShader> m_csHiZReduce;
         ComPtr<ID3D11VertexShader> m_vsDraw[2];
         ComPtr<ID3D11VertexShader> m_vsLit[2];
-        ComPtr<ID3D11PixelShader> m_psLit[2];
+        ComPtr<ID3D11PixelShader> m_psLit[2][2];
         struct NativeTarget
         {
             ComPtr<ID3D11RenderTargetView> rtv;
@@ -1624,6 +1711,7 @@ namespace snan::viewer
         ComPtr<ID3D11ShaderResourceView> m_diffuseAtlasSrv, m_overflowAtlasSrv;
         ComPtr<ID3D11ShaderResourceView> m_normalAtlasSrv, m_normalOverflowSrv;
         std::unique_ptr<LandPass> m_land;
+        std::unique_ptr<VirtualTerrainPass> m_virtualTerrain;
         std::unique_ptr<TerrainLighting> m_terrain;
         TerrainLighting::Binding m_terrainBinding{};
         ComPtr<ID3D11ShaderResourceView> m_lampGrid, m_specular, m_specularOverflow;
@@ -1886,6 +1974,7 @@ namespace snan::viewer
         };
         std::vector<FormInstance> m_formInstances; // sorted by (formId, instanceIndex)
         std::vector<PersistentRefCandidate> m_persistentRefs;
+        std::uint64_t m_sceneGeneration = 0;
         std::vector<ObjectPlacement> m_objectPlacements;
         std::vector<ObjectPlacement> m_objectHandoff, m_objectDissolve;
         void UpdateObjectHandoff(std::span<const ObjectPlacement> objects, std::span<const ObjectPlacement> dissolve);

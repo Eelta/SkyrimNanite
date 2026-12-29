@@ -25,6 +25,12 @@
 #define NANITE_CLUSTER_INDEX_MASK   0x00FFFFFF
 #define NANITE_CANDIDATE_DEFERRED   0x80000000
 
+// Indexed coverage shares the regular survivor queue. The low byte
+// stores one of 64 buckets, with two bits left for coverage metadata.
+#define SURVIVOR_BUCKET_MASK (NANITE_MAX_BUCKETS - 1u)
+#define SURVIVOR_MICRO       NANITE_MAX_BUCKETS
+#define SURVIVOR_TWO_SIDED   128u
+
 // WorkState (raw UAV) byte offsets.
 #define WS_P1_CHUNKS        0
 #define WS_P2_CHUNKS        4
@@ -34,8 +40,9 @@
 #define WS_P2_SURVIVORS     20
 #define WS_P2_INSTANCES     24
 #define WS_P1_TOTAL_TRIS    28
-#define WS_SW_TOTAL         32     // contiguous across both phases
-#define WS_SW_FIRST         36     // phase 1 boundary
+#define WS_SW_TOTAL         32     // software survivors in phase 1
+#define WS_COVERAGE_ARGS    36     // 3 dispatch words, disjoint from the draw UAV
+#define WS_COVERAGE_LIMIT   48     // zero for filtered output, otherwise one index window
 #define WS_BUCKET_TRIS      64     // uint[2][64]
 #define WS_BUCKET_BASE      576    // uint[2][64]
 #define WS_SIZE_BYTES       1088
@@ -51,8 +58,7 @@
 #define ARGS_SECOND_INDEX_WINDOW_EMIT 84 // seven additional DispatchIndirect records
 #define ARGS_DRAW_BASE        168  // [8][64], 20 bytes indexed or 16 bytes non-indexed
 #define ARGS_SW_DEPTH         (ARGS_DRAW_BASE + 8 * 64 * 20)
-#define ARGS_SW_PAYLOAD       (ARGS_SW_DEPTH + 12)
-#define ARGS_SIZE_BYTES       (ARGS_SW_PAYLOAD + 12)
+#define ARGS_SIZE_BYTES       (ARGS_SW_DEPTH + 12)
 
 // GPU telemetry counters (raw UAV, uint each).
 #define STAT_VISIBLE_INSTANCES          0
@@ -369,11 +375,10 @@ bool TouchesChild(float4 sphere, StructuredBuffer<uint> cells)
 // on each axis. The first level covers two pixels per axis, so shift by
 // level+1. Odd trailing pixels are folded into the last texel.
 // A partial pyramid cannot prove occlusion if the footprint still exceeds 4x4.
-bool HiddenByHiZ(Texture2D<float> pyramid, uint2 pMin, uint2 pMax, float zClosest)
+bool HiddenByHiZ(Texture2D<float> pyramid, uint2 pMin, uint2 pMax, float zClosest, bool reverseZ)
 {
     if (any(pMin > pMax)) return true; // No covered pixel centers.
     if (HiZMipCount == 0u) return false;
-    const bool reverseZ = ReverseZ != 0;
     const uint2 span = pMax - pMin;
     const uint fine = firstbithigh(max(2u, max(span.x, span.y))) - 1u;
     const uint2 fineSpan = (pMax >> fine) - (pMin >> fine);
@@ -395,6 +400,11 @@ bool HiddenByHiZ(Texture2D<float> pyramid, uint2 pMin, uint2 pMax, float zCloses
         }
     }
     return reverseZ ? (zClosest < farthest) : (zClosest > farthest);
+}
+
+bool HiddenByHiZ(Texture2D<float> pyramid, uint2 pMin, uint2 pMax, float zClosest)
+{
+    return HiddenByHiZ(pyramid, pMin, pMax, zClosest, ReverseZ != 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -468,6 +478,15 @@ float3 TransformPoint(NaniteInstance inst, float3 p)
 {
     const float4 p1 = float4(p, 1.0f);
     return float3(dot(inst.world0, p1), dot(inst.world1, p1), dot(inst.world2, p1));
+}
+
+// Shared D3D screen coordinates in units of 1/256 pixel. Match the
+// viewport multiply-add in both rasterization and attribute reconstruction.
+float2 SnapRasterPosition(float2 ndc)
+{
+    const float2 scale = float2(ScreenWidth, ScreenHeight) * 128.f;
+    const float2 signedScale = float2(scale.x, -scale.y);
+    return round(mad(ndc, signedScale, scale));
 }
 
 static const float DepthPullFadeStart = 24000.0f;

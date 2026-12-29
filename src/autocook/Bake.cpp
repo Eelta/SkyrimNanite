@@ -279,7 +279,10 @@ std::vector<std::wstring> CookArguments(const BakeRequest& r, const std::string&
     add(L"--grass-stride", std::to_wstring(r.plan.GrassStride()));
     if (r.plan.detail != Detail::High) add(L"--with-grass-lod");
     if (r.plan.snow) add(L"--projected-snow");
-    if (world == "Tamriel") add(L"--city-buildings");
+    if (world == "Tamriel") {
+        add(L"--city-buildings");
+        if (r.plan.virtualTerrain) add(L"--virtual-terrain");
+    }
     else add(L"--world", text(world));
     // Without this, a profile whose grass comes per season has none for the usual world.
     if (!r.plan.seasons.empty()) add(L"--grass-season", L"sum");

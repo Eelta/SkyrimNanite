@@ -18,6 +18,8 @@
 #include "world/StockObjectLod.h"
 #include "world/TerrainShadow.h"
 #include "world/LandSurface.h"
+#include "world/VirtualTerrain.h"
+#include "pipeline/VirtualTerrainMaterials.h"
 #include <meshoptimizer.h>
 #include <algorithm>
 #include <array>
@@ -61,6 +63,9 @@ void publishAlias(const fs::path &source, const fs::path &alias)
 void usage()
 {
     std::cout << "snan_cook_world --check-profile CACHE --mo2-dir DIR --mo2-profile NAME [--stock-data DIR]\n"
+                 "snan_cook_world --virtual-terrain-only --mo2-dir DIR --mo2-profile NAME --out DIR [--world FORM]\n"
+                 "  --virtual-terrain adds world.svt, world.svm, terrain textures and shadows to an integrated cook.\n"
+                 "  Add --terrain-geometry-only to either mode to skip the material bake.\n"
                  "snan_cook_world (--swld FILE | [--world 0x0000003C|EditorID] [--track-parents] [--static-lights | --lights-only] [--city-buildings [--quest-tree]] [--terrain-shadows [--mountain-shadows] [--land-surface]] [--landscape-textures [--projected-snow]] [--ground-noise | --dark-ground-noise]) "
                  "(--data DIR | (--mo2-dir DIR --mo2-profile NAME [--stock-data DIR] | --game-data DIR --plugin-lists DIR) [--lenient] [--include-dyndolod] [--stock-object-lod [--native-city-lod]]) [--extra-data DIR] --out DIR "
                  "[--grass-dir DIR] [--grass-worldspace NAME] [--grass-stride 1..16] [--grass-season win|spr|sum|aut] [--season win|spr|sum|aut] [--threads N] [--atlas-size N] [--max-atlas-slices 1..4096] [--format bc3|rgba8] [--package [--with-grass-lod] [--with-season win|spr|sum|aut]...] [--force | --reuse-cache DIR [--fast-reuse] [--link-reuse]]\n";
@@ -91,6 +96,7 @@ struct Settings
     bool fastReuse = false, cityBuildings = false, terrainShadows = false, stockObjects = false, nativeCity = false;
     bool groundNoise = false, onlyDarkNoise = false, showProgress = false, grassLod = false;
     AtlasOptions atlasOpts{.maxSlices = 2048, .format = AtlasFormat::BC3};
+    bool virtualTerrain{}, terrainOnly{}, geometryOnly{};
 };
 // Several parts of a bake talk at the same time. This keeps the lines of each thread whole.
 class WholeLines final : std::streambuf
@@ -218,7 +224,8 @@ try
     Settings settings;
     auto &[swld, data, extra, out, grassDir, checkProfile, grassWorld, worldSpec, grassOpts, mo2, landSurface, staticLights,
            lightsOnly, opts, trackParents, questTree, landscapeTextures, mountainShadows, projectedSnow, fastReuse, cityBuildings,
-           terrainShadows, stockObjects, nativeCity, groundNoise, onlyDarkNoise, showProgress, grassLod, atlasOpts] = settings;
+           terrainShadows, stockObjects, nativeCity, groundNoise, onlyDarkNoise, showProgress, grassLod, atlasOpts,
+           virtualTerrain, terrainOnly, geometryOnly] = settings;
     for (int i = 1; i < argc; ++i)
     {
         const auto key = autocook::Utf8(argv[i]);
@@ -240,6 +247,12 @@ try
         if (key == "--static-lights") { staticLights = true; continue; }
         if (key == "--lights-only") { lightsOnly = staticLights = true; continue; }
         if (key == "--land-surface") { landSurface = true; continue; }
+        if (key == "--terrain-geometry-only") { geometryOnly = true; continue; }
+        if (key == "--virtual-terrain" || key == "--virtual-terrain-only") {
+            virtualTerrain = terrainShadows = true;
+            terrainOnly |= key == "--virtual-terrain-only";
+            continue;
+        }
         if (key == "--ground-noise") { groundNoise = true; continue; }
         if (key == "--dark-ground-noise") { groundNoise = onlyDarkNoise = true; continue; }
         if (key == "--lenient") { mo2.lenient = true; continue; }
@@ -348,6 +361,14 @@ try
         throw std::invalid_argument("--lights-only is a standalone diagnostic scan");
     if (landSurface && (!terrainShadows || !checkProfile.empty()))
         throw std::invalid_argument("--land-surface requires an integrated --terrain-shadows cook");
+    if (virtualTerrain && !checkProfile.empty())
+        throw std::invalid_argument("--virtual-terrain requires an integrated world scan");
+    if (geometryOnly && !virtualTerrain)
+        throw std::invalid_argument("--terrain-geometry-only requires --virtual-terrain or --virtual-terrain-only");
+    if (terrainOnly && (landSurface || staticLights || stockObjects || cityBuildings || trackParents ||
+                        landscapeTextures || mountainShadows || grassLod || !grassDir.empty() || opts.package ||
+                        !opts.reuseDirectory.empty() || groundNoise))
+        throw std::invalid_argument("--virtual-terrain-only cannot also cook objects or other optional outputs");
     if (!checkProfile.empty()) {
         if (!profileMode || !out.empty() || !swld.empty() || !data.empty())
             throw std::invalid_argument("--check-profile CACHE requires MO2 options and no output path");
@@ -488,6 +509,7 @@ void addSeason(const fs::path &world, const fs::path &work, const std::string &s
     static const std::unordered_set<std::string> names{
         "world.swld", "world.sman", "world.ssrc", "world.smtl", "world.spar", "world.semi", "world.sani", "animation.sidx", "world.sfx",
         "geometry.sidx", "sources.sidx", "diffuse.sidx", "normal.sidx", "terrain.sthf", "mountains.sthf",
+        "world.svt", "world.svm", "terrain-diffuse.satl", "terrain-normal.satl",
         "grass.sgrs", "grass.sidx", "grass.slod",
         "city-buildings.txt", "diffuse.satl", "normal.satl", "meshes"};
     std::vector<fs::path> extra;
@@ -513,7 +535,8 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
 {
     auto &[swld, data, extra, out, grassDir, checkProfile, grassWorld, worldSpec, grassOpts, mo2, landSurface, staticLights,
            lightsOnly, opts, trackParents, questTree, landscapeTextures, mountainShadows, projectedSnow, fastReuse, cityBuildings,
-           terrainShadows, stockObjects, nativeCity, groundNoise, onlyDarkNoise, showProgress, grassLod, atlasOpts] = settings;
+           terrainShadows, stockObjects, nativeCity, groundNoise, onlyDarkNoise, showProgress, grassLod, atlasOpts,
+           virtualTerrain, terrainOnly, geometryOnly] = settings;
     const bool profileMode = !mo2.directory.empty() || !mo2.profile.empty() || !mo2.gameData.empty();
     const bool integratedScan = profileMode && swld.empty();
     const std::string scope = seasonal ? mo2.season + " " : "";
@@ -526,6 +549,10 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
     SwldWorldData world;
     world::TerrainHeightfield terrain;
     world::LandSurface surface;
+    std::vector<std::string> terrainSources;
+    world::VirtualFileSystem fallback;
+    if (virtualTerrain && !extra.empty() && extra != data)
+        MountStockData(fallback, extra, true);
     world::ParentCatalog parents;
     world::EmittanceCatalog emittance;
     world::QuestTreePlan quest;
@@ -545,7 +572,7 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
     };
     std::unique_ptr<Side<Scanned>> scanning;
     const world::ScanOutputs outputs{cityBuildings ? &plans : nullptr, terrainShadows ? &terrain : nullptr, &parents,
-                                     questTree ? &quest : nullptr, &emittance, landSurface ? &surface : nullptr};
+                                     questTree ? &quest : nullptr, &emittance, (landSurface || virtualTerrain) ? &surface : nullptr};
     if (profileMode)
     {
         progress("Reading enabled mods and archives");
@@ -569,6 +596,7 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
                 shared.sources = BeginProfileSources(found); // Before anything reads the plugins.
                 shared.swaps = found.swaps;
                 world::WorldScanOptions wanted{outputs};
+                wanted.landMaterials = virtualTerrain && !geometryOnly;
                 wanted.landscapeTextures = landscapeTextures;
                 wanted.collectTerrainStatics = mountainShadows;
                 wanted.collectStaticLights = staticLights;
@@ -653,6 +681,47 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
             world = shared.scan->Finish(wantedParts, rules, shared.scanned + 1 == shared.scans);
             if (++shared.scanned == shared.scans) shared.scan.reset();
             timer.Mark("placements");
+            if (virtualTerrain)
+            {
+                const auto start = std::chrono::steady_clock::now();
+                fs::create_directories(out);
+                const auto path = out / "world.svt";
+                io::PendingFile file(path);
+                const auto dag = world::BuildVirtualTerrain(surface, world.worldspaceFormId, world.loadOrderHash);
+                world::SaveVirtualTerrain(file.temporary, dag, opts.threads);
+                if (world::LoadVirtualTerrain(file.temporary, dag.world, dag.order) != dag)
+                    throw std::runtime_error("Virtual terrain round-trip mismatch");
+                file.publish();
+                log << std::format("world.svt: world={:08X} order={:016X} cells={} nodes={} leafTris={} bytes={} buildVerifyMs={:.3f}\n",
+                                   dag.world, dag.order, dag.pages.size(), dag.clusters.size(), dag.pages.size() * 2048,
+                                   fs::file_size(path), std::chrono::duration<double, std::milli>(
+                                       std::chrono::steady_clock::now() - start).count());
+                timer.Mark("virtual terrain");
+                if (!geometryOnly) {
+                    TerrainMaterialStats stats;
+                    auto paint = BakeTerrainMaterials(meshes, &fallback, surface, dag,
+                        std::min(128u, atlasOpts.sliceSize), opts.threads, terrainSources, stats);
+                    SaveTerrainMaterials(out, dag, paint);
+                    const auto check = LoadTerrainMaterials(out, dag);
+                    if (paint.pages != check.pages || paint.nativeEdges != check.nativeEdges)
+                        throw std::runtime_error("Virtual terrain material round-trip mismatch");
+                    log << std::format("world.svm: bases={} painted={} normals={} snow={} waterCells={} fallback={} "
+                                       "diffuseSlices={} normalSlices={} noise={} mean={:.4f} nativeEdges={} bytes={} totalTerrainMs={:.3f}\n",
+                                       stats.bases, stats.painted, stats.normals, stats.snow, stats.water, stats.missing,
+                                       paint.diffuse.paths.size() - 1, paint.normal.paths.size() - 1, paint.noise, paint.noiseMean, paint.nativeEdges.size(),
+                                       fs::file_size(out / "world.svm") + fs::file_size(out / "terrain-diffuse.satl") +
+                                       fs::file_size(out / "terrain-normal.satl"),
+                                       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+                    timer.Mark("terrain materials");
+                }
+                if (terrainOnly) {
+                    world::SaveTerrain(out / "terrain.sthf", terrain, dag.world, dag.order);
+                    if (world::LoadTerrain(out / "terrain.sthf", dag.world, dag.order) != terrain)
+                        throw std::runtime_error("Terrain cache verification failed");
+                    return 0;
+                }
+                if (!landSurface) surface = {};
+            }
             if (!profile.swapWarning.empty()) log << "Warning: " << profile.swapWarning << '\n';
             if (world.stats.swapRules)
                 log << "Base Object Swapper: " << world.stats.swapped << " objects swapped by "
@@ -714,8 +783,7 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
         MountStockData(meshes, data, false);
         MountStockData(textures, data, true);
     }
-    world::VirtualFileSystem fallback;
-    if (!extra.empty() && extra != data)
+    if (!virtualTerrain && !extra.empty() && extra != data)
         MountStockData(fallback, extra, true);
     WorldCookManifest manifest;
     const bool incremental = seasonal || !opts.forceRebuild && (!opts.reuseDirectory.empty() || fs::exists(out / "tamriel.sman"));
@@ -974,6 +1042,7 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
     };
 
     auto sourcePaths = std::move(grassStats.sources);
+    sourcePaths.append_range(terrainSources);
     auto extras = extrasBeside.Get();
     log << extras.log;
     sourcePaths.append_range(extras.sources);

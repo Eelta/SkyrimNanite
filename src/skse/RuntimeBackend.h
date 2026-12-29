@@ -19,7 +19,7 @@
 #include <vector>
 
 namespace snan::viewer { struct NativeFogInput; struct NativeLightingInputs; }
-namespace snan::world { struct ParentCatalog; }
+namespace snan::world { struct ParentCatalog; class TerrainBoundary; }
 
 namespace snan::skse {
 struct BenchmarkPose;
@@ -48,6 +48,7 @@ struct SkyrimFrameSnapshot {
     float drsScaleX{1}, drsScaleY{1};
     DirectX::XMFLOAT4X4 viewMat{}, projMat{}, viewProjMat{}, viewProjUnjittered{}, prevViewProjUnjittered{};
     bool communityShaders{};
+    bool virtualTerrainEnb{};  // An exterior ENB sample was applied for this terrain pass.
     bool ReversedSceneDepth() const noexcept {
         return projMat._34 == 1.f && projMat._33 <= 0.f && projMat._33 > -.01f && projMat._43 > 0.f;
     }
@@ -67,6 +68,8 @@ struct SkyrimFrameSnapshot {
     std::optional<float> lodWaterHeight; // WRLD NAM4 for the main pass, independent of reflections
     std::uint32_t worldspaceFormId{};
     bool parentLod{}; // worldspaceFormId identifies the dataset, the active grid belongs to a child.
+    std::optional<std::pair<std::int32_t, std::int32_t>> virtualTerrainGrid;
+    double terrainCheckMs{};  // Benchmark only, before camera traversal and submission.
     const ActiveCellMask* activeCells{};
     const ActiveCellMask* grassActiveCells{}; // Real loaded grid during the photo handoff.
     std::span<const std::uint32_t> hiddenFormIds{}; // Outside-5x5 REFR FormIDs currently rendered natively in 3D.
@@ -217,6 +220,7 @@ class IRuntimeNaniteBackend {
     // its own uses the usual world. True if that load would now use other data than before.
     virtual bool SetSeason(std::uint32_t, std::string_view) { return false; }
     virtual bool HasWorld(std::uint32_t) const { return false; }
+    virtual bool PrepareTerrainBoundary(const world::TerrainBoundary&, float&) { return false; }
     // Same dataset, different native grid. Keep the upload and any pending load.
     virtual void OnGridWorldChanged() {}
     // Zero denotes no exterior. Reloading a save can reannounce the same world.
@@ -276,6 +280,7 @@ class IRuntimeNaniteBackend {
     virtual std::shared_ptr<const world::ParentCatalog> GetParentCatalog() const { return {}; }
     virtual bool SetParentMask(const world::ParentCatalog&, std::span<const std::uint32_t>) { return false; }
     virtual std::span<const viewer::PersistentRefCandidate> GetPersistentRefCandidates() const { return {}; }
+    virtual std::uint64_t SceneGeneration() const { return 0; }
     virtual std::span<const viewer::ObjectPlacement> ObjectPlacements(std::uint32_t) const { return {}; }
     virtual viewer::PlacementCoverage PhotoCoverage(std::uint32_t, std::uint32_t) const {
         return viewer::PlacementCoverage::Missing;

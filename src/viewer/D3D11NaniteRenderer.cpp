@@ -546,7 +546,7 @@ namespace snan::viewer
     // =========================================================================================
     // Initialization / teardown
     // =========================================================================================
-    bool D3D11NaniteRenderer::Initialize(const RendererConfig& config, std::string* outError)
+    bool D3D11NaniteRenderer::Initialize(const RendererConfig& config, std::string* outError, ID3D11Device* headlessDevice)
     {
         Shutdown();
         m_config = config;
@@ -556,7 +556,7 @@ namespace snan::viewer
         m_width = std::max(config.width, 1u);
         m_height = std::max(config.height, 1u);
 
-        if (!CreateDevice(outError) || !InitializeCommon(outError)) {
+        if (!CreateDevice(outError, headlessDevice) || !InitializeCommon(outError)) {
             Shutdown();
             return false;
         }
@@ -673,6 +673,7 @@ namespace snan::viewer
         SetTerrain({});
         SetCellWater({});
         m_land.reset();
+        m_virtualTerrain.reset();
         m_vsFx.Reset();
         m_psFx.Reset();
         m_fxCb.Reset();
@@ -776,16 +777,18 @@ namespace snan::viewer
         m_vsFullscreen.Reset();
         for (auto& vs : m_vsDraw) vs.Reset();
         for (auto& vs : m_vsLit) vs.Reset();
-        for (auto& shader : m_psLit)
-            shader.Reset();
+        for (auto& row : m_psLit)
+            for (auto& shader : row) shader.Reset();
         m_csHiZReduce.Reset();
         m_csHiZPair.Reset();
         m_csHybridCull.Reset();
+        m_csCoverageCull.Reset();
         m_csHybridPrefix.Reset();
+        m_csEmitCovered.Reset();
         m_csSwDepth.Reset();
         m_csSwPayload.Reset();
         m_csSwPacked.Reset();
-        m_nvapiProbed = m_packedRaster = false;
+        m_nvapiProbed = m_packedRaster = m_indexedCoverage = false;
         for (auto& ps : m_psVisResolve) ps.Reset();
         for (auto& row : m_psInspect) for (auto& ps : row) ps.Reset();
         for (auto& ps : m_psInspectResolve) ps.Reset();
@@ -812,6 +815,7 @@ namespace snan::viewer
         m_device.Reset();
         m_external = false;
         m_sceneCommitted = false;
+        ++m_sceneGeneration;
         m_instanceCount = 0;
         m_prevHiZValid = false;
         m_frameIndex = 0;
@@ -820,20 +824,28 @@ namespace snan::viewer
         m_latestTimings = {};
     }
 
-    bool D3D11NaniteRenderer::CreateDevice(std::string* outError)
+    bool D3D11NaniteRenderer::CreateDevice(std::string* outError, ID3D11Device* headlessDevice)
     {
-        UINT flags = 0;
-        if (m_config.enableDebugLayer) {
-            flags |= D3D11_CREATE_DEVICE_DEBUG;
-        }
-        HRESULT hr = CreateStandaloneDevice(flags, m_device.ReleaseAndGetAddressOf(), m_context.ReleaseAndGetAddressOf());
-        if (hr == DXGI_ERROR_NOT_FOUND) {
-            SetError(outError, "SNAN_ADAPTER did not match a hardware adapter. Use its exact DXGI name.");
-            return false;
-        }
-        if (FAILED(hr)) {
-            SetError(outError, "D3D11CreateDevice(HARDWARE) failed: " + HrToString(hr));
-            return false;
+        if (headlessDevice) {
+            if (m_config.hwnd || m_config.enableDebugLayer || headlessDevice->GetFeatureLevel() < D3D_FEATURE_LEVEL_11_0) {
+                SetError(outError, "Reusing a device requires a headless configuration, no debug layer request and feature level 11_0.");
+                return false;
+            }
+            m_device = headlessDevice;
+            m_device->GetImmediateContext(m_context.ReleaseAndGetAddressOf());
+            m_context->ClearState();
+        } else {
+            UINT flags = m_config.enableDebugLayer ? UINT(D3D11_CREATE_DEVICE_DEBUG) : 0u;
+            const HRESULT hr = CreateStandaloneDevice(flags, m_device.ReleaseAndGetAddressOf(), m_context.ReleaseAndGetAddressOf());
+            if (hr == DXGI_ERROR_NOT_FOUND) {
+                SetError(outError, "SNAN_ADAPTER did not match a hardware adapter. Use its exact DXGI name.");
+                return false;
+            }
+            if (FAILED(hr)) {
+                SetError(outError, std::string(standaloneWarpOnly ? "D3D11CreateDevice(WARP)" : "D3D11CreateDevice(HARDWARE)") +
+                                       " failed: " + HrToString(hr));
+                return false;
+            }
         }
 
         ComPtr<IDXGIDevice> dxgiDevice;
@@ -859,7 +871,7 @@ namespace snan::viewer
             sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
             sd.BufferCount = 2;
             sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-            hr = factory->CreateSwapChainForHwnd(m_device.Get(), m_config.hwnd, &sd, nullptr, nullptr, m_swapChain.ReleaseAndGetAddressOf());
+            const HRESULT hr = factory->CreateSwapChainForHwnd(m_device.Get(), m_config.hwnd, &sd, nullptr, nullptr, m_swapChain.ReleaseAndGetAddressOf());
             if (FAILED(hr)) {
                 SetError(outError, "CreateSwapChainForHwnd failed: " + HrToString(hr));
                 return false;
@@ -1060,20 +1072,22 @@ void main(uint2 id : SV_DispatchThreadID)
                 const auto ext = entry.path().extension().wstring();
                 if (ext != L".hlsl" && ext != L".hlsli") continue;
                 const std::wstring name = entry.path().filename().wstring();
+                const bool terrainShader = name == L"VirtualTerrain.hlsl" || name == L"VirtualTerrainMaterial.hlsli";
+                if (terrainShader && !m_virtualTerrain) continue;
                 std::uint64_t h = 0;
                 if (!hashFile(entry.path(), h)) {
                     SetError(outError, "Failed to read shader file: " + WideToUtf8(entry.path().wstring().c_str()));
                     return false;
                 }
                 newHashes.emplace(name, h);
-                if (ext == L".hlsli") {
+                if (ext == L".hlsli" && !terrainShader) {
                     const auto it = m_shaderHashes.find(name);
                     if (it == m_shaderHashes.end() || it->second != h) headersChanged = true;
                 }
             }
             if (!headersChanged) {
                 for (const auto& [name, _] : m_shaderHashes) {
-                    if (name.ends_with(L".hlsli") && !newHashes.contains(name)) {
+                    if (name.ends_with(L".hlsli") && name != L"VirtualTerrainMaterial.hlsli" && !newHashes.contains(name)) {
                         headersChanged = true;
                         break;
                     }
@@ -1161,6 +1175,10 @@ void main(uint2 id : SV_DispatchThreadID)
         addCs(L"NaniteCullCS.hlsl", "EmitTrianglesCS", m_csEmitTriangles);
         addCs(L"NaniteCullCS.hlsl", "ClusterCullCS", m_csHybridCull, "NANITE_HYBRID");
         addCs(L"NaniteCullCS.hlsl", "BucketPrefixCS", m_csHybridPrefix, "NANITE_HYBRID");
+        if (m_config.indexedObjects) {
+            addCs(L"NaniteCullCS.hlsl", "ClusterCullCS", m_csCoverageCull, "NANITE_INDEX_COVERAGE");
+            addCs(L"NaniteSwRasterCS.hlsl", "EmitCoveredCS", m_csEmitCovered, "SW_COVERAGE");
+        }
         addCs(L"NaniteSwRasterCS.hlsl", "SwRasterCS", m_csSwDepth);
         addCs(L"NaniteSwRasterCS.hlsl", "SwRasterCS", m_csSwPayload, "SW_PAYLOAD");
         // VisResolve includes the draw shader, including on hot reload.
@@ -1213,8 +1231,9 @@ void main(uint2 id : SV_DispatchThreadID)
         addVs(L"NaniteGrass.hlsl", "VSGrass", m_native.grassVs[0], false, false, "GRASS_MATERIAL");
         addVs(L"NaniteGrass.hlsl", "VSIndexedGrass", m_native.grassVs[1], false, false, "GRASS_MATERIAL");
         for (int a = 0; a < 2; ++a) {
-            addPs(L"NaniteDraw.hlsl", "PSMain", "NANITE_GBUFFER", true, "NANITE_ALPHA_TEST", a != 0,
-                  m_psLit[a], "NANITE_LIT_MAIN");
+            for (int g = m_external ? 1 : 0; g < 2; ++g)
+                addPs(L"NaniteDraw.hlsl", "PSMain", "NANITE_GBUFFER", g != 0, "NANITE_ALPHA_TEST", a != 0,
+                      m_psLit[g][a], "NANITE_LIT_MAIN");
             addPs(L"NaniteDraw.hlsl", "PSMain", "NANITE_GBUFFER", true, "NANITE_ALPHA_TEST", a != 0,
                   m_native.material[a], "NANITE_LIT_MAIN", "NANITE_MATERIAL");
         }
@@ -1228,7 +1247,9 @@ void main(uint2 id : SV_DispatchThreadID)
             }
         }
 
-        if (jobs.empty()) {
+        const bool reloadTerrain = m_virtualTerrain && (shouldCompile(L"VirtualTerrain.hlsl") ||
+            (m_virtualTerrain->HasMaterials() && shouldCompile(L"VirtualTerrainMaterial.hlsli")));
+        if (jobs.empty() && !reloadTerrain) {
             m_shaderHashes = std::move(newHashes);
             return true;
         }
@@ -1298,6 +1319,14 @@ void main(uint2 id : SV_DispatchThreadID)
             }
         }
 
+        if (reloadTerrain) {
+            try {
+                m_virtualTerrain->ReloadShaders(m_device.Get());
+            } catch (const std::exception& e) {
+                SetError(outError, e.what());
+                return false;
+            }
+        }
         for (std::size_t i = 0; i < jobs.size(); ++i) {
             auto& j = jobs[i];
             if (j.kind == ShaderKind::CS) *j.dstCs = std::move(createdCs[i]);
@@ -1575,11 +1604,14 @@ void main(uint2 id : SV_DispatchThreadID)
                 return false;
             }
             qd.Query = D3D11_QUERY_TIMESTAMP;
-            for (auto& q : slot.stamps) {
-                if (FAILED(m_device->CreateQuery(&qd, q.ReleaseAndGetAddressOf()))) {
-                    SetError(outError, "Failed to create timestamp query.");
-                    return false;
-                }
+            auto allocate = [&](auto& stamps) {
+                for (auto& q : stamps)
+                    if (FAILED(m_device->CreateQuery(&qd, q.ReleaseAndGetAddressOf()))) return false;
+                return true;
+            };
+            if (!allocate(slot.stamps) || (m_config.profileRaster && !m_external && !allocate(slot.rasterStamps))) {
+                SetError(outError, "Failed to create timestamp query.");
+                return false;
             }
         }
         auto createStaging = [&](QuerySlot& slot) {
@@ -1722,7 +1754,7 @@ void main(uint2 id : SV_DispatchThreadID)
         // GroupCull consumes all chunks before ClusterCull writes survivors.
         // Both are dead after DrawPhase. Only deferred candidates span phases.
         const auto scratchCount = std::max(c.chunkCapacity, c.survivorCapacity);
-        return CreateRawBuffer(m_workState, ws::kSizeBytes, true, true, false, outError) &&
+        return CreateRawBuffer(m_workState, ws::kSizeBytes, true, true, true, outError) &&
                CreateRawBuffer(m_stats, kStatCount * 4u, true, false, false, outError) &&
                CreateRawBuffer(m_indirectArgs, args::kSizeBytes, true, false, true, outError) &&
                CreateStructuredBuffer(m_candidates, 8u, c.candidateCapacity * 2u, nullptr, true, outError) &&
@@ -1939,6 +1971,7 @@ void main(uint2 id : SV_DispatchThreadID)
         SetSurfaceLighting(nullptr, nullptr, nullptr);
         SetCellWater({});
         m_land.reset();
+        m_virtualTerrain.reset();
         m_snowColor = 0;
         ResetStreamingState();
         m_pendingAssets.clear();
@@ -1958,6 +1991,7 @@ void main(uint2 id : SV_DispatchThreadID)
         // The cell buffer can still serve grass between scene uploads. Keep
         // the CPU mirror the same size until the GPU buffer is replaced.
         m_sceneCommitted = false;
+        ++m_sceneGeneration;
         m_instanceCount = 0;
         m_originalBatches.clear();
         m_distantSun = {};
@@ -2028,6 +2062,7 @@ void main(uint2 id : SV_DispatchThreadID)
         };
         auto incoming = resources(source);
         resources(*this).swap(incoming);
+        ++m_sceneGeneration;
         m_distantSun.valid = false; // another scene, other casters
         source.m_uploadOwner = nullptr;
         InvalidateExternalHistory();
@@ -2081,10 +2116,11 @@ void main(uint2 id : SV_DispatchThreadID)
     std::uint32_t D3D11NaniteRenderer::AddInstance(std::uint32_t assetIndex, const XMFLOAT4X4& world, std::uint32_t cellIndex,
         XMFLOAT2 snow, std::uint32_t condition, bool treePlacement, bool questTree, InstanceMaterials range,
         std::uint8_t emittanceIndex, RigidSpin spin, std::uint32_t formId, std::uint32_t worldFlags,
-        std::int16_t cellX, std::int16_t cellY)
+        std::int16_t cellX, std::int16_t cellY, std::uint32_t baseFormId, const std::array<float, 3>& rotation, float scale)
     {
         m_pendingInstances.push_back(PendingInstance{ assetIndex, world, cellIndex, snow, condition, treePlacement,
-                                                      questTree, range, emittanceIndex, spin, formId, worldFlags, cellX, cellY });
+                                                      questTree, range, emittanceIndex, spin, formId, worldFlags, cellX, cellY,
+                                                      baseFormId, rotation, scale });
         m_sceneCommitted = false;
         return static_cast<std::uint32_t>(m_pendingInstances.size() - 1);
     }
@@ -2518,7 +2554,8 @@ void main(uint2 id : SV_DispatchThreadID)
                 m_formInstances.push_back({pi.formId, instIdx, pi.cellIndex, box.condition});
                 if (fullLod || (pi.worldFlags & 0x400u)) {
                     m_persistentRefs.push_back(PersistentRefCandidate{
-                        pi.formId, pi.cellX, pi.cellY, static_cast<std::uint8_t>(fullLod), {} });
+                        pi.formId, pi.cellX, pi.cellY, static_cast<std::uint8_t>(fullLod), {},
+                        pi.baseFormId, { pi.world._41, pi.world._42, pi.world._43 }, pi.rotation, pi.scale });
                 } else if (pi.cellIndex < gridBits && !pi.questTree && !pi.spin.Active()) {
                     m_objectPlacements.push_back({pi.cellIndex, pi.formId, instIdx});
                     gi.flags |= kInstanceFlagShadowOverlap;
@@ -2674,6 +2711,7 @@ void main(uint2 id : SV_DispatchThreadID)
 
         m_cellMaskDirty = false;
         m_sceneCommitted = true;
+        ++m_sceneGeneration;
         m_prevHiZValid = false;
         RefreshStreamingStats();
         return true;
@@ -2944,11 +2982,21 @@ void main(uint2 id : SV_DispatchThreadID)
             ComPtr<ID3D11ShaderResourceView> srcSrv;
             if (s && !ddsBlobs[s - 1u].empty()) {
                 const auto& blob = ddsBlobs[s - 1u];
-                if (FAILED(DirectX::CreateDDSTextureFromMemoryEx(
+                const HRESULT ddsHr = DirectX::CreateDDSTextureFromMemoryEx(
                         m_device.Get(), blob.data(), blob.size(), 0,
                         D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0,
-                        DirectX::DDS_LOADER_IGNORE_SRGB, nullptr, &srcSrv)))
+                        DirectX::DDS_LOADER_IGNORE_SRGB, nullptr, &srcSrv);
+                if (FAILED(ddsHr)) {
                     srcSrv.Reset();
+                    const HRESULT removed = m_device->GetDeviceRemovedReason();
+                    if (FAILED(removed)) {
+                        m_context->VSSetShader(nullptr, nullptr, 0);
+                        m_context->PSSetShader(nullptr, nullptr, 0);
+                        m_context->CSSetShader(nullptr, nullptr, 0);
+                        SetError(outError, "D3D11 device removed during glow atlas slice " + std::to_string(s) + ": " + HrToString(removed));
+                        return false;
+                    }
+                }
             }
             if (srcSrv) {
                 m_context->OMSetRenderTargets(1, plainRtv.GetAddressOf(), nullptr);
@@ -2975,6 +3023,12 @@ void main(uint2 id : SV_DispatchThreadID)
         m_context->VSSetShader(nullptr, nullptr, 0);
         m_context->PSSetShader(nullptr, nullptr, 0);
         m_context->CSSetShader(nullptr, nullptr, 0);
+
+        const HRESULT removed = m_device->GetDeviceRemovedReason();
+        if (FAILED(removed)) {
+            SetError(outError, "D3D11 device removed during glow atlas upload: " + HrToString(removed));
+            return false;
+        }
 
         m_ownedGlowTex = std::move(arrayTex);
         m_glowAtlasSrv = std::move(arraySrv);
@@ -3557,15 +3611,22 @@ void main(uint2 id : SV_DispatchThreadID)
         NaniteFrameConstants& f = m_frame;
         f = NaniteFrameConstants{};
         m_terrainBinding = {};
-        XMStoreFloat4x4(&f.viewProj, vp);
-        ExtractFrustumPlanes(f.viewProj, f.frustumPlanes);
-
-        XMFLOAT4X4 projF;
-        XMStoreFloat4x4(&projF, proj);
         f.cameraPos = camera.position;
-        f.projY = projF._22;
         f.zNear = camera.zNear;
         f.zFar = camera.zFar;
+        if (camera.recorded) {
+            const auto& p = *camera.recorded;
+            if (settings.reverseZ) f.zFar = std::max(f.zFar, f.zNear * 2.f);
+            const auto relative = settings.reverseZ ? ToReverseZ(p.viewProj, f.zNear, f.zFar) : p.viewProj;
+            f.viewProj = PreTranslate(relative, {-p.posAdjust.x, -p.posAdjust.y, -p.posAdjust.z});
+            f.projY = p.projY;
+        } else {
+            XMStoreFloat4x4(&f.viewProj, vp);
+            XMFLOAT4X4 projF;
+            XMStoreFloat4x4(&projF, proj);
+            f.projY = projF._22;
+        }
+        ExtractFrustumPlanes(f.viewProj, f.frustumPlanes);
 
         XMStoreFloat3(&f.sunDir, XMVector3Normalize(XMVectorSet(0.45f, -0.35f, 0.82f, 0.0f)));
         f.sunColor = { 1.05f, 0.98f, 0.88f };
@@ -3576,6 +3637,11 @@ void main(uint2 id : SV_DispatchThreadID)
         f.fogDensity = 3.0e-6f;
         f.fogMode = 0u;
         f.fogClamp = 1.0f;
+        if (m_virtualTerrain && m_terrain) {
+            m_terrainBinding = m_terrain->Prepare(m_device.Get(), f.sunDir);
+            f.terrainScaleBias = m_terrainBinding.scaleBias;
+            f.terrainBlend = m_terrainBinding.blend;
+        }
         f.windowGlow = { settings.windowGlowColor.x, settings.windowGlowColor.y, settings.windowGlowColor.z, 0.0f };
         f.instanceMaskWordOffset = m_hiddenInstances.empty() ? 0u : static_cast<std::uint32_t>(m_instanceMaskOffset);
         UpdateEmittanceConstants(settings.windowGlowColor, settings.emittancePalette);
@@ -3659,7 +3725,8 @@ void main(uint2 id : SV_DispatchThreadID)
     void D3D11NaniteRenderer::BindCullResources(bool bindIndirectArgsUav)
     {
         ID3D11UnorderedAccessView* uavs[8] = {
-            m_workState.uav.Get(), m_stats.uav.Get(), m_softwareRaster ? m_swSurvivors.uav.Get() : nullptr, m_candidates.uav.Get(),
+            m_workState.uav.Get(), m_stats.uav.Get(),
+            m_softwareRaster && !m_indexedCoverage ? m_swSurvivors.uav.Get() : nullptr, m_candidates.uav.Get(),
             m_clusterScratch.uav.Get(), m_phase2Instances.uav.Get(),
             bindIndirectArgsUav ? m_indirectArgs.uav.Get() : nullptr, m_visibleTris.uav.Get()
         };
@@ -3747,6 +3814,7 @@ void main(uint2 id : SV_DispatchThreadID)
         }
 
         // 3. Cluster cull (one thread per candidate).
+        const UINT coverage = m_indexedCoverage && !p2;
         BuildIndirectArgs(p2 ? ws::kP2Candidates : ws::kP1Candidates, m_config.candidateCapacity, 64u, p2 ? args::kP2ClusterCull : args::kP1ClusterCull);
         if (m_config.compactWorkBuffers) {
             // The first window must finish all earlier opaque buckets before any
@@ -3756,26 +3824,31 @@ void main(uint2 id : SV_DispatchThreadID)
             std::uint32_t alpha[2]{};
             for (std::uint32_t b = 0; b < m_bucketCount; ++b)
                 if (m_bucketClass[b] & kBucketAlphaTest) alpha[b >> 5] |= 1u << (b & 31u);
-            SetDispatchConstants(phase, { 0u, alpha[0], alpha[1] });
+            SetDispatchConstants(phase, { 0u, alpha[0], alpha[1], coverage });
         } else {
-            SetDispatchConstants(phase, {});
+            SetDispatchConstants(phase, { 0u, 0u, 0u, coverage });
         }
         BindCullResources(false);
-        m_context->CSSetShader(m_softwareRaster ? m_csHybridCull.Get() : m_csClusterCull.Get(), nullptr, 0);
+        auto* cull = m_csClusterCull.Get();
+        if (m_softwareRaster && !p2) cull = coverage ? m_csCoverageCull.Get() : m_csHybridCull.Get();
+        m_context->CSSetShader(cull, nullptr, 0);
         m_context->DispatchIndirect(argsBuf, p2 ? args::kP2ClusterCull : args::kP1ClusterCull);
         ++m_dispatchesLastFrame;
 
         // 4. Bucket prefix -> draw args.
         BindCullResources(true);
-        m_context->CSSetShader(m_softwareRaster ? m_csHybridPrefix.Get() : m_csBucketPrefix.Get(), nullptr, 0);
+        m_context->CSSetShader(m_softwareRaster && !p2 ? m_csHybridPrefix.Get() : m_csBucketPrefix.Get(), nullptr, 0);
         m_context->Dispatch(1, 1, 1);
         ++m_dispatchesLastFrame;
 
-        // 5. Triangle emission.
-        BindCullResources(false);
-        m_context->CSSetShader(m_csEmitTriangles.Get(), nullptr, 0);
-        m_context->DispatchIndirect(argsBuf, p2 ? args::kP2Emit : args::kP1Emit);
-        ++m_dispatchesLastFrame;
+        // 5. Indexed coverage emits the first window itself, including
+        // the unfiltered fallback if a camera cut outgrew the window.
+        if (!coverage) {
+            BindCullResources(false);
+            m_context->CSSetShader(m_csEmitTriangles.Get(), nullptr, 0);
+            m_context->DispatchIndirect(argsBuf, p2 ? args::kP2Emit : args::kP1Emit);
+            ++m_dispatchesLastFrame;
+        }
 
         UnbindCompute();
     }
@@ -3829,6 +3902,21 @@ void main(uint2 id : SV_DispatchThreadID)
         return detailed;
     }
 
+    bool D3D11NaniteRenderer::UpdateDrawConstants(const PassTargets& t, UINT b, UINT phase, bool detailed)
+    {
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(m_context->Map(m_drawCb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return false;
+        const NaniteDrawConstants data{ b, phase,
+            m_enableNormals && m_normalAtlasSrv ? (m_normalOverflowSrv ? 2u : 1u) : 0u,
+            (m_enableSnow ? 1u | m_snowColor : 0u) | (detailed ? 2u : 0u) |
+            (t.composite && t.composite->finerNeedles ? 8u : 0u) |
+            (t.composite && t.composite->smoothCellHandoff ? 16u : 0u),
+            m_snowStrength, m_invCanopyFadeDistance };
+        std::memcpy(mapped.pData, &data, sizeof(data));
+        m_context->Unmap(m_drawCb.Get(), 0);
+        return true;
+    }
+
     void D3D11NaniteRenderer::DrawWindow(std::uint32_t phase, const RenderSettings& settings, const PassTargets& t,
                                         std::uint32_t drawTable)
     {
@@ -3860,7 +3948,7 @@ void main(uint2 id : SV_DispatchThreadID)
 
         m_context->IASetInputLayout(nullptr);
         m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        const bool lit = t.gbuffer && !m_frame.enableClipPlane && settings.debugMode == DebugMode::Lit;
+        const bool lit = (t.gbuffer || !m_external) && !m_frame.enableClipPlane && settings.debugMode == DebugMode::Lit;
         const auto* photo = lit && t.rtvCount == 2 && t.composite && t.composite->fullGeometry &&
             !t.composite->isWaterReflection && FullGeometryBatches() ? t.composite->photoTextures : nullptr;
         if (photo) photo->Bind(m_context.Get());
@@ -3914,7 +4002,7 @@ void main(uint2 id : SV_DispatchThreadID)
             m_context->PSSetShader(t.photoDepthOnly ? nullptr : photo ? photo->ps[alphaPass].Get() :
                                    inspect ? m_psInspect[t.material][alphaPass].Get() :
                                    lit && t.material ? m_native.material[alphaPass].Get() :
-                                   lit ? m_psLit[alphaPass].Get() : m_psDraw[gbuffer][alphaPass].Get(), nullptr, 0);
+                                   lit ? m_psLit[gbuffer][alphaPass].Get() : m_psDraw[gbuffer][alphaPass].Get(), nullptr, 0);
             for (std::uint32_t b = 0; b < m_bucketCount; ++b) {
                 const std::uint8_t cls = m_bucketClass[b];
                 const bool alpha = (cls & kBucketAlphaTest) != 0u;
@@ -3934,18 +4022,8 @@ void main(uint2 id : SV_DispatchThreadID)
                     ? ((cls & kBucketDoubleSided) != 0u ? bothSidesAlpha : cullBackAlpha)
                     : ((cls & kBucketDoubleSided) != 0u ? bothSides : cullBack);
                 m_context->RSSetState(rs);
-                D3D11_MAPPED_SUBRESOURCE mapped{};
-                if (needConstants && SUCCEEDED(m_context->Map(m_drawCb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-                    const NaniteDrawConstants data{ b, phase,
-                        m_enableNormals && m_normalAtlasSrv ? (m_normalOverflowSrv ? 2u : 1u) : 0u,
-                        (m_enableSnow ? 1u | m_snowColor : 0u) | (detailed ? 2u : 0u) |
-                        (t.composite && t.composite->finerNeedles ? 8u : 0u) |
-                        (t.composite && t.composite->smoothCellHandoff ? 16u : 0u),
-                        m_snowStrength, m_invCanopyFadeDistance };
-                    std::memcpy(mapped.pData, &data, sizeof(data));
-                    m_context->Unmap(m_drawCb.Get(), 0);
+                if (needConstants && UpdateDrawConstants(t, b, phase, detailed != nullptr))
                     needConstants = !lit || !m_config.indexedObjects;
-                }
                 const UINT record = drawTable * kMaxMaterialBuckets + b;
                 if (m_config.indexedObjects)
                     m_context->DrawIndexedInstancedIndirect(m_indirectArgs.buffer.Get(), args::kDrawBase + record * 20u);
@@ -3964,9 +4042,22 @@ void main(uint2 id : SV_DispatchThreadID)
         m_context->OMSetRenderTargets(0, nullptr, nullptr);
     }
 
+    std::uint64_t D3D11NaniteRenderer::VisibilityStorageBytes() const noexcept
+    {
+        std::uint64_t bytes = 0;
+        for (const auto* resource : { &m_swSurvivors, &m_visPacked, &m_visDepth, &m_visPayload }) {
+            if (!resource->buffer) continue;
+            D3D11_BUFFER_DESC desc{};
+            resource->buffer->GetDesc(&desc);
+            bytes += desc.ByteWidth;
+        }
+        return bytes;
+    }
+
     bool D3D11NaniteRenderer::EnsureSoftwareRaster(bool forceSm5)
     {
-        // Slots from both phases must fit above the low byte, including
+        // The SW queue has two slots per unit of survivor capacity. Its indices
+        // must fit above the low byte of the visibility ID, including
         // the empty-pixel sentinel. Allocation failure keeps all work on HW.
         if (m_config.survivorCapacity > (1u << 23)) return false;
         if (!m_swSurvivors.uav && !CreateStructuredBuffer(m_swSurvivors, 8u, 2u * m_config.survivorCapacity, nullptr, true, nullptr))
@@ -3999,32 +4090,55 @@ void main(uint2 id : SV_DispatchThreadID)
         return false;
     }
 
-    void D3D11NaniteRenderer::RasterSoftware(UINT phase, const PassTargets& t, bool payload)
+    void D3D11NaniteRenderer::EmitCoveredIndices(bool frontCCW)
     {
-        SetDispatchConstants(phase, { UINT(t.frontCCW), UINT(t.sceneDepth != nullptr),
+        // Draw counts are UAV outputs here. Issue the dispatch from the
+        // separate, read-only work-state buffer to avoid an indirect/UAV alias.
+        SetDispatchConstants(1u, { UINT(frontCCW) });
+        ID3D11Buffer* constants[] = { m_frameCb.Get(), m_dispatchCb.Get() };
+        ID3D11ShaderResourceView* inputs[] = {
+            m_clusterScratch.srv.Get(), m_clusters.srv.Get(), m_vertices.srv.Get(), m_triangles.srv.Get(),
+            m_instances.srv.Get(), nullptr, m_workState.srv.Get()
+        };
+        ID3D11UnorderedAccessView* outputs[] = { m_visibleTris.uav.Get(), m_indirectArgs.uav.Get() };
+        m_context->CSSetConstantBuffers(0, 2, constants);
+        m_context->CSSetShaderResources(0, 7, inputs);
+        m_context->CSSetUnorderedAccessViews(0, 2, outputs, nullptr);
+        m_context->CSSetShader(m_csEmitCovered.Get(), nullptr, 0);
+        m_context->DispatchIndirect(m_workState.buffer.Get(), ws::kCoverageArgs);
+        ++m_dispatchesLastFrame;
+        UnbindCompute();
+    }
+
+    void D3D11NaniteRenderer::RasterSoftware(const PassTargets& t, bool payload)
+    {
+        SetDispatchConstants(1u, { UINT(t.frontCCW), UINT(t.sceneDepth != nullptr),
             std::bit_cast<UINT>(t.sceneDepthScale), std::bit_cast<UINT>(t.sceneDepthOffset), UINT(m_packedRaster) });
         ID3D11Buffer* constants[] = { m_frameCb.Get(), m_dispatchCb.Get() };
         ID3D11ShaderResourceView* inputs[] = {
             m_swSurvivors.srv.Get(), m_clusters.srv.Get(), m_vertices.srv.Get(), m_triangles.srv.Get(),
             m_instances.srv.Get(), m_materials.srv.Get(), m_workState.srv.Get(),
-            payload ? m_visDepth.srv.Get() : nullptr, payload ? t.depthSrv : nullptr, (payload || m_packedRaster) ? t.sceneDepth : nullptr
+            payload ? m_visDepth.srv.Get() : nullptr, (payload || m_packedRaster) ? t.sceneDepth : nullptr
         };
         auto* output = m_packedRaster ? m_visPacked.uav.Get() : payload ? m_visPayload.uav.Get() : m_visDepth.uav.Get();
         m_context->CSSetConstantBuffers(0, 2, constants);
-        m_context->CSSetShaderResources(0, 10, inputs);
+        m_context->CSSetShaderResources(0, 9, inputs);
         m_context->CSSetUnorderedAccessViews(0, 1, &output, nullptr);
         m_context->CSSetShader(m_packedRaster ? m_csSwPacked.Get() : payload ? m_csSwPayload.Get() : m_csSwDepth.Get(), nullptr, 0);
-        m_context->DispatchIndirect(m_indirectArgs.buffer.Get(), payload ? args::kSwPayload : args::kSwDepth);
+        m_context->DispatchIndirect(m_indirectArgs.buffer.Get(), args::kSwDepth);
         ++m_dispatchesLastFrame;
         UnbindCompute();
     }
 
     void D3D11NaniteRenderer::ResolveSoftware(const PassTargets& t)
     {
-        // Both phases have finished writing depth. Only winning fragments
-        // enter the material shader. SV_Depth commits them to the private D32.
-        if (!m_packedRaster) RasterSoftware(1u, t, true);
+        // The resolve can be the first draw of the frame. Bind the same
+        // viewport, material options and textures as an opaque HW bucket.
         const bool inspect = t.inspect != DebugMode::Lit;
+        m_context->RSSetViewports(1, &t.viewport);
+        m_context->OMSetBlendState(m_bsOpaque.Get(), nullptr, 0xFFFFFFFFu);
+        m_context->IASetInputLayout(nullptr);
+        m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         m_context->OMSetRenderTargets(t.rtvCount + UINT(inspect), t.rtvs, t.dsv);
         m_context->OMSetDepthStencilState(t.depthState, 0);
         m_context->RSSetState(m_rsCullNone.Get());
@@ -4037,12 +4151,12 @@ void main(uint2 id : SV_DispatchThreadID)
             m_instanceBounds.srv.Get(), m_visDepth.srv.Get(), m_visPayload.srv.Get(), m_visPacked.srv.Get() };
         m_context->PSSetShaderResources(0, 5, geometry);
         m_context->PSSetShaderResources(16, 6, visibility);
-        auto* sampler = BindObjectTextures();
-        if (!sampler) sampler = m_samplerLinearWrap.Get();
+        auto* detailed = BindObjectTextures();
+        auto* sampler = detailed ? detailed : m_samplerLinearWrap.Get();
         m_context->PSSetSamplers(0, 1, &sampler);
-        // DrawWindow left the viewport, opaque blend, triangle list, lighting
-        // and material constants in place. Dispatch b1 carries the winding.
-        m_context->PSSetConstantBuffers(1, 1, m_dispatchCb.GetAddressOf());
+        UpdateDrawConstants(t, 0u, 1u, detailed != nullptr);
+        ID3D11Buffer* cb[] = { m_frameCb.Get(), m_dispatchCb.Get(), m_drawCb.Get(), m_emittanceCb.Get() };
+        m_context->PSSetConstantBuffers(0, 4, cb);
         m_context->Draw(3, 0);
         ID3D11ShaderResourceView* none[13]{};
         m_context->PSSetShaderResources(0, 5, none);
@@ -4050,7 +4164,7 @@ void main(uint2 id : SV_DispatchThreadID)
         m_context->OMSetRenderTargets(0, nullptr, nullptr);
     }
 
-    void D3D11NaniteRenderer::BuildHiZ(const PassTargets& targets, bool includeSoftware)
+    void D3D11NaniteRenderer::BuildHiZ(const PassTargets& targets)
     {
         const bool reverseZ = targets.reverseZ;
         m_context->OMSetRenderTargets(0, nullptr, nullptr);
@@ -4063,8 +4177,7 @@ void main(uint2 id : SV_DispatchThreadID)
             // straddles a group boundary. Use a single level for odd axes.
             const bool pair = level + 1u < m_frame.hizMipCount && ((dstW | dstH) & 1u) == 0u;
             const bool scene = level == 0u && targets.sceneDepth;
-            const bool software = level == 0u && includeSoftware;
-            const UINT flags = (scene ? 1u : 0u) | (software ? 2u : 0u) | (software && m_packedRaster ? 4u : 0u);
+            const UINT flags = scene ? 1u : 0u;
             SetDispatchConstants(flags, { srcW, srcH, dstW, dstH, reverseZ ? 1u : 0u,
                 std::bit_cast<UINT>(targets.sceneDepthScale), std::bit_cast<UINT>(targets.sceneDepthOffset) });
             m_context->CSSetShader(pair ? m_csHiZPair.Get() : m_csHiZReduce.Get(), nullptr, 0);
@@ -4073,23 +4186,22 @@ void main(uint2 id : SV_DispatchThreadID)
                                                     pair ? m_hizMipUavs[level + 1u].Get() : nullptr };
             m_context->CSSetUnorderedAccessViews(0, 2, outputs, nullptr);
             ID3D11ShaderResourceView* inputs[] = { level ? m_hizMipSrvs[level - 1u].Get() : targets.depthSrv,
-                                                  scene ? targets.sceneDepth : nullptr, software ? m_visDepth.srv.Get() : nullptr,
-                                                  software ? m_visPacked.srv.Get() : nullptr };
-            m_context->CSSetShaderResources(0, 4, inputs);
+                                                  scene ? targets.sceneDepth : nullptr };
+            m_context->CSSetShaderResources(0, 2, inputs);
             m_context->Dispatch((dstW + 7u) / 8u, (dstH + 7u) / 8u, 1);
             ++m_dispatchesLastFrame;
             srcW = pair ? dstW / 2u : dstW;
             srcH = pair ? dstH / 2u : dstH;
             level += pair ? 2u : 1u;
         }
-        ID3D11ShaderResourceView* nullSrvs[4]{};
+        ID3D11ShaderResourceView* nullSrvs[2]{};
         ID3D11UnorderedAccessView* nullUavs[2]{};
-        m_context->CSSetShaderResources(0, 4, nullSrvs);
+        m_context->CSSetShaderResources(0, 2, nullSrvs);
         m_context->CSSetUnorderedAccessViews(0, 2, nullUavs, nullptr);
         m_context->CSSetShader(nullptr, nullptr, 0);
     }
 
-    void D3D11NaniteRenderer::ExecutePasses(const RenderSettings& settings, const PassTargets& targets, bool useHiZ, bool updateHistory,
+    bool D3D11NaniteRenderer::ExecutePasses(const RenderSettings& settings, const PassTargets& targets, bool useHiZ, bool updateHistory,
         bool drawGrass)
     {
         CollectQueryResults(false);
@@ -4116,9 +4228,24 @@ void main(uint2 id : SV_DispatchThreadID)
         useHiZ = useHiZ && privateView;
         // Only these three inspection palettes have a visibility-buffer counterpart.
         const auto mode = targets.inspect == DebugMode::Lit ? settings.debugMode : targets.inspect;
-        m_softwareRaster = settings.softwareRaster && targets.reverseZ && privateView && !m_frame.enableClipPlane &&
+        const bool requested = settings.softwareRaster && targets.reverseZ && privateView && !m_frame.enableClipPlane &&
             (mode == DebugMode::Lit || mode == DebugMode::Raster || mode == DebugMode::Triangles || mode == DebugMode::ClusterId) &&
-            !(targets.composite && targets.composite->fullGeometry) && m_sceneCommitted && m_instanceCount && EnsureSoftwareRaster(settings.forceSm5Raster);
+            !(targets.composite && targets.composite->fullGeometry) && m_sceneCommitted && m_instanceCount;
+        // A sparse queue has too little work to amortize a full-resolution
+        // visibility clear and resolve. A completed earlier frame predicts
+        // the cost, never coverage or residency. No readback or wait here.
+        // Debug overlays keep per-pixel triangle identities.
+        const auto& prior = m_external ? m_latestMainStats : m_latestStats;
+        const auto micros = prior.raw[kStatSoftwareClusters];
+        // Live views can start with the existing index buffer while the
+        // first GPU counters are in flight. Tools exercise visibility first.
+        const bool haveDensity = prior.valid && prior.classifiedForRaster && prior.DrawnClusters();
+        const bool sparse = haveDensity ?
+            micros * 4u < prior.DrawnClusters() * 3u && prior.VisibleTriangles() <= m_config.PhysicalTriangleCapacity() :
+            m_config.nonblockingReadback;
+        m_indexedCoverage = requested && !m_config.visibilityOnly && m_config.indexedObjects &&
+            mode == DebugMode::Lit && sparse;
+        m_softwareRaster = m_indexedCoverage || (requested && EnsureSoftwareRaster(settings.forceSm5Raster));
         // With no history, initialize the first cull from this frame's
         // validated native depth and the cleared private DSV. prevViewProj
         // is the current matrix in this case. Private startup draws never
@@ -4136,6 +4263,10 @@ void main(uint2 id : SV_DispatchThreadID)
         FinalizeFrameConstants(cullSettings, targets.reverseZ, useHiZ, sceneSeed);
         m_lastFrontCCW = targets.frontCCW;
         const bool timestamps = record && m_config.enableTimestamps;
+        const bool profile = timestamps && m_config.profileRaster && !m_external && m_softwareRaster;
+        auto rasterStamp = [&](RasterStamp i) {
+            if (profile) m_context->End(slot.rasterStamps[i].Get());
+        };
         auto stamp = [&](std::size_t i) {
             if (timestamps) {
                 m_context->End(slot.stamps[i].Get());
@@ -4145,6 +4276,8 @@ void main(uint2 id : SV_DispatchThreadID)
         if (timestamps) {
             m_context->Begin(slot.disjoint.Get());
         }
+        const bool measureTerrain = m_virtualTerrain && timestamps && updateHistory && !m_prewarm.active &&
+            m_virtualTerrain->BeginSample(m_frameIndex);
         stamp(0);
 
         if (refreshSun) DrawDistantSun();
@@ -4173,11 +4306,18 @@ void main(uint2 id : SV_DispatchThreadID)
         clearStats();
         m_context->ClearUnorderedAccessViewUint(m_indirectArgs.uav.Get(), zeros);
 
-        if (UsingNvapiRaster()) {
-            m_context->ClearUnorderedAccessViewUint(m_visPacked.uav.Get(), zeros);
-        } else if (m_softwareRaster) {
-            m_context->ClearUnorderedAccessViewUint(m_visDepth.uav.Get(), zeros);
-            m_context->ClearUnorderedAccessViewUint(m_visPayload.uav.Get(), zeros);
+        auto clearVisibility = [&] {
+            if (m_packedRaster) {
+                m_context->ClearUnorderedAccessViewUint(m_visPacked.uav.Get(), zeros);
+            } else {
+                m_context->ClearUnorderedAccessViewUint(m_visDepth.uav.Get(), zeros);
+                m_context->ClearUnorderedAccessViewUint(m_visPayload.uav.Get(), zeros);
+            }
+        };
+        if (m_softwareRaster && !m_indexedCoverage) {
+            rasterStamp(ClearBegin);
+            clearVisibility();
+            rasterStamp(ClearEnd);
         }
         const bool haveScene = m_sceneCommitted && m_instanceCount > 0;
         const bool runPhase2 = haveScene && useHiZ && m_frame.prevHiZValid != 0u;
@@ -4217,15 +4357,43 @@ void main(uint2 id : SV_DispatchThreadID)
         }
         stamp(1);
         if (haveScene && !originals) {
-            DrawPhase(1u, settings, targets);
-            if (m_softwareRaster) {
-                RasterSoftware(1u, targets, false);
-                if (!runPhase2) ResolveSoftware(targets);
+            if (m_indexedCoverage) {
+                EmitCoveredIndices(targets.frontCCW);
+                rasterStamp(RasterEnd);
+            } else if (m_softwareRaster) {
+                // Commit SW winners to the private D32 before HW opaque
+                // and cutout draws. Both paths now seed one depth pyramid.
+                RasterSoftware(targets, false);
+                rasterStamp(RasterEnd);
+                if (!m_packedRaster) {
+                    RasterSoftware(targets, true);
+                    rasterStamp(ReplayEnd);
+                }
+                ResolveSoftware(targets);
+                rasterStamp(ResolveEnd);
             }
+            DrawPhase(1u, settings, targets);
         }
+        const auto terrainPhase = [&](bool rescue) {
+            if (measureTerrain) m_virtualTerrain->BeginPhase(m_context.Get(), rescue);
+            const bool drawn = m_virtualTerrain->Draw(m_context.Get(), rescue, m_hizSrvAll.Get(), targets.rtvs,
+                    targets.rtvCount, targets.dsv, targets.depthState, targets.viewport, m_frameCb.Get(),
+                    m_frame, m_terrainBinding);
+            if (measureTerrain) m_virtualTerrain->EndPhase(drawn);
+            if (!drawn) return false;
+            ++m_drawCallsLastFrame;
+            if (!rescue && m_virtualTerrain->DrewStitches()) ++m_drawCallsLastFrame;
+            ++m_dispatchesLastFrame;
+            return true;
+        };
+        const auto* terrainView = targets.composite;
+        const bool terrainDrawn = m_virtualTerrain && targets.reverseZ &&
+            (!m_external || (terrainView && terrainView->virtualTerrainGrid && !terrainView->isWaterReflection &&
+                            !terrainView->parentLod && !terrainView->fullGeometry && settings.debugMode == DebugMode::Lit)) &&
+            terrainPhase(false);
         stamp(2);
         if (useHiZ) {
-            BuildHiZ(targets, m_softwareRaster && runPhase2);
+            BuildHiZ(targets);
         }
         stamp(3);
         if (runPhase2) {
@@ -4233,12 +4401,11 @@ void main(uint2 id : SV_DispatchThreadID)
         }
         stamp(4);
         if (runPhase2) {
+            // The small set of disocclusion rescues uses the normal HW
+            // buckets, with no second software dispatch or replay.
             DrawPhase(2u, settings, targets);
-            if (m_softwareRaster) {
-                RasterSoftware(2u, targets, false);
-                ResolveSoftware(targets);
-            }
         }
+        const bool terrainComplete = terrainDrawn && (!m_frame.prevHiZValid || terrainPhase(true));
         stamp(5);
         if (runPhase2 && (!targets.composite || m_config.rebuildFinalHiZ)) {
             BuildHiZ(targets);
@@ -4305,6 +4472,16 @@ void main(uint2 id : SV_DispatchThreadID)
                        XMFLOAT3{ 0.0f, 0.0f, 0.0f }, false, targets.reverseZ, targets.frontCCW);
         }
         stamp(9);
+        if (profile && !m_indexedCoverage) {
+            // Repeat the same PS with zeroed visibility after all consumers.
+            // No pixel can pass the ID test, so captures and history are intact.
+            clearVisibility();
+            SetDispatchConstants(1u, { UINT(targets.frontCCW), 0, 0, 0, UINT(m_packedRaster) });
+            rasterStamp(EmptyBegin);
+            ResolveSoftware(targets);
+            rasterStamp(EmptyEnd);
+        }
+        if (measureTerrain) m_virtualTerrain->EndSample(m_context.Get());
         if (timestamps) {
             m_context->End(slot.disjoint.Get());
         }
@@ -4319,8 +4496,9 @@ void main(uint2 id : SV_DispatchThreadID)
             dest.statsResolved = false;
             dest.timingsResolved = false;
             dest.frameIndex = m_frameIndex;
+            dest.rasterBackend = ActiveRasterBackend();
             if (record) {
-                dest.nvapi = UsingNvapiRaster();
+                dest.profileRaster = profile;
                 m_lastSlot = slotIndex;
             }
         }
@@ -4351,6 +4529,8 @@ void main(uint2 id : SV_DispatchThreadID)
             m_prevHiZValid = useHiZ;
         }
         ++m_frameIndex;
+        // A failed terrain submission must revoke ownership on the next traversal.
+        return !terrainView || !terrainView->virtualTerrainGrid || terrainComplete;
     }
 
     void D3D11NaniteRenderer::RenderFrame(const Camera& camera, const RenderSettings& settings)
@@ -4681,6 +4861,8 @@ void main(uint2 id : SV_DispatchThreadID)
             UpdateGrassWindow(p.cameraWorldPos);
         }
         t.composite = prewarm ? nullptr : &p;
+        if (m_virtualTerrain && t.composite && p.virtualTerrainGrid)
+            m_virtualTerrain->SetView({.grid = p.virtualTerrainGrid, .enbMaterial = p.virtualTerrainEnb});
         t.compositeViewProj = vpRel;
         // Prepare the grass window for handoff, but omit its private draw.
         // Grass runs after the last geometry feedback and history pyramid.
@@ -4689,7 +4871,8 @@ void main(uint2 id : SV_DispatchThreadID)
                                  m_native.grassVs[1] && (!(m_grass.lodWindow && m_useGrassLod) ||
                                  (m_native.combined && m_native.grassLodMaterial));
         if (!reflection) BeginReuse(p, grass && originAtZero && scale == 1.f && !prewarm && !t.material);
-        ExecutePasses(settings, t, settings.enableHiZ, true, grass && !prewarm && (!t.material || nativeGrass));
+        if (!ExecutePasses(settings, t, settings.enableHiZ, true, grass && !prewarm && (!t.material || nativeGrass)))
+            return false;
         if (t.material) {
             m_native.frame = m_frame;
             m_native.viewport = p.viewport;
@@ -5666,17 +5849,52 @@ void main(uint2 id : SV_DispatchThreadID)
             }
             bool complete = hr == S_OK;
             if (!complete) dj = {};
-            std::array<UINT64, 10> t{};
-            for (std::size_t i = 0; i < t.size(); ++i) {
-                while ((hr = m_context->GetData(slot.stamps[i].Get(), &t[i], sizeof(UINT64), blocking ? 0u : D3D11_ASYNC_GETDATA_DONOTFLUSH)) == S_FALSE) {
-                    if (!blocking) {
-                        return false;
-                    }
+            auto read = [&](ID3D11Query* query, UINT64& tick) {
+                while ((hr = m_context->GetData(query, &tick, sizeof(tick), blocking ? 0u : D3D11_ASYNC_GETDATA_DONOTFLUSH)) == S_FALSE) {
+                    if (!blocking) return false;
                     std::this_thread::yield();
                 }
                 complete = complete && hr == S_OK;
+                return true;
+            };
+            std::array<UINT64, 10> t{};
+            for (std::size_t i = 0; i < t.size(); ++i) {
+                if (!read(slot.stamps[i].Get(), t[i])) return false;
+            }
+            std::array<UINT64, RasterStampCount> r{};
+            if (slot.profileRaster) {
+                for (std::size_t i = 0; i < r.size(); ++i) {
+                    if (slot.rasterBackend == RasterBackend::Coverage && i != RasterEnd) continue;
+                    if (i == ReplayEnd && slot.rasterBackend == RasterBackend::Nvapi) continue;
+                    if (!read(slot.rasterStamps[i].Get(), r[i])) return false;
+                }
+                if (slot.rasterBackend == RasterBackend::Coverage) {
+                    r[ClearBegin] = r[ClearEnd] = t[1];
+                    r[ResolveEnd] = r[ReplayEnd] = r[RasterEnd];
+                    r[EmptyBegin] = r[EmptyEnd] = t[9];
+                } else if (slot.rasterBackend == RasterBackend::Nvapi) r[ReplayEnd] = r[RasterEnd];
+                complete = complete && std::is_sorted(r.begin(), r.end()) &&
+                    t[0] <= r[ClearBegin] && r[ClearEnd] <= t[1] && t[1] <= r[RasterEnd] &&
+                    r[ResolveEnd] <= t[2] && t[9] <= r[EmptyBegin];
             }
             slot.timings = GpuPassTimings::FromTimestamps(slot.frameIndex, complete, dj, t);
+            auto& tm = slot.timings;
+            tm.raster.hardware1Ms = tm.phase1DrawMs;
+            tm.raster.hardware2Ms = tm.phase2DrawMs;
+            if (tm.valid && slot.profileRaster) {
+                auto delta = [&](UINT64 a, UINT64 b) {
+                    return static_cast<double>(b - a) * (1000.0 / static_cast<double>(dj.Frequency));
+                };
+                auto& p = tm.raster;
+                p.clearMs = delta(r[ClearBegin], r[ClearEnd]);
+                p.software1Ms = delta(t[1], r[RasterEnd]);
+                p.replayMs = delta(r[RasterEnd], r[ReplayEnd]);
+                p.resolveMs = delta(r[ReplayEnd], r[ResolveEnd]);
+                p.hardware1Ms = delta(r[ResolveEnd], t[2]);
+                p.emptyMs = delta(r[EmptyBegin], r[EmptyEnd]);
+            }
+            if (m_virtualTerrain && !slot.retired)
+                m_virtualTerrain->ResolveSample(m_context.Get(), slot.frameIndex, slot.timings.valid ? dj.Frequency : 0, t);
             slot.timingsResolved = true;
         }
 
@@ -5688,10 +5906,16 @@ void main(uint2 id : SV_DispatchThreadID)
             }
             GpuFrameStats st{};
             st.frameIndex = slot.frameIndex;
-            st.nvapi = slot.nvapi;
+            st.rasterBackend = slot.rasterBackend;
+            st.classifiedForRaster = slot.rasterBackend != RasterBackend::Hardware;
+            st.nvapi = st.rasterBackend == RasterBackend::Nvapi;
             if (SUCCEEDED(hr)) {
                 std::memcpy(st.raw.data(), mapped.pData, sizeof(std::uint32_t) * kStatCount);
                 m_context->Unmap(slot.statsStaging.Get(), 0);
+                // A window fallback or a queue with no micro clusters
+                // emitted only ordinary hardware triangles.
+                if (slot.rasterBackend == RasterBackend::Coverage && !st.raw[kStatSoftwareClusters])
+                    st.rasterBackend = RasterBackend::Hardware;
                 st.valid = true;
             }
             slot.stats = st;
@@ -5738,6 +5962,26 @@ void main(uint2 id : SV_DispatchThreadID)
                 break;
             }
         }
+    }
+
+    bool D3D11NaniteRenderer::SetRasterBenchmarkMode(bool profile, bool visibilityOnly)
+    {
+        if (!m_device || m_external || (profile && !m_querySlots.front().rasterStamps.front())) return false;
+        m_config.profileRaster = profile;
+        m_config.visibilityOnly = visibilityOnly;
+        return true;
+    }
+
+    bool D3D11NaniteRenderer::ReadbackFrame(std::uint64_t frameIndex, GpuFrameStats& stats, GpuPassTimings& timings)
+    {
+        stats = {};
+        timings = {};
+        if (m_external || frameIndex >= m_frameIndex || m_frameIndex - frameIndex > kQueryRingSize) return false;
+        QuerySlot& slot = m_querySlots[frameIndex % kQueryRingSize];
+        if (slot.retired || slot.frameIndex != frameIndex || (slot.pending && !ResolveSlot(slot, true))) return false;
+        stats = slot.stats;
+        timings = slot.timings;
+        return stats.valid && stats.frameIndex == frameIndex;
     }
 
     GpuFrameStats D3D11NaniteRenderer::ReadbackLastFrameStats()

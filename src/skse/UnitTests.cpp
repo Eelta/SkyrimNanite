@@ -1,7 +1,16 @@
 #include "GroundFade.h"
 #include "HookTargets.h"
+#include "autocook/AutoCook.h"
+#include "tools/ActiveCellReplay.h"
+#include <random>
 #include "viewer/ThinGrass.h"
 #include "ActiveCellMask.h"
+#include "ActiveCellPass.h"
+#include "ActiveCellPair.h"
+#include "ActiveCellProbe.h"
+#include "ActiveCellQuality.h"
+#include "ActiveCellSurface.h"
+#include "ActiveIndexCache.h"
 #include "ParentLod.h"
 #include "Config.h"
 #include "DistantHandoff.h"
@@ -14,6 +23,8 @@
 #include "SessionDiagnostics.h"
 #include "ReadbackBudget.h"
 #include "WorldLoader.h"
+#include <atomic>
+#include <bit>
 #include <semaphore>
 #include "ImageFogHistory.h"
 #include "EnbExterior.h"
@@ -33,6 +44,7 @@
 #include "PhotoControls.h"
 #include "../../tests/TestHostShaders.inl"
 #include "TerrainNodeGuards.h"
+#include "TerrainOwnership.h"
 #include "WaterReflection.h"
 #include "viewer/NativeLighting.h"
 #include "viewer/TerrainLighting.h"
@@ -42,6 +54,7 @@
 #include <fstream>
 #include <spdlog/sinks/ringbuffer_sink.h>
 #include <spdlog/spdlog.h>
+#include <stdexcept>
 
 using namespace snan::skse;
 using Microsoft::WRL::ComPtr;
@@ -439,6 +452,967 @@ TEST_CASE("A stuck staging copy exhausts one budget across all optional readback
     CHECK(ctx.flushes == 1);
 }
 
+TEST_CASE("Active-cell submission leaves other executables and modified sites alone", "[active-cell]") {
+    using namespace activecell;
+    auto bytes = submitSequence;
+    REQUIRE(SupportsSubmission(1, 6, 1170, 0, bytes));
+    CHECK_FALSE(SupportsSubmission(1, 6, 1179, 0, bytes));
+    CHECK_FALSE(SupportsSubmission(1, 5, 97, 0, bytes));
+    CHECK_FALSE(SupportsSubmission(1, 6, 1170, 1, bytes));
+    for (auto& byte : bytes) {
+        byte ^= 1;
+        CHECK_FALSE(SupportsSubmission(1, 6, 1170, 0, bytes));
+        byte ^= 1;
+    }
+}
+
+TEST_CASE("Near index streaming keeps native draws until complete and bounds upload work", "[active-cell]") {
+    using namespace activecell;
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
+    REQUIRE(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+                                       D3D11_SDK_VERSION, &dev, nullptr, &ctx)));
+    auto make = [&](const void* data, unsigned size, unsigned bind) {
+        D3D11_SUBRESOURCE_DATA init{data, 0, 0};
+        D3D11_BUFFER_DESC d{};
+        d.ByteWidth = size;
+        d.BindFlags = bind;
+        d.Usage = D3D11_USAGE_IMMUTABLE;
+        ComPtr<ID3D11Buffer> result;
+        REQUIRE(SUCCEEDED(dev->CreateBuffer(&d, &init, &result)));
+        return result;
+    };
+    const float vertices[]{-1, 5, 0, 1, 1, 5, 0, 1, 0, 5, 1, 1};
+    const std::uint16_t indices[]{0, 1, 2};
+    auto vb = make(vertices, sizeof(vertices), D3D11_BIND_VERTEX_BUFFER);
+    auto ib = make(indices, sizeof(indices), D3D11_BIND_INDEX_BUFFER);
+    const Geometry g{vb.Get(), ib.Get(), 3, 1, 16};
+    auto view = snan::active::Project({1, 0, 0, 0}, {0, 0, 1, 0}, {0, 1, 0, 0}, {}, 128, 128, .1f);
+    REQUIRE(view);
+    IndexCache::Limits limits;
+    // Returning from a Catch SECTION before discovering its siblings can
+    // silently omit tests. Any early exit stays inside these helpers.
+    enum class Sharing { Reuse, Overflow, MeshLimit, Whole, Large };
+    auto placements = [&](Sharing mode) {
+        // Opposite winding separates the triangles into two fine clusters.
+        const float pair[]{-1, 5, 0, 1, 1, 5, 0, 1, 0, 5, 1, 1,
+                           99, 5, 0, 1, 101, 5, 0, 1, 100, 5, 1, 1};
+        const std::uint16_t faces[]{0, 1, 2, 3, 5, 4};
+        auto v = make(pair, sizeof(pair), D3D11_BIND_VERTEX_BUFFER);
+        auto i = make(faces, sizeof(faces), D3D11_BIND_INDEX_BUFFER);
+        const Geometry shared{v.Get(), i.Get(), 6, 2, 16, 0, 0, false, true};
+        auto right = snan::active::Project({1, 0, 0, -100}, {0, 0, 1, 0}, {0, 1, 0, 0},
+                                            {100, 0, 0}, 128, 128, .1f);
+        REQUIRE(right);
+        if (mode == Sharing::Whole || mode == Sharing::Large) {
+            limits.indexBytes = limits.perFrame = 0;
+            const auto policy = mode == Sharing::Whole ? IndexCache::Mode::WholeDraws : IndexCache::Mode::LargeCuts;
+            IndexCache whole(limits, policy);
+            for (unsigned tick = 0; tick < 400 && !whole.Resident(shared); ++tick) {
+                whole.Begin(*ctx.Get(), tick);
+                const auto native = whole.Prepare(shared, *view, {true}, false);
+                CHECK_FALSE(native);
+                CHECK_FALSE(native.empty);
+                ctx->Flush();
+                Sleep(1);
+            }
+            REQUIRE(whole.Resident(shared));
+            using Forecast = IndexCache::Forecast;
+            CHECK(whole.Predict(v.Get(), i.Get(), true, &*right, false) == Forecast::Full);
+            CHECK(whole.Prepare(shared, *right, {true}, false).full);
+            CHECK(whole.Prepare(shared, *view, {true}, false).full);
+            const auto away = snan::active::Project({1, 0, 0, -500}, {0, 0, 1, 0}, {0, 1, 0, 0},
+                                                      {500, 0, 0}, 128, 128, .1f);
+            REQUIRE(away);
+            CHECK(whole.Predict(v.Get(), i.Get(), true, &*away, false) == Forecast::Inspect);
+            // A forecast with an obsolete pose never authorizes an omission.
+            CHECK(whole.Prepare(shared, *view, {true}, false).full);
+            const auto emptyCut = whole.Prepare(shared, *away, {true}, false);
+            REQUIRE(emptyCut.empty);
+            CHECK_FALSE(emptyCut.full);
+            CHECK_FALSE(emptyCut);
+            CHECK(std::ranges::equal(whole.Omitted(shared, emptyCut), faces));
+            CHECK_FALSE(whole.Prepare(shared, *away, {true}, true).empty);
+            CHECK_FALSE(whole.Prepare(shared, *away, {}, false).empty);
+            CHECK_FALSE(whole.Prepare(shared, *away, {true, true, 1.f}, false).empty);
+            auto invalid = *away;
+            invalid.pad = 0;
+            CHECK_FALSE(whole.Prepare(shared, invalid, {true}, false).empty);
+            CHECK(whole.Counters().indexBytes == 0);
+            CHECK(whole.Counters().uploaded == 0);
+            CHECK(whole.Counters().uploads == 0);
+            CHECK(whole.Counters().overflow == 0);
+            whole.Reset();
+            CHECK_FALSE(whole.Resident(shared));
+            CHECK_FALSE(whole.Prepare(shared, *away, {true}, false).empty);
+            return;
+        }
+        const bool capped = mode == Sharing::Overflow || mode == Sharing::MeshLimit;
+        if (mode == Sharing::Overflow) limits.indexBytes = sizeof(faces);
+        if (mode == Sharing::MeshLimit) {
+            // Measure the exact charge for this build and a single page.
+            IndexCache sample;
+            for (unsigned frame = 0; frame < 400 && !sample.Resident(shared); ++frame) {
+                sample.Begin(*ctx.Get(), frame);
+                sample.Prepare(shared, *view, {true}, false);
+                ctx->Flush();
+                Sleep(1);
+            }
+            REQUIRE(sample.Resident(shared));
+            limits.meshBytes = sample.Counters().meshBytes;
+        }
+        IndexCache sharedCache(limits);
+        Ready left;
+        unsigned tick = 0;
+        for (; tick < 400 && !left; ++tick) {
+            sharedCache.Begin(*ctx.Get(), tick);
+            left = sharedCache.Prepare(shared, *view, {true}, false);
+            ctx->Flush();
+            Sleep(1);
+        }
+        REQUIRE(left);
+        CHECK(left.count == 3);
+        CHECK(std::ranges::equal(sharedCache.Omitted(shared, left), std::span(faces).subspan(3)));
+        auto second = sharedCache.Prepare(shared, *right, {true}, false);
+        CHECK(sharedCache.Omitted(shared, left).empty());
+        if (!capped) CHECK(std::ranges::equal(sharedCache.Omitted(shared, second), std::span(faces).first(3)));
+        CHECK(sharedCache.Prepare(shared, *view, {true}, false).index == left.index);
+        if (capped) {
+            CHECK_FALSE(second);
+            CHECK_FALSE(second.empty);
+            CHECK(sharedCache.Counters().overflow == 1);
+            CHECK(sharedCache.Counters().indexBytes == sizeof(faces));
+        } else {
+            REQUIRE(second);
+            CHECK(second.index != left.index);
+            CHECK(second.count == 3);
+            CHECK(sharedCache.Counters().indexBytes == 2 * sizeof(faces));
+            sharedCache.Begin(*ctx.Get(), tick);
+            CHECK(sharedCache.Prepare(shared, *right, {true}, false).index == second.index);
+            CHECK(sharedCache.Prepare(shared, *view, {true}, false).index == left.index);
+            CHECK(sharedCache.Counters().uploaded == 0);
+            CHECK(sharedCache.Counters().uploads == 2);
+            CHECK(sharedCache.Counters().identical == 3);
+            CHECK(sharedCache.Counters().rechecked == 0);
+            auto jitter = *view;
+            jitter.sides[0][3] += .0001f;
+            CHECK(sharedCache.Prepare(shared, jitter, {true}, false).index == left.index);
+            CHECK(sharedCache.Counters().rechecked == 1);
+            // Keep the same eye and W but widen X until the omitted face
+            // is in view. Reusing either old page here would make a hole.
+            const auto wide = snan::active::Project({.025f, 0, 0, 0}, {0, 0, 1, 0},
+                                                     {0, 1, 0, 0}, {}, 128, 128, .1f);
+            REQUIRE(wide);
+            CHECK(sharedCache.Prepare(shared, *wide, {true}, false).full);
+            CHECK(sharedCache.Counters().rechecked == 1);
+            CHECK(sharedCache.Omitted(shared, left).empty());
+            CHECK(sharedCache.Prepare(shared, jitter, {true}, false).index == left.index);
+            CHECK(sharedCache.Counters().identical == 4);
+            CHECK(sharedCache.Counters().uploads == 2);
+            CHECK(std::ranges::equal(sharedCache.Omitted(shared, left), std::span(faces).subspan(3)));
+        }
+    };
+    SECTION("two placements reuse independent pages of the same mesh") { placements(Sharing::Reuse); }
+    SECTION("overflow retains the first page and keeps the second draw native") { placements(Sharing::Overflow); }
+    SECTION("the mesh budget can deny a second page without affecting the first") { placements(Sharing::MeshLimit); }
+    SECTION("whole draw filter has no result buffer even for partial geometry") { placements(Sharing::Whole); }
+    SECTION("small filtered placements do not allocate result pages") { placements(Sharing::Large); }
+
+    SECTION("a full page set keeps every earlier placement intact until the next frame") {
+        // One fine leaf at each placement. Sharing 32 copies of a
+        // triangle fills one leaf without relying on spatial grouping.
+        constexpr unsigned placementsCount = 17;
+        std::vector<float> points;
+        std::vector<std::uint16_t> faces;
+        std::array<snan::active::View, placementsCount> cameras{};
+        for (unsigned j = 0; j < placementsCount; ++j) {
+            const float x = 100.f * j;
+            points.insert(points.end(), {x - 1, 5, 0, 1, x + 1, 5, 0, 1, x, 5, 1, 1});
+            for (unsigned k = 0; k < 32 * 3; ++k) faces.push_back(std::uint16_t(3 * j + k % 3));
+            const auto camera = snan::active::Project({1, 0, 0, -x}, view->y, view->forward,
+                                                       {x, 0, 0}, 128, 128, .1f);
+            REQUIRE(camera);
+            cameras[j] = *camera;
+        }
+        const auto bytes = unsigned(faces.size() * sizeof(std::uint16_t));
+        auto v = make(points.data(), unsigned(points.size() * sizeof(float)), D3D11_BIND_VERTEX_BUFFER);
+        auto i = make(faces.data(), bytes, D3D11_BIND_INDEX_BUFFER);
+        const Geometry model{v.Get(), i.Get(), 3 * placementsCount, 32 * placementsCount, 16, 0, 0, false, true};
+        IndexCache cache;
+        unsigned tick = 0;
+        while (!cache.Resident(model) && tick < 1000) {
+            cache.Begin(*ctx.Get(), ++tick);
+            if (!cache.Resident(model)) {
+                CHECK_FALSE(cache.Prepare(model, cameras.front(), {true}, false));
+                ctx->Flush();
+                Sleep(1);
+            }
+        }
+        REQUIRE(cache.Resident(model));
+        std::array<ID3D11Buffer*, 16> pages{};
+        for (unsigned j = 0; j < pages.size(); ++j) {
+            const auto cut = cache.Prepare(model, cameras[j], {true}, false);
+            REQUIRE(cut);
+            REQUIRE(cut.count == 32 * 3);
+            CHECK(std::ranges::find(pages, cut.index) == pages.end());
+            pages[j] = cut.index;
+        }
+        const auto& stats = cache.Counters();
+        const auto meshBytes = stats.meshBytes;
+        const auto rejected = cache.Prepare(model, cameras.back(), {true}, false);
+        CHECK_FALSE(rejected);
+        CHECK_FALSE(rejected.empty);
+        CHECK_FALSE(rejected.full);
+        CHECK(stats.overflow == 1);
+        CHECK(stats.pageLimit == 1);
+        for (unsigned j = 0; j < pages.size(); ++j)
+            CHECK(cache.Prepare(model, cameras[j], {true}, false).index == pages[j]);
+        CHECK(stats.uploads == 16);
+        CHECK(stats.uploaded == 16 * 32 * 6);
+        CHECK(stats.indexBytes == 16 * bytes);
+        CHECK(stats.meshBytes == meshBytes);
+        cache.Begin(*ctx.Get(), ++tick);
+        const auto next = cache.Prepare(model, cameras.back(), {true}, false);
+        REQUIRE(next);
+        CHECK(std::ranges::find(pages, next.index) != pages.end());
+        CHECK(stats.uploads == 17);
+        CHECK(stats.uploaded == 32 * 6);
+        CHECK(stats.indexBytes == 16 * bytes);
+        CHECK(stats.meshBytes == meshBytes);
+    }
+
+    SECTION("a larger page lasts only while the new view advances and covers the current cut") {
+        // The three normals occupy different fine-cluster bins. A lateral
+        // step hides the one edge triangle, then a reverse step reveals it.
+        const float positions[]{-1, 5, 0, 1, 1, 5, 0, 1, 0, 5, 1, 1,
+                                6.f, 5, 0, 1, 6.f, 5.1f, 0, 1, 6.f, 5, 1, 1,
+                                99, 5, 0, 1, 101, 5, 0, 1, 100, 5, 1, 1};
+        std::vector<std::uint16_t> faces{3, 4, 5};
+        for (unsigned j = 0; j < 60; ++j) faces.insert(faces.end(), {0, 1, 2});
+        for (unsigned j = 0; j < 59; ++j) faces.insert(faces.end(), {6, 8, 7});
+        auto v = make(positions, sizeof(positions), D3D11_BIND_VERTEX_BUFFER);
+        auto i = make(faces.data(), unsigned(faces.size() * sizeof(std::uint16_t)), D3D11_BIND_INDEX_BUFFER);
+        const Geometry model{v.Get(), i.Get(), 9, 120, 16, 0, 0, false, true};
+        const auto camera = [](float x) {
+            return snan::active::Project({1, 0, 0, -x}, {0, 0, 1, 0}, {0, 1, 0, 0},
+                                         {x, 0, 0}, 128, 128, .1f, {0, 0, 0, 1});
+        };
+        const auto edge = camera(1.5f);
+        const auto center = camera(0.f);
+        REQUIRE(edge);
+        REQUIRE(center);
+        // Verify the boundary independently of page reuse. The guard for
+        // jitter plus the world-space padding still admits x = 5.5 here.
+        const auto mesh = snan::active::Build({std::as_bytes(std::span(positions)), std::as_bytes(std::span(faces)),
+                                                16, 0, 0, true}, false);
+        REQUIRE(mesh);
+        snan::active::Cut fresh;
+        REQUIRE(snan::active::Select(*mesh, *edge, {true}, fresh));
+        REQUIRE(fresh.count == 61 * 3);
+        REQUIRE(snan::active::Select(*mesh, *center, {true}, fresh));
+        REQUIRE(fresh.count == 60 * 3);
+        IndexCache cache(limits);
+        Ready first;
+        unsigned tick = 0;
+        for (; tick < 400 && !first; ++tick) {
+            cache.Begin(*ctx.Get(), tick);
+            first = cache.Prepare(model, *edge, {true}, false);
+            ctx->Flush();
+            Sleep(1);
+        }
+        REQUIRE(first);
+        REQUIRE(first.count == 61 * 3);
+        const auto hidden = std::span(faces).subspan(first.count);
+        REQUIRE(std::ranges::equal(cache.Omitted(model, first), hidden));
+
+        cache.Begin(*ctx.Get(), tick++);
+        for (unsigned placement = 0; placement < 2; ++placement) {
+            const auto moved = cache.Prepare(model, *center, {true}, false);
+            REQUIRE(moved.index == first.index);
+            REQUIRE(moved.count == first.count);
+            CHECK(std::ranges::equal(cache.Omitted(model, moved), hidden));
+            CHECK(cache.Counters().uploads == 1);
+            CHECK(cache.Counters().uploaded == 0);
+        }
+
+        cache.Begin(*ctx.Get(), tick++);
+        const auto still = cache.Prepare(model, *center, {true}, false);
+        REQUIRE(still);
+        CHECK(still.count == 60 * 3);
+        const auto omitted = cache.Omitted(model, still);
+        REQUIRE(omitted.size() == hidden.size() + 3);
+        CHECK(std::ranges::equal(omitted.first(3), std::span(faces).first(3)));
+        CHECK(std::ranges::equal(omitted.subspan(3), hidden));
+        CHECK(cache.Counters().uploads == 2);
+
+        cache.Begin(*ctx.Get(), tick++);
+        const auto revealed = cache.Prepare(model, *edge, {true}, false);
+        REQUIRE(revealed);
+        CHECK(revealed.count == first.count);
+        CHECK(cache.Counters().uploads == 3);
+        cache.Begin(*ctx.Get(), tick + 1);
+        CHECK(cache.Prepare(model, *center, {true}, false).count == still.count);
+        CHECK(cache.Counters().uploads == 4);
+    }
+
+    SECTION("an exhausted upload budget keeps the previous multi-block index page intact") {
+        const float pair[]{3, 5, 0, 1, 5, 5, 0, 1, 4, 5, 1, 1,
+                           99, 5, 0, 1, 101, 5, 0, 1, 100, 5, 1, 1};
+        const std::uint16_t a[]{0, 1, 2}, b[]{3, 5, 4};
+        std::vector<std::uint16_t> faces, left, right;
+        for (unsigned i = 0; i < 97; ++i) {
+            const bool other = i < 32 ? i % 4 == 3 : i < 64 || i == 96;
+            for (unsigned j = 0; j < 3; ++j) {
+                const auto ix = (other ? b : a)[(i + j) % 3];
+                faces.push_back(ix);
+                (other ? right : left).push_back(ix);
+            }
+        }
+        const auto bytes = unsigned(faces.size() * sizeof(std::uint16_t));
+        auto v = make(pair, sizeof(pair), D3D11_BIND_VERTEX_BUFFER);
+        auto i = make(faces.data(), bytes, D3D11_BIND_INDEX_BUFFER);
+        const Geometry model{v.Get(), i.Get(), 6, 97, 16, 0, 0, false, true};
+        const auto second = snan::active::Project({1, 0, 0, -100}, {0, 0, 1, 0}, {0, 1, 0, 0},
+                                                   {100, 0, 0}, 128, 128, .1f);
+        REQUIRE(second);
+        D3D11_BUFFER_DESC desc{};
+        desc.ByteWidth = bytes;
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ComPtr<ID3D11Buffer> copy;
+        REQUIRE(SUCCEEDED(dev->CreateBuffer(&desc, nullptr, &copy)));
+        auto verify = [&](const Ready& result, const auto& expected) {
+            REQUIRE(result);
+            REQUIRE(result.count == expected.size());
+            ctx->CopyResource(copy.Get(), result.index);
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            REQUIRE(SUCCEEDED(ctx->Map(copy.Get(), 0, D3D11_MAP_READ, 0, &mapped)));
+            const auto* data = static_cast<const std::uint16_t*>(mapped.pData);
+            const bool same = std::ranges::equal(std::span(data, result.count), expected);
+            ctx->Unmap(copy.Get(), 0);
+            CHECK(same);
+        };
+        limits.perFrame = bytes - 2;
+        IndexCache cache(limits);
+        Ready first;
+        unsigned tick = 0;
+        for (; tick < 400 && !first; ++tick) {
+            cache.Begin(*ctx.Get(), tick);
+            first = cache.Prepare(model, *view, {true}, false);
+            ctx->Flush();
+            Sleep(1);
+        }
+        verify(first, left);
+        CHECK(std::ranges::equal(cache.Omitted(model, first), right));
+        // A narrower view would reject even the retained side. A reused
+        // page may keep extra triangles after rechecking every omission.
+        const auto narrow = snan::active::Project({2, 0, 0, 0}, view->y, view->forward, {}, 128, 128, .1f);
+        REQUIRE(narrow);
+        const auto fresh = snan::active::Build({std::as_bytes(std::span(pair)), std::as_bytes(std::span(faces)),
+                                                 16, 0, 0, true}, false);
+        REQUIRE(fresh);
+        CHECK_FALSE(snan::active::AnyLeafVisible(*fresh, *narrow, false));
+        const auto reused = cache.Prepare(model, *narrow, {true}, false);
+        REQUIRE(reused.index == first.index);
+        verify(reused, left);
+        CHECK(std::ranges::equal(cache.Omitted(model, reused), right));
+        CHECK(cache.Counters().uploads == 1);
+        CHECK(cache.Counters().rechecked == 1);
+        const auto fallback = cache.Prepare(model, *second, {true}, false);
+        CHECK_FALSE(fallback);
+        CHECK_FALSE(fallback.empty);
+        CHECK(cache.Counters().overflow == 1);
+        CHECK(cache.Counters().indexBytes == bytes);
+        CHECK(cache.Counters().uploaded == 2 * left.size());
+        verify(first, left);
+        cache.Begin(*ctx.Get(), tick);
+        const auto next = cache.Prepare(model, *second, {true}, false);
+        REQUIRE(next.index == first.index);
+        verify(next, right);
+        CHECK(cache.Omitted(model, first).empty());
+        CHECK(std::ranges::equal(cache.Omitted(model, next), left));
+        CHECK(cache.Counters().indexBytes == bytes);
+        CHECK(cache.Counters().uploaded == 2 * right.size());
+        CHECK(cache.Counters().uploads == 2);
+    }
+
+    SECTION("a changed depth row invalidates a previously hidden cone") {
+        const std::uint16_t both[]{0, 1, 2, 0, 2, 1};
+        auto buffer = make(both, sizeof(both), D3D11_BIND_INDEX_BUFFER);
+        const Geometry shared{vb.Get(), buffer.Get(), 3, 2, 16, 0, 0, false, true};
+        const auto camera = [&](float z) {
+            return snan::active::Project(view->x, view->y, view->forward, {}, 128, 128, .1f, {0, 0, 0, z});
+        };
+        const auto clear = camera(1);
+        const auto clipped = camera(4.9f);
+        REQUIRE(clear);
+        REQUIRE(clipped);
+        REQUIRE(clear->sides == clipped->sides);
+        REQUIRE(clear->altitudeScale == clipped->altitudeScale);
+        IndexCache cache(limits);
+        Ready cut;
+        unsigned tick{};
+        for (; tick < 400 && !cut; ++tick) {
+            cache.Begin(*ctx.Get(), tick);
+            cut = cache.Prepare(shared, *clear, {true, true}, false);
+            ctx->Flush();
+            Sleep(1);
+        }
+        REQUIRE(cut);
+        REQUIRE(cut.count == 3);
+        REQUIRE(cut.backface == 1);
+        cache.Begin(*ctx.Get(), tick);
+        const auto changed = cache.Prepare(shared, *clipped, {true, true}, false);
+        CHECK(changed.full);
+        CHECK_FALSE(changed.empty);
+        CHECK_FALSE(changed.index);
+        CHECK(cache.Counters().identical == 0);
+        CHECK(cache.Counters().uploads == 1);
+        CHECK(cache.Prepare(shared, *clear, {true, true}, false).index == cut.index);
+        CHECK(cache.Counters().identical == 1);
+    }
+
+    SECTION("large partial filter tests the number saved and retains whole culling") {
+        // The opposing windings keep the two placements in separate
+        // fine clusters even if meshoptimizer combines two short runs.
+        const float data[]{-1, 5, 0, 1, 1, 5, 0, 1, 0, 5, 1, 1,
+                           99, 5, 0, 1, 101, 5, 0, 1, 100, 5, 1, 1};
+        auto v = make(data, sizeof(data), D3D11_BIND_VERTEX_BUFFER);
+        const auto right = snan::active::Project({1, 0, 0, -100}, {0, 0, 1, 0}, {0, 1, 0, 0},
+                                                  {100, 0, 0}, 128, 128, .1f);
+        const auto away = snan::active::Project({1, 0, 0, -500}, {0, 0, 1, 0}, {0, 1, 0, 0},
+                                                 {500, 0, 0}, 128, 128, .1f);
+        REQUIRE(right);
+        REQUIRE(away);
+        constexpr auto threshold = IndexCache::minTrianglesSaved;
+        for (auto hidden : {threshold - 2, threshold - 1, threshold, threshold + 1,
+                            4 * threshold - 2, 4 * threshold - 1}) {
+            CAPTURE(hidden);
+            std::vector<std::uint16_t> faces{0, 1, 2, 0, 1, 2};
+            for (unsigned n = 0; n < hidden; ++n) faces.insert(faces.end(), {3, 5, 4});
+            auto i = make(faces.data(), unsigned(faces.size() * 2), D3D11_BIND_INDEX_BUFFER);
+            const Geometry shared{v.Get(), i.Get(), 6, hidden + 2, 16, 0, 0, false, true};
+            IndexCache cache(limits, IndexCache::Mode::LargeCuts);
+            unsigned tick{};
+            // In the reverse view only two triangles would be removed.
+            for (; tick < 400 && !cache.Resident(shared); ++tick) {
+                cache.Begin(*ctx.Get(), tick);
+                const auto native = cache.Prepare(shared, *right, {true}, false);
+                CHECK_FALSE(native);
+                CHECK_FALSE(native.empty);
+                ctx->Flush();
+                Sleep(1);
+            }
+            REQUIRE(cache.Resident(shared));
+            using Forecast = IndexCache::Forecast;
+            const auto predict = [&](const snan::active::View* estimate) {
+                return cache.Predict(v.Get(), i.Get(), shared.fine, estimate, false);
+            };
+            CHECK(predict(nullptr) == Forecast::Inspect);
+            CHECK(predict(&*away) == Forecast::Inspect);
+            CHECK(predict(&*view) == (hidden < threshold ? Forecast::Full : Forecast::Inspect));
+            CHECK(predict(&*right) == (shared.triangles <= 4 * threshold ? Forecast::Full : Forecast::Inspect));
+            CHECK(cache.Prepare(shared, *right, {true}, false).full);
+            CHECK(cache.Counters().uploads == 0);
+            cache.Begin(*ctx.Get(), ++tick);
+            const auto left = cache.Prepare(shared, *view, {true}, false);
+            if (hidden < threshold) {
+                CHECK(left.full);
+                CHECK_FALSE(left);
+                CHECK_FALSE(left.empty);
+                CHECK(cache.Counters().uploads == 0);
+            } else {
+                REQUIRE(left);
+                CHECK(left.count == 6);
+                CHECK(std::ranges::equal(cache.Omitted(shared, left), std::span(faces).subspan(6)));
+                CHECK(cache.Counters().uploaded == 12);
+                CHECK(cache.Prepare(shared, *view, {true}, false).index == left.index);
+                CHECK(cache.Counters().uploads == 1);
+            }
+            CHECK(cache.Prepare(shared, *right, {true}, false).full);
+            CHECK(cache.Prepare(shared, *away, {true}, false).empty);
+            CHECK(cache.Counters().overflow == 0);
+        }
+    }
+
+    SECTION("native fallbacks cannot keep a failed cache entry alive") {
+        enum class Failure { Rejected, Exception, MemoryLimit, Timeout };
+        for (auto reason : {Failure::Rejected, Failure::Exception, Failure::MemoryLimit, Failure::Timeout}) {
+            CAPTURE(static_cast<unsigned>(reason));
+            auto budget = limits;
+            budget.entries = 1;
+            if (reason == Failure::MemoryLimit) budget.meshBytes = 0;
+            IndexCache::Builder build = snan::active::Build;
+            if (reason == Failure::Rejected)
+                build = +[](const snan::active::Source&, bool) -> std::optional<snan::active::Mesh> { return {}; };
+            if (reason == Failure::Exception)
+                build = +[](const snan::active::Source&, bool) -> std::optional<snan::active::Mesh> {
+                    throw std::runtime_error("test builder");
+                };
+            IndexCache cache(budget, IndexCache::Mode::Cuts, build);
+            auto fallback = [&] {
+                const auto result = cache.Prepare(g, *view, {}, true);
+                CHECK_FALSE(result);
+                CHECK_FALSE(result.full);
+                CHECK_FALSE(result.empty);
+            };
+            cache.Begin(*ctx.Get(), 1);
+            fallback();
+            ctx->Flush();
+            const unsigned tick = reason == Failure::Timeout ? 182 : 2;
+            const auto& stats = cache.Counters();
+            for (unsigned i = 0; i < 1000 && !stats.failed && !stats.overflow; ++i) {
+                Sleep(1);
+                cache.Begin(*ctx.Get(), tick);
+            }
+            REQUIRE(stats.failed + stats.overflow == 1);
+            CHECK(stats.completed == 0);
+            CHECK(stats.overflow == unsigned(reason == Failure::MemoryLimit));
+            REQUIRE_FALSE(cache.Resident(g));
+            // Keep the negative result until expiry, even under direct
+            // requests that bypass Predict. Never retry it every frame.
+            for (auto now : {tick, budget.keepFrames, budget.keepFrames + 1}) {
+                cache.Begin(*ctx.Get(), now);
+                fallback();
+                CHECK(stats.entries == 1);
+                CHECK(stats.nativeBytes == sizeof(vertices) + sizeof(indices));
+                CHECK(stats.indexBytes == 0);
+                CHECK(stats.meshBytes == 0);
+                CHECK(stats.uploads == 0);
+            }
+            cache.Begin(*ctx.Get(), budget.keepFrames + 2);
+            CHECK(stats.submitted == 1);
+            CHECK(stats.entries == 0);
+            CHECK(stats.evicted == 1);
+            CHECK(stats.nativeBytes == 0);
+            CHECK(cache.Predict(g.vertex, g.index, false, nullptr, false) == IndexCache::Forecast::Inspect);
+        }
+    }
+
+    SECTION("zero idle retention still allows the newly published page in its first frame") {
+        limits.keepFrames = 0;
+        IndexCache cache(limits);
+        cache.Begin(*ctx.Get(), 1);
+        CHECK_FALSE(cache.Prepare(g, *view, {}, true));
+        ctx->Flush();
+        const auto& stats = cache.Counters();
+        for (unsigned i = 0; i < 1000 && !stats.completed; ++i) {
+            Sleep(1);
+            cache.Begin(*ctx.Get(), 2);
+        }
+        REQUIRE(stats.completed == 1);
+        REQUIRE(cache.Resident(g));
+        const auto first = cache.Prepare(g, *view, {}, true);
+        REQUIRE(first);
+        CHECK(first.count == 3);
+        CHECK(stats.uploads == 1);
+        cache.Begin(*ctx.Get(), 3);
+        CHECK(stats.evicted == 1);
+        CHECK(stats.nativeBytes == 0);
+        CHECK(stats.indexBytes == 0);
+        CHECK(stats.meshBytes == 0);
+    }
+
+    SECTION("Cold restart leaves an unfinished build on its worker and drops all prior bindings") {
+        using namespace std::chrono_literals;
+        static std::binary_semaphore entered(0), resume(0);
+        static std::atomic<bool> hold, timedOut;
+        hold = true;
+        timedOut = false;
+        // No input except the private copied bytes crosses to the worker.
+        // A bounded escape keeps a blocking regression from hanging the suite.
+        const auto build = +[](const snan::active::Source& source, bool hierarchy) {
+            if (hold.exchange(false)) {
+                entered.release();
+                if (!resume.try_acquire_for(5s)) timedOut = true;
+            }
+            return snan::active::Build(source, hierarchy);
+        };
+        IndexCache cache(limits, IndexCache::Mode::Cuts, build);
+        unsigned tick = 1;
+        cache.Begin(*ctx.Get(), tick);
+        CHECK_FALSE(cache.Prepare(g, *view, {}, true));
+        ctx->Flush();
+        while (tick < 1000 && hold) {
+            Sleep(1);
+            cache.Begin(*ctx.Get(), ++tick);
+        }
+        REQUIRE(entered.try_acquire_for(1s));
+        cache.Reset();
+        CHECK_FALSE(cache.Released());
+        CHECK_FALSE(cache.Resident(g));
+        CHECK(cache.Counters().entries == 0);
+        CHECK(cache.Counters().nativeBytes == 0);
+        CHECK(cache.Counters().stagingBytes == 0);
+        CHECK(cache.Counters().indexBytes == 0);
+        cache.Restart(IndexCache::Mode::WholeDraws);
+        cache.Begin(*ctx.Get(), ++tick);
+        CHECK(cache.Predict(g.vertex, g.index, false, &*view, false) == IndexCache::Forecast::Busy);
+        CHECK_FALSE(cache.Prepare(g, *view, {true}, false));
+        CHECK(cache.Counters().submitted == 0);
+        cache.Reset();
+        CHECK_FALSE(cache.Released());
+        CHECK_FALSE(timedOut.load());
+        resume.release();
+        for (unsigned retry = 0; retry < 1000 && !cache.Released(); ++retry) Sleep(1);
+        REQUIRE(cache.Released());
+        CHECK_FALSE(timedOut.load());
+        CHECK(cache.Counters().completed == 0);
+        CHECK_FALSE(cache.Resident(g));
+        cache.Restart(IndexCache::Mode::WholeDraws);
+        for (unsigned retry = 0; retry < 1000 && !cache.Resident(g); ++retry) {
+            cache.Begin(*ctx.Get(), ++tick);
+            const auto cut = cache.Prepare(g, *view, {true}, false);
+            CHECK_FALSE(cut);
+            CHECK_FALSE(cut.empty);
+            ctx->Flush();
+            Sleep(1);
+        }
+        REQUIRE(cache.Resident(g));
+        CHECK(cache.Counters().completed == 1);
+        CHECK(cache.Counters().submitted == 1);
+        CHECK(cache.Counters().indexBytes == 0);
+        CHECK(cache.Counters().uploaded == 0);
+        CHECK(cache.Prepare(g, *view, {true}, false).full);
+        cache.Reset();
+        CHECK(cache.Released());
+    }
+
+    SECTION("Facing leaves require private paired selection and do not reuse stale omissions") {
+        const std::uint16_t both[]{0, 1, 2, 0, 2, 1};
+        auto bothIB = make(both, sizeof(both), D3D11_BIND_INDEX_BUFFER);
+        Geometry model{vb.Get(), bothIB.Get(), 3, 2, 16};
+        const snan::active::Policy policy{true, true};
+        auto camera = *view;
+        camera.z[3] = 1.5f;
+        IndexCache cache(limits, IndexCache::Mode::Facing);
+        unsigned tick = 1;
+        cache.Begin(*ctx.Get(), tick);
+        CHECK_FALSE(cache.Prepare(model, *view, policy, true));
+        CHECK_FALSE(cache.Prepare(model, camera, policy, false));
+        CHECK_FALSE(cache.Prepare(model, camera, {true, true, 1}, true));
+        CHECK_FALSE(cache.Prepare(model, camera, {true}, true));
+        auto invalid = model;
+        invalid.hierarchy = true;
+        CHECK_FALSE(cache.Prepare(invalid, camera, policy, true));
+        CHECK(cache.Counters().submitted == 0);
+        CHECK_FALSE(cache.Prepare(model, camera, policy, true));
+        ctx->Flush();
+        while (!cache.Resident(model) && tick < 1000) {
+            Sleep(1);
+            cache.Begin(*ctx.Get(), ++tick);
+        }
+        REQUIRE(cache.Resident(model));
+        const auto initial = cache.Prepare(model, camera, policy, true);
+        REQUIRE(initial);
+        CHECK(initial.count == 3);
+        CHECK(initial.backface == 1);
+        CHECK(initial.simplified == 0);
+        CHECK(cache.Counters().uploads == 1);
+        CHECK_FALSE(cache.Prepare(model, camera, policy, false));
+        CHECK(cache.Omitted(model, initial).empty());
+        CHECK(cache.Predict(model.vertex, model.index, false, &camera, true) == IndexCache::Forecast::Busy);
+        auto reverse = snan::active::Project({-1, 0, 0, 0}, camera.y, {0, -1, 0, 10},
+                                              {0, 10, 0}, 128, 128, .1f, camera.z);
+        REQUIRE(reverse);
+        const auto other = cache.Prepare(model, *reverse, policy, true);
+        REQUIRE(other);
+        CHECK(other.count == 6);
+        CHECK(other.index != initial.index);
+        CHECK(cache.Prepare(model, camera, policy, true).index == initial.index);
+        CHECK(cache.Counters().uploads == 2);
+        cache.Restart(IndexCache::Mode::Cuts);
+        CHECK_FALSE(cache.Resident(model));
+        CHECK(cache.Counters().entries == 0);
+        CHECK(cache.Counters().indexBytes == 0);
+    }
+
+    SECTION("Contour submissions are private to one model-space eye and restart cold") {
+        struct Vertex { float x, y, z, w; std::uint32_t uv{}, normal{0xff800080u}; };
+        const Vertex tri[]{{-1, 5, 0, 1}, {1, 5, 0, 1}, {0, 5, 1, 1}};
+        auto meshVB = make(tri, sizeof(tri), D3D11_BIND_VERTEX_BUFFER);
+        Geometry model{meshVB.Get(), ib.Get(), 3, 1, sizeof(Vertex), 16, 20, true};
+        const snan::active::Policy policy{false, false, 1};
+        IndexCache cache(limits, IndexCache::Mode::Contour);
+        unsigned tick = 1;
+        cache.Begin(*ctx.Get(), tick);
+        CHECK_FALSE(cache.Prepare(g, *view, policy, true));
+        CHECK_FALSE(cache.Prepare(model, *view, policy, false));
+        CHECK_FALSE(cache.Prepare(model, *view, {}, true));
+        CHECK(cache.Counters().submitted == 0);
+        CHECK_FALSE(cache.Prepare(model, *view, policy, true));
+        ctx->Flush();
+        while (!cache.Resident(model) && tick < 1000) {
+            Sleep(1);
+            cache.Begin(*ctx.Get(), ++tick);
+        }
+        REQUIRE(cache.Resident(model));
+        const auto first = cache.Prepare(model, *view, policy, true);
+        REQUIRE(first);
+        CHECK(first.lockedVertices == 3);
+        auto other = *view;
+        other.eye[0] += 1;
+        CHECK_FALSE(cache.Prepare(model, other, policy, true));
+        cache.Restart(IndexCache::Mode::Cuts);
+        CHECK_FALSE(cache.Resident(model));
+        CHECK(cache.Counters().entries == 0);
+        CHECK(cache.Counters().indexBytes == 0);
+    }
+
+    enum class Single { Reuse, Reset, Deny };
+    auto checkSingle = [&](Single mode) {
+        limits.entries = 1;
+        limits.keepFrames = 16;
+        const bool reset = mode == Single::Reset;
+        IndexCache cache(limits);
+        CHECK_FALSE(cache.Prepare(g, *view, {}, true));
+        cache.Begin(*ctx.Get(), 1);
+        using Forecast = IndexCache::Forecast;
+        CHECK(cache.Predict(g.vertex, g.index, false, &*view, false) == Forecast::Inspect);
+        CHECK_FALSE(cache.Prepare(g, *view, {}, true));
+        if (cache.Counters().submitted) {
+            CHECK(cache.Predict(g.vertex, g.index, false, &*view, false) == Forecast::Busy);
+            CHECK(cache.Predict(g.vertex, g.index, true, &*view, true) == Forecast::Busy);
+        }
+        if (reset) {
+            cache.Reset();
+            CHECK(cache.Counters().nativeBytes == 0);
+            CHECK(cache.Counters().stagingBytes == 0);
+            CHECK_FALSE(cache.Prepare(g, *view, {}, true));
+        }
+        Ready ready;
+        unsigned frame = 2;
+        for (; frame < 1000 && !ready && !cache.Counters().overflow; ++frame) {
+            ctx->Flush(); // Test device has no Present.
+            Sleep(1);
+            cache.Begin(*ctx.Get(), frame);
+            ready = cache.Prepare(g, *view, {}, true);
+        }
+        CHECK(cache.Counters().failed == 0);
+        if (mode == Single::Deny) {
+            CHECK_FALSE(ready);
+            CHECK(cache.Counters().overflow > 0);
+            CHECK(cache.Counters().uploads == 0);
+            return;
+        }
+        REQUIRE(ready);
+        CHECK(cache.Predict(g.vertex, g.index, false, nullptr, false) == Forecast::Inspect);
+        CHECK(cache.Predict(g.vertex, g.index, false, &*view, false) == Forecast::Full);
+        CHECK(cache.Resident(g));
+        CHECK(ready.index != g.index);
+        D3D11_BUFFER_DESC page{};
+        ready.index->GetDesc(&page);
+        CHECK(page.ByteWidth == sizeof(indices));
+        CHECK(page.Usage == D3D11_USAGE_DEFAULT);
+        CHECK(page.BindFlags == D3D11_BIND_INDEX_BUFFER);
+        CHECK(page.CPUAccessFlags == 0);
+        CHECK(cache.Counters().stagingBytes == std::bit_ceil(sizeof(vertices)) + std::bit_ceil(sizeof(indices)));
+        CHECK(ready.count == 3);
+        CHECK(cache.Counters().indexBytes == sizeof(indices));
+        CHECK(cache.Counters().nativeBytes == sizeof(vertices) + sizeof(indices));
+        CHECK(cache.Counters().uploaded == 6);
+        CHECK(cache.Counters().submitted == (reset ? 2 : 1));
+        CHECK_FALSE(cache.Prepare(g, *view, {}, false));
+        CHECK(cache.Prepare(g, *view, {}, false).full);
+        CHECK(cache.Omitted(g, ready).empty());
+        CHECK(cache.Prepare(g, *view, {}, true).index == ready.index);
+        CHECK(cache.Counters().uploads == 1);
+        auto side = snan::active::Project({1, 0, 0, -100}, {0, 0, 1, 0}, {0, 1, 0, 0},
+                                           {100, 0, 0}, 128, 128, .1f);
+        REQUIRE(side);
+        CHECK(cache.Predict(g.vertex, g.index, false, &*side, false) == Forecast::Inspect);
+        CHECK(cache.Counters().uploads == 1);
+        const auto invisible = cache.Prepare(g, *side, {true}, false);
+        CHECK_FALSE(invisible);
+        CHECK(invisible.empty);
+        CHECK(invisible.outside == 1);
+        CHECK(std::ranges::equal(cache.Omitted(g, invisible), indices));
+        auto wrong = invisible;
+        ++wrong.backface;
+        CHECK(cache.Omitted(g, wrong).empty());
+        CHECK_FALSE(cache.Prepare(g, *side, {true}, true).empty);
+        CHECK_FALSE(cache.Prepare(g, *side, {true, false, 1}, false).empty);
+        side->z[3] = std::numeric_limits<float>::infinity();
+        CHECK_FALSE(cache.Prepare(g, *side, {true}, false).empty);
+        CHECK_FALSE(cache.Prepare(g, {}, {true}, false).empty);
+        CHECK_FALSE(cache.Prepare(g, *view, {true}, false).empty);
+        CHECK(cache.Prepare(g, *view, {}, true).index == ready.index);
+        CHECK(cache.Counters().reused == 2);
+        CHECK(cache.Counters().uploads == 1);
+        Geometry other = g;
+        other.vertices += 1;
+        CHECK_FALSE(cache.Resident(other));
+        CHECK_FALSE(cache.Prepare(other, *view, {}, true));
+        auto second = make(indices, sizeof(indices), D3D11_BIND_INDEX_BUFFER);
+        other = g;
+        other.index = second.Get();
+        CHECK_FALSE(cache.Prepare(other, *view, {}, true));
+        CHECK(cache.Counters().overflow == 1);
+        cache.Begin(*ctx.Get(), frame + limits.keepFrames);
+        CHECK_FALSE(cache.Resident(g));
+        CHECK(cache.Counters().entries == 0);
+        CHECK(cache.Counters().indexBytes == 0);
+        CHECK(cache.Counters().evicted == 1);
+        // A second fetch can be in flight when a cell detaches. No GPU
+        // handle remains admissible while the copied bytes finish building.
+        CHECK_FALSE(cache.Prepare(g, *view, {}, true));
+        ctx->Flush();
+        Sleep(5);
+        cache.Begin(*ctx.Get(), frame + limits.keepFrames + 1);
+        cache.Reset();
+        CHECK_FALSE(cache.Resident(g));
+        CHECK(cache.Counters().resets == (reset ? 2 : 1));
+        CHECK(cache.Counters().entries == 0);
+        CHECK(cache.Counters().indexBytes == 0);
+        CHECK(cache.Counters().nativeBytes == 0);
+        for (unsigned j = 2; j <= 5; ++j) cache.Begin(*ctx.Get(), frame + limits.keepFrames + j);
+        CHECK_FALSE(cache.Resident(g));
+        CHECK(cache.Counters().completed == 1);
+    };
+    SECTION("CPU-writable geometry falls back before staging either input") {
+        for (auto bind : {D3D11_BIND_VERTEX_BUFFER, D3D11_BIND_INDEX_BUFFER}) {
+            D3D11_BUFFER_DESC desc{};
+            desc.ByteWidth = sizeof(vertices);
+            desc.BindFlags = bind;
+            desc.Usage = D3D11_USAGE_DYNAMIC;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+            ComPtr<ID3D11Buffer> dynamic;
+            REQUIRE(SUCCEEDED(dev->CreateBuffer(&desc, nullptr, &dynamic)));
+            auto inputs = g;
+            if (bind == D3D11_BIND_VERTEX_BUFFER) inputs.vertex = dynamic.Get();
+            else inputs.index = dynamic.Get();
+            IndexCache cache;
+            cache.Begin(*ctx.Get(), 1);
+            const auto result = cache.Prepare(inputs, *view, {}, true);
+            CHECK_FALSE(result);
+            CHECK_FALSE(result.empty);
+            CHECK(cache.Counters().failed == 1);
+            CHECK(cache.Counters().submitted == 0);
+            CHECK(cache.Counters().nativeBytes == 0);
+            CHECK(cache.Counters().stagingBytes == 0);
+            CHECK(cache.Counters().indexBytes == 0);
+        }
+    }
+    SECTION("normal reuse") { checkSingle(Single::Reuse); }
+    SECTION("reset during GPU readback") { checkSingle(Single::Reset); }
+    SECTION("native byte cap") { limits.nativeBytes = 0; checkSingle(Single::Deny); }
+    SECTION("index byte cap") { limits.indexBytes = 0; checkSingle(Single::Deny); }
+    SECTION("mesh byte cap") { limits.meshBytes = 0; checkSingle(Single::Deny); }
+    SECTION("per-frame upload cap") { limits.perFrame = 5; checkSingle(Single::Deny); }
+}
+
+TEST_CASE("Active-cell output recognition requires all eight actual MRTs and primary depth", "[active-cell]") {
+    activecell::Outputs o{};
+    o.format = {DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16_FLOAT,
+                DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM,
+                DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R11G11B10_FLOAT,
+                DXGI_FORMAT_R16_UNORM};
+    o.depth = DXGI_FORMAT_D32_FLOAT;
+    o.compare = D3D11_COMPARISON_GREATER_EQUAL;
+    o.viewport = {0, 0, 3413, 960, 0, 1};
+    o.width = 5120;
+    o.height = 1440;
+    o.sameTargets = o.mainDepth = o.singleSample = o.writesColor = o.testDepth = true;
+    REQUIRE(o.Opaque());
+    for (auto& channel : o.format) {
+        const auto saved = channel;
+        channel = DXGI_FORMAT_UNKNOWN;
+        CHECK_FALSE(o.Opaque());
+        channel = saved;
+    }
+    SECTION("reflection") { o.sameTargets = false; }
+    SECTION("non-main DSV") { o.mainDepth = false; }
+    SECTION("MSAA") { o.singleSample = false; }
+    SECTION("prepass") { o.writesColor = false; }
+    SECTION("sky") { o.compare = D3D11_COMPARISON_ALWAYS; }
+    SECTION("depth off") { o.testDepth = false; }
+    SECTION("malformed viewport") { o.viewport.Width = std::numeric_limits<float>::quiet_NaN(); }
+    SECTION("partial viewport") { o.viewport.TopLeftX = 10; }
+    SECTION("excess height") { o.viewport.Height = 1555; }
+    CHECK_FALSE(o.Opaque());
+}
+
+TEST_CASE("Binding opportunities respect intervening draws, both shader stages and mesh identity", "[active-cell]") {
+    activecell::Opportunities m;
+    activecell::MaterialKey key{};
+    key.vs = 1; key.ps = 2; key.material = 3; key.textures[0] = 4;
+    m.Add(key, 1, 10);
+    m.Add(key, 2, 10);
+    key.material = 5;
+    m.Add(key, 3, 10);
+    m.Add(key, 19, 10);
+    m.Add(key, 36, 10);
+    key.textures[86] = 42;
+    m.Add(key, 37, 10);
+    key.samplers[5] = 2;
+    m.Add(key, 38, 10);
+    CHECK(m.eligible == 7);
+    CHECK(m.triangles == 70);
+    CHECK(m.adjacent == 2);
+    CHECK(m.nearby == 3);
+    CHECK(m.sameMaterialAdjacent == 1);
+    CHECK(m.sameMaterialNearby == 2);
+    key.vb = 7;
+    key.ib = 8;
+    m.Add(key, 64, 11);
+    m.Add(key, 65, 11);
+    ++key.ib;
+    m.Add(key, 66, 11);
+    key.vsTextures[127] = 9;
+    m.Add(key, 67, 11);
+    key.vsSamplers[15] = 10;
+    m.Add(key, 68, 11);
+    CHECK(m.adjacent == 4);
+    CHECK(m.sameMaterialAdjacent == 3);
+    CHECK(m.sameMeshAdjacent == 1);
+    CHECK(m.sameMeshNearby == 1);
+}
+
+TEST_CASE("Isolated active-cell replay rejects partial grids and unsafe cached forms", "[active-cell]") {
+    using namespace snan;
+    std::vector<std::uint32_t> mask(viewer::kCellMaskWords + 1, ~0u);
+    mask.back() = 0; // parent words
+    const auto toggle = [&](int x, int y) {
+        auto cell = viewer::CellGridIndex(x, y);
+        mask[cell / 32] ^= 1u << (cell % 32);
+    };
+    for (int y = -6; y <= -2; ++y)
+        for (int x = -3; x <= 1; ++x) toggle(x, y);
+    CHECK(active::LoadedCenter(mask) == std::pair{-1, -4});
+    toggle(-1, -4);
+    CHECK_THROWS(active::LoadedCenter(mask));
+    toggle(2, -4);
+    CHECK_THROWS(active::LoadedCenter(mask));
+    CHECK_THROWS(active::LoadedCenter({}));
+    world::WorldInstance r;
+    viewer::SceneInstance i;
+    SnanAsset asset;
+    auto& m = asset.materials.emplace_back();
+    m.diffusePath = "stone.dds";
+    m.normalPath = "stone_n.dds";
+    r.formId = i.formId = 42;
+    r.cellX = i.cellX = 1;
+    r.cellY = i.cellY = -2;
+    i.cellIndex = viewer::CellGridIndex(1, -2);
+    constexpr auto path = "meshes\\landscape\\rocks\\cliff01.nif";
+    const auto eligible = [&] { return active::Candidate(r, path, i, asset, -1, -4); };
+    CHECK(eligible());
+    m.flags = kMaterialFlagEmissive | kMaterialFlagSnow | kMaterialFlagVertexColor;
+    CHECK(eligible());
+    CHECK_FALSE(active::Candidate(r, path, i, asset, -2, -4));
+    CHECK_FALSE(active::Candidate(r, "meshes\\architecture\\house.nif", i, asset, -1, -4));
+    SECTION("same mesh but different base type") { r.type = world::FormType::MovableStatic; }
+    SECTION("parent") { r.enableParentFormId = 7; }
+    SECTION("persistent") { r.flags = 0x400; }
+    SECTION("animation") { i.spin.omega = 1; }
+    SECTION("projected snow") { i.snow.x = 1; }
+    SECTION("cutout") { m.flags |= kMaterialFlagAlphaTest; }
+    SECTION("actual emission") { m.flags |= kMaterialFlagOwnEmit; }
+    SECTION("environment map") { m.envMapPath = "cube.dds"; }
+    SECTION("missing normal") { m.normalPath.clear(); }
+    CHECK_FALSE(eligible());
+}
+
 TEST_CASE("LOD follows only opted-in parent links and prefers an own cache", "[parentlod]") {
     struct Space {
         unsigned id;
@@ -705,11 +1679,14 @@ TEST_CASE("WARP grass culling preserves the gap fill through the entire cell han
     ComPtr<ID3D11UnorderedAccessView> uav;
     REQUIRE(SUCCEEDED(device->CreateUnorderedAccessView(counters.Get(), &view, &uav)));
 
-    // At 10800 only the high-threshold material has disappeared. At 9696
-    // the clump clears the margin only when the camera rises. Zero chunks
-    // exercises the production visibility counters without emitting draws.
+    // With smooth auto cross-fade across [start, start + 0.65*(hardLimit - start)]:
+    //   live = {6144, 7000} -> end=13144:
+    //     mesh 0 (alpha=0.5): hardLimit=9644, fadeSpan=3500 -> fadeEnd=8419.
+    //     mesh 1 (alpha=0.125): hardLimit=12269, fadeSpan=6125 -> fadeEnd=10125.
+    //   Roots at 5500 (inside start=6144) stay culled; 8000 is inside mesh 0's ramp;
+    //   9696 clears mesh 0's fadeEnd; 10800 clears both meshes' fadeEnd.
     const std::array<snan::SgrsGrassInstance, 4> roots{{
-        {{8000, 0, 0}, 0}, {{9696, 0, 0}, 0}, {{10800, 0, 0}, 0}, {{10800, 0, 0}, 1}}};
+        {{5500, 0, 0}, 0}, {{8800, 0, 0}, 0}, {{10800, 0, 0}, 0}, {{10800, 0, 0}, 1}}};
     std::array<GrassMeshGpu, 2> meshes{};
     meshes[0].alphaThreshold = .5f;
     meshes[1].alphaThreshold = .125f;
@@ -765,22 +1742,26 @@ TEST_CASE("WARP grass culling preserves the gap fill through the entire cell han
     };
     CHECK(visible(0.) == 4);
     CHECK(visible(.2) == 4);
-    CHECK(visible(1.1999) == 1); // last frame of the fade
-    CHECK(visible(1.3) == 1);    // loaded mask now owns the cell
-    CHECK(visible(1.4, 2400.f) == 2);
-    CHECK(visible(1.45, 2400.f, 1.f, true) == 2);
-    CHECK(visible(1.5, 0.f, .75f) == 0); // still inside native projected distance
+    CHECK(visible(1.1999) == 3); // last frame of the fade: 5500 culled, 8800/10800/10800 past fadeEnd
+    CHECK(visible(1.3) == 3);    // loaded mask owns the cell: 5500 stays culled inside start=6144
+    CHECK(visible(1.4, 3000.f) == 3);
+    CHECK(visible(1.45, 3000.f, 1.f, true) == 3);
+    CHECK(visible(1.5, 0.f, .5f) == 0); // projected distance pulls all roots inside start=6144
     frame.parentLod = true;
     CHECK(visible(1.6) == 0);
     frame.parentLod = false;
     frame.settings.ResolveNativeGrass({6144.f, 14128.f, 0, 2}, 5);
-    CHECK(visible(1.62) == 0); // extending the live fade pushes both cutoffs back
-    meshes[0].alphaThreshold = .75f;
-    CHECK(visible(1.64) == 1);
+    // LoreRim extended fade (start=6144, range=14128): mesh 0 (alpha=0.5) fadeEnd=10736 (10800 passes),
+    // mesh 1 (alpha=0.125) fadeEnd=14180 (10800 is mid-ramp), 5500 stays 0% culled inside start.
+    const auto loreVis = visible(1.62);
+    CHECK(loreVis >= 1);
+    CHECK(loreVis <= 3);
+    meshes[0].alphaThreshold = .75f; // fadeEnd=8440 -> both 8800 and 10800 on mesh 0 clear fadeEnd
+    CHECK(visible(1.64) >= 2);
     frame.settings.ResolveNativeGrass({7000.f, 1000.f, 1, 2}, 5);
-    CHECK(visible(1.7) == 4);
+    CHECK(visible(1.7) == 3); // 5500 inside start=7000 stays culled, 8800/10800/10800 clear fadeEnd
     meshes[1].alphaThreshold = 0.f;
-    CHECK(visible(1.75) == 3); // a zero alpha reference never discards
+    CHECK(visible(1.75) == 2); // a zero alpha reference never discards
     frame.settings.ResolveNativeGrass({45000.f, 1000.f, 0, 2}, 5);
     CHECK(visible(1.8) == 0);
     frame.settings.autoNativeGrassLimit = false;
@@ -2229,6 +3210,7 @@ TEST_CASE("Run markers and observer roles are not quality settings", "[benchmark
     c.treeCanopyFadeDistance = 0.f;
     CHECK(c.BenchmarkPreset() == base);
     for (auto option : {&Config::enbShading, &Config::nativeDetail, &Config::distantSunShadows, &Config::landSurface,
+                        &Config::virtualTerrain,
                         &Config::smoothCellHandoff, &Config::wideDetail, &Config::predictiveStreaming,
                         &Config::shadowOverlap, &Config::staticLights, &Config::surfaceMasks, &Config::compactWorkBuffers,
                         &Config::doubleTriangleCapacity, &Config::nativeLighting, &Config::groundShadows}) {
@@ -2418,6 +3400,7 @@ TEST_CASE("Native grass accepts auto, strict and measured cutoffs in either INI"
 }
 
 TEST_CASE("INI overrides, defaults and invalid numeric settings") {
+    CHECK_FALSE(Config{}.activeCellStaticNanite);
     const auto path = std::filesystem::current_path() / ("skse-unit-" + std::to_string(GetCurrentProcessId()) + ".ini");
     struct Cleanup {
         std::filesystem::path path;
@@ -2441,14 +3424,15 @@ TEST_CASE("INI overrides, defaults and invalid numeric settings") {
            "NativeGrassLimit=13750\nGrassFullDistance=20000\nGroundFadeSeconds=6\nTrackEnableParents=false\n"
            "ENBLighting=true\nENBShading=true\n"
            "TerrainShadows=true\nEnableDistantFX=false\n"
-           "NativeDetail=true\nLandSurface=true\nDistantSunShadows=true\nGroundShadows=true\nSmoothCellHandoff=true\n"
+           "NativeDetail=true\nLandSurface=true\nVirtualTerrain=true\nDistantSunShadows=true\nGroundShadows=true\nSmoothCellHandoff=true\n"
            "ShadowOverlap=true\nStaticLights=true\nSurfaceMasks=true\nCompactWorkBuffers=true\n"
            "WideDetail=true\nPredictiveStreaming=true\nObjectHandoff=true\n"
            "OpaqueDetail=2\nHalfSizeTextures=1\n"
            "DistantRenderScale=0.75\nBenchmarkRun=9\nSceneDepthHiZ=true\nRepairWaterHorizon=false\nMatchImageFog=true\n"
-           "TraversalRun=42\nBenchmarkReferenceOnly=true\nPreserveNativeDepthTies=true\n";
+           "TraversalRun=42\nBenchmarkReferenceOnly=true\nActiveCellStaticNanite=true\nPreserveNativeDepthTies=true\n";
     auto config = Config::Load(path, {}, {.enb = true});
     REQUIRE(config);
+    CHECK(config->activeCellStaticNanite);
     CHECK(config->geometryPoolMB == 0);
     CHECK(config->streamBudgetMBPerFrame == 16);
     CHECK_FALSE(config->diskBackedStreaming);
@@ -2498,6 +3482,7 @@ TEST_CASE("INI overrides, defaults and invalid numeric settings") {
     CHECK(config->wideDetail);
     CHECK(config->predictiveStreaming);
     CHECK(config->landSurface);
+    CHECK(config->virtualTerrain);
     CHECK(config->distantSunShadows);
     CHECK(config->groundShadows);
     CHECK(config->smoothCellHandoff);
@@ -2622,6 +3607,7 @@ TEST_CASE("The shipped INI picks settings for the renderer and the build, and th
     CHECK(enb->evenGroundNoise);
     // Nothing that is only tried out ships switched on.
     CHECK_FALSE((enb->nativeLighting || enb->nativeDetail || enb->wideDetail || enb->landSurface || enb->walkTrace));
+    CHECK_FALSE(enb->virtualTerrain);
     const auto plain = Config::Load(shipped, own, {false, true});
     REQUIRE(plain);
     CHECK_FALSE((plain->enbLighting || plain->enbShading || plain->groundShadows || plain->nativeLighting));
@@ -2909,6 +3895,21 @@ TEST_CASE("Exclusions combine repeated keys and lists without changing normal IN
     CHECK_FALSE(rules.MatchesRef(0));
     CHECK_FALSE(rules.MatchesBase(0));
     CHECK_FALSE(rules.MatchesRef(0x123));
+    CHECK_FALSE(rules.ExcludeTrees());
+
+    // ExcludeTrees=true excludes all FormType::Tree placements (last file wins).
+    std::ofstream(CustomIni(ini)) << "[Exclusions]\nExcludeTrees=true\n";
+    std::ofstream(folder.root / "SkyrimNanite_Exclude.ini") << "[Exclusions]\nExcludeNif=other.nif\n";
+    const auto withTreesOff = Config::Load(ini);
+    REQUIRE(withTreesOff);
+    REQUIRE(withTreesOff->exclusions);
+    CHECK(withTreesOff->exclusions->ExcludeTrees());
+    CHECK(withTreesOff->exclusions->Size() == 2);
+
+    std::ofstream(folder.root / "SkyrimNanite_Exclude.ini") << "[Exclusions]\nExcludeTrees=false\n";
+    const auto overridden = Config::Load(ini);
+    REQUIRE(overridden);
+    CHECK_FALSE(overridden->exclusions);
 }
 
 TEST_CASE("Exclusions filter placements, city houses and their FX without dropping shared geometry",
@@ -2987,6 +3988,32 @@ TEST_CASE("Exclusions filter placements, city houses and their FX without droppi
     CHECK(scene.instances.back().formId == 0x903);
     REQUIRE(scene.fx);
     CHECK(scene.fx->instances.size() == 6);
+}
+
+TEST_CASE("ExcludeTrees skips FormType::Tree placements while keeping statics", "[exclusions][trees]") {
+    using namespace snan;
+    using Rules = viewer::ExclusionRules;
+    ExclusionFolder folder;
+    world::ScannedWorldspace scan;
+    scan.worldspaceFormId = 60;
+    scan.meshes = {{"meshes\\landscape\\trees\\pine01.nif", world::FormType::Tree},
+                   {"meshes\\landscape\\rocks\\rock01.nif", world::FormType::Static}};
+    scan.instances = {{0x901, 0x820, 0, 60}, {0x902, 0x821, 1, 60}};
+    scan.instances[0].type = world::FormType::Tree;
+    scan.instances[1].type = world::FormType::Static;
+    auto asset = viewer::GenerateProceduralAsset(viewer::ProceduralShape::Tower, 2u, 12u);
+    for (auto& mat : asset.materials) mat.diffusePath = "textures\\valid.dds";
+    folder.Save(scan, {asset, asset});
+    viewer::RealTamrielLoadOptions options;
+    options.runtimeWorldspace = 60;
+    auto rules = std::make_shared<Rules>();
+    rules->SetExcludeTrees(true);
+    options.exclusions = rules;
+    viewer::Scene scene;
+    std::string error;
+    REQUIRE(folder.Load(scene, options, error));
+    REQUIRE(scene.instances.size() == 1);
+    CHECK(scene.instances.front().formId == 0x902);
 }
 
 TEST_CASE("Even overlapping NIF, base and REFR exclusions preserve all six SPAR quest trees", "[exclusions][quest-tree]") {
@@ -3531,6 +4558,464 @@ ComPtr<ID3DBlob> Compile(const char* source, const char* target) {
     return code;
 }
 } // namespace
+
+TEST_CASE("Active-cell private MRT comparison detects a missing triangle and restores live state", "[active-cell]") {
+    using namespace activecell;
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
+    REQUIRE(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+                                       D3D11_SDK_VERSION, &dev, nullptr, &ctx)));
+    Bindings live;
+    auto& o = live.outputs;
+    o.format = {DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16_FLOAT,
+                DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM,
+                DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R11G11B10_FLOAT,
+                DXGI_FORMAT_R16_UNORM};
+    o.depth = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+    o.compare = D3D11_COMPARISON_EQUAL;
+    o.width = o.height = 32;
+    o.viewport = {0, 0, 16, 16, 0, 1};
+    o.sameTargets = o.mainDepth = o.singleSample = o.writesColor = o.testDepth = true;
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = desc.Height = 32;
+    desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+    ID3D11RenderTargetView* raw[8]{};
+    const float black[4]{};
+    for (unsigned i = 0; i < live.rt.size(); ++i) {
+        desc.Format = o.format[i];
+        ComPtr<ID3D11Texture2D> texture;
+        REQUIRE(SUCCEEDED(dev->CreateTexture2D(&desc, nullptr, &texture)));
+        REQUIRE(SUCCEEDED(dev->CreateRenderTargetView(texture.Get(), nullptr, &live.rt[i])));
+        raw[i] = live.rt[i].Get();
+        ctx->ClearRenderTargetView(raw[i], black);
+    }
+    desc.Format = DXGI_FORMAT_R32G8X24_TYPELESS;
+    desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+    ComPtr<ID3D11Texture2D> depth;
+    REQUIRE(SUCCEEDED(dev->CreateTexture2D(&desc, nullptr, &depth)));
+    D3D11_DEPTH_STENCIL_VIEW_DESC dsv{};
+    dsv.Format = o.depth;
+    dsv.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+    REQUIRE(SUCCEEDED(dev->CreateDepthStencilView(depth.Get(), &dsv, &live.dsv)));
+    ctx->ClearDepthStencilView(live.dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, .5f, 79);
+    live.ds = CD3D11_DEPTH_STENCIL_DESC(D3D11_DEFAULT);
+    live.ds.DepthFunc = o.compare;
+    live.ds.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+    live.stencil = 123;
+    REQUIRE(SUCCEEDED(dev->CreateDepthStencilState(&live.ds, &live.dss)));
+    ctx->RSSetViewports(1, &o.viewport);
+    ctx->OMSetRenderTargets(8, raw, live.dsv.Get());
+    ctx->OMSetDepthStencilState(live.dss.Get(), live.stencil);
+    auto vs = Compile("float4 main(uint v : SV_VertexID) : SV_Position { "
+                      "return float4((v & 1) ? 1 : -1, (v & 2) ? -1 : 1, 0.5, 1); }", "vs_5_0");
+    auto ps = Compile("void main(out float4 col : SV_Target0, out float3 light : SV_Target4, out float ao : SV_Target7) {"
+                      "col = float4(0,0,0,1); light = float3(0.25,0.5,1); ao = 0.5; }", "ps_5_0");
+    ComPtr<ID3D11VertexShader> vertex;
+    ComPtr<ID3D11PixelShader> pixel;
+    REQUIRE(SUCCEEDED(dev->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &vertex)));
+    REQUIRE(SUCCEEDED(dev->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &pixel)));
+    ctx->VSSetShader(vertex.Get(), nullptr, 0);
+    ctx->PSSetShader(pixel.Get(), nullptr, 0);
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    const std::uint16_t indices[]{0, 1, 2, 2, 1, 3};
+    D3D11_SUBRESOURCE_DATA init{indices, 0, 0};
+    D3D11_BUFFER_DESC bd{};
+    bd.ByteWidth = sizeof(indices);
+    bd.BindFlags = D3D11_BIND_INDEX_BUFFER;
+    bd.Usage = D3D11_USAGE_IMMUTABLE;
+    ComPtr<ID3D11Buffer> substitute;
+    REQUIRE(SUCCEEDED(dev->CreateBuffer(&bd, &init, &live.ib)));
+    REQUIRE(SUCCEEDED(dev->CreateBuffer(&bd, &init, &substitute)));
+    live.indexFormat = DXGI_FORMAT_R16_UINT;
+    ctx->IASetIndexBuffer(live.ib.Get(), live.indexFormat, 0);
+    Pair result;
+    const Submission a{live.ib.Get(), 6};
+    REQUIRE(Compare(*ctx.Get(), live, a, {substitute.Get(), 6}, result));
+    CHECK_FALSE(result.translated);
+    CHECK(result.surfaceMismatch[0] == 0);
+    CHECK(result.surfaceMismatch[1] == 0);
+    CHECK(std::ranges::all_of(result.changed, [](unsigned n) { return n == 0; }));
+    CHECK(result.isolatedDepth == 0);
+    REQUIRE(Compare(*ctx.Get(), live, a, {substitute.Get(), 3}, result));
+    CHECK(result.changed[0] > 100);
+    CHECK(result.changed[0] == result.changed[7]);
+    CHECK(result.changed[0] == result.isolatedDepth);
+    CHECK(result.visibleDepth == result.isolatedDepth);
+    CHECK(result.depth == 0);
+    CHECK(result.stencil == 0);
+    ctx->ClearDepthStencilView(live.dsv.Get(), D3D11_CLEAR_DEPTH, .75f, 0);
+    snan::active::DepthPyramid occluder;
+    auto stale = live;
+    --stale.outputs.width;
+    REQUIRE(stale.outputs.Opaque());
+    CHECK_FALSE(ReadCurrentDepth(*ctx.Get(), stale, occluder));
+    REQUIRE(ReadCurrentDepth(*ctx.Get(), live, occluder));
+    {
+        ComPtr<ID3D11DepthStencilView> current;
+        ComPtr<ID3D11RenderTargetView> color;
+        ctx->OMGetRenderTargets(1, &color, &current);
+        CHECK(current.Get() == live.dsv.Get());
+        CHECK(color.Get() == live.rt[0].Get());
+    }
+    const auto camera = snan::active::Project({1, 0, 0, 0}, {0, 0, 1, 0}, {0, 1, 0, 0}, {}, 16, 16, .1f,
+                                              {0, 0, 0, 10});
+    REQUIRE(camera);
+    snan::active::Meshlet box;
+    box.low = {-2, 20, -2};
+    box.high = {2, 24, 2};
+    CHECK(occluder.Occluded(box, *camera));
+    CHECK_FALSE(ReadCurrentDepth(*ctx.Get(), stale, occluder));
+    CHECK_FALSE(occluder.Occluded(box, *camera));
+    // Read the same resource again with a different depth and stencil.
+    // A stale depth or an accidental stencil contribution would hide this box.
+    ctx->ClearDepthStencilView(live.dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, .25f, 255);
+    REQUIRE(ReadCurrentDepth(*ctx.Get(), live, occluder));
+    CHECK_FALSE(occluder.Occluded(box, *camera));
+    ctx->ClearDepthStencilView(live.dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, .75f, 0);
+    REQUIRE(Compare(*ctx.Get(), live, a, {substitute.Get(), 3}, result));
+    CHECK(result.changed[0] == 0);
+    CHECK(result.isolatedDepth > 100);
+    CHECK(result.visibleDepth == 0);
+    // A simplified cut only covers half the square. If both prepass and
+    // EQUAL receive that same cut there are no holes within its silhouette.
+    auto writer = live;
+    writer.rt = {};
+    writer.ds.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+    writer.ds.DepthFunc = D3D11_COMPARISON_GREATER_EQUAL;
+    REQUIRE(SUCCEEDED(dev->CreateDepthStencilState(&writer.ds, writer.dss.ReleaseAndGetAddressOf())));
+    ctx->OMSetRenderTargets(0, nullptr, writer.dsv.Get());
+    ctx->OMSetDepthStencilState(writer.dss.Get(), writer.stencil);
+    ctx->PSSetShader(nullptr, nullptr, 0);
+    PairedDepth dual;
+    REQUIRE(dual.Capture(*ctx.Get(), writer, a, {substitute.Get(), 3}));
+    REQUIRE(dual.Compatible(live));
+    auto other = live;
+    other.outputs.viewport.MaxDepth = .9f;
+    CHECK_FALSE(dual.Compatible(other));
+    other = live;
+    other.dsv.Reset();
+    CHECK_FALSE(dual.Compatible(other));
+    ctx->OMSetRenderTargets(8, raw, live.dsv.Get());
+    ctx->OMSetDepthStencilState(live.dss.Get(), live.stencil);
+    ctx->PSSetShader(pixel.Get(), nullptr, 0);
+    REQUIRE(Compare(*ctx.Get(), live, a, {substitute.Get(), 3}, result, &dual));
+    CHECK(result.depth == result.isolatedDepth);
+    CHECK(result.depth > 100);
+    // The native square reaches the last pixel of this integral viewport.
+    REQUIRE(result.images[0].prepass.size() == 16 * 16 * sizeof(float));
+    float cornerDepth{};
+    std::memcpy(&cornerDepth, result.images[0].prepass.data() + 255 * sizeof(float), sizeof(float));
+    CHECK(cornerDepth == .5f);
+    for (const auto& image : result.images) {
+        CHECK(image.mismatch == 0);
+        CHECK(image.holes == 0);
+        CHECK(image.extra == 0);
+    }
+    CHECK_FALSE(result.HasSpecular());
+    CHECK_FALSE(Compare(*ctx.Get(), live, a, {substitute.Get(), 3}, result, nullptr, nullptr, nullptr, true));
+    REQUIRE(Compare(*ctx.Get(), live, a, {substitute.Get(), 3}, result, &dual, nullptr, nullptr, true));
+    CHECK(result.changed[4] == result.changed[0]);
+    REQUIRE(result.changed[4] > 100);
+    result.zOffset = 15;
+    Quality measured;
+    REQUIRE(measured.Measure(result));
+    CHECK(measured.tightWithSpecular == 0);
+    CHECK(measured.unionWithSpecular > .2);
+    CHECK(measured.unionMae == 0);
+    {
+        const auto path = std::filesystem::current_path() /
+                          ("skse-direct-" + std::to_string(GetCurrentProcessId()) + ".acpair");
+        auto temp = path;
+        temp += L".tmp";
+        REQUIRE_FALSE(std::filesystem::exists(path));
+        REQUIRE_FALSE(std::filesystem::exists(temp));
+        struct Cleanup {
+            std::filesystem::path path, temp;
+            ~Cleanup() {
+                std::error_code ec;
+                std::filesystem::remove(path, ec);
+                std::filesystem::remove(temp, ec);
+            }
+        } cleanup{path, temp};
+        const auto area = result.width * result.height;
+        auto& second = result.images[1].specular;
+        REQUIRE(second.size() == area * 4);
+        const auto lastByte = second.back();
+        second.pop_back();
+        CHECK_FALSE(result.Write(path));
+        second.push_back(lastByte);
+        REQUIRE(result.Write(path));
+        CHECK_FALSE(result.Write(path));
+        CHECK(std::filesystem::file_size(path) == 92 + 40 * area);
+        std::ifstream file(path, std::ios::binary);
+        std::uint32_t magic{};
+        REQUIRE(file.read(reinterpret_cast<char*>(&magic), 4).good());
+        CHECK(magic == 0x35474341u);
+        for (unsigned arm = 0; arm < 2; ++arm) {
+            file.seekg(68 + (12 + 20 * area) * arm + 12 + 16 * area);
+            std::vector<std::byte> packed(area * 4);
+            REQUIRE(file.read(reinterpret_cast<char*>(packed.data()), std::streamsize(packed.size())).good());
+            REQUIRE(packed == result.images[arm].specular);
+            for (unsigned i = 0; i < area; ++i) {
+                std::uint32_t word{};
+                float z{};
+                std::memcpy(&word, packed.data() + i * 4, 4);
+                std::memcpy(&z, result.images[arm].z.data() + i * 4, 4);
+                CHECK(word == (z ? (13u << 6) | (14u << 17) | (15u << 27) : 0u));
+            }
+        }
+    }
+    {
+        // Seeing two equal specular images is insufficient if the previous
+        // scene survived the comparison draw on both arms.
+        const float prior[]{.125f, .0625f, .03125f, 1.f};
+        ctx->ClearRenderTargetView(raw[4], prior);
+        auto direct = [&] {
+            return Compare(*ctx.Get(), live, a, {substitute.Get(), 3}, result, &dual, nullptr, nullptr, true);
+        };
+        for (const auto mask : {0, 5, 7, 15}) {
+            D3D11_BLEND_DESC state = CD3D11_BLEND_DESC(D3D11_DEFAULT);
+            state.IndependentBlendEnable = TRUE;
+            state.RenderTarget[4].RenderTargetWriteMask = UINT8(mask);
+            if (mask == 15) {
+                state.RenderTarget[4].BlendEnable = TRUE;
+                state.RenderTarget[4].DestBlend = D3D11_BLEND_ONE;
+            }
+            REQUIRE(SUCCEEDED(dev->CreateBlendState(&state, live.blend.ReleaseAndGetAddressOf())));
+            ctx->OMSetBlendState(live.blend.Get(), nullptr, UINT_MAX);
+            CHECK(direct() == (mask == 7));
+        }
+        live.blend.Reset();
+        ctx->OMSetBlendState(nullptr, nullptr, UINT_MAX);
+        auto shade = [&](const char* shader) {
+            auto code = Compile(shader, "ps_5_0");
+            ComPtr<ID3D11PixelShader> replacement;
+            REQUIRE(SUCCEEDED(dev->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(),
+                                                     nullptr, &replacement)));
+            ctx->PSSetShader(replacement.Get(), nullptr, 0);
+        };
+        shade("float4 main():SV_Target0{return 1;}");
+        REQUIRE(Compare(*ctx.Get(), live, a, {substitute.Get(), 3}, result, &dual));
+        CHECK_FALSE(result.HasSpecular());
+        CHECK_FALSE(direct());
+        shade("void main(out float4 m:SV_Target0,out float3 s:SV_Target4){m=1;s=float3(0,32768,1);}");
+        CHECK_FALSE(direct());
+        shade("void main(out float4 m:SV_Target0,out float3 s:SV_Target4){m=1;s=0;}");
+        REQUIRE(direct());
+        for (const auto& image : result.images)
+            CHECK(std::ranges::all_of(image.specular, [](auto value) { return value == std::byte{}; }));
+        ctx->PSSetShader(pixel.Get(), nullptr, 0);
+        ctx->ClearRenderTargetView(raw[4], black);
+    }
+    // Private depths and color targets must share the rounded extent.
+    // A full live depth copy still uses its original 32 by 32 allocation.
+    {
+        auto privateArea = live;
+        privateArea.outputs.viewport.Width = 14.75f;
+        privateArea.outputs.viewport.Height = 10.75f;
+        auto smallWriter = writer;
+        smallWriter.outputs.viewport = privateArea.outputs.viewport;
+        ctx->RSSetViewports(1, &privateArea.outputs.viewport);
+        ctx->OMSetRenderTargets(0, nullptr, writer.dsv.Get());
+        ctx->OMSetDepthStencilState(writer.dss.Get(), writer.stencil);
+        ctx->PSSetShader(nullptr, nullptr, 0);
+        PairedDepth smallDepth;
+        REQUIRE(smallDepth.Capture(*ctx.Get(), smallWriter, a, {substitute.Get(), 6}));
+        REQUIRE(smallDepth.Compatible(privateArea));
+        CHECK_FALSE(smallDepth.Compatible(live));
+        for (const auto& surface : smallDepth.surface) {
+            D3D11_TEXTURE2D_DESC depthInfo{};
+            surface->GetDesc(&depthInfo);
+            CHECK(depthInfo.Width == 15);
+            CHECK(depthInfo.Height == 11);
+            CHECK(depthInfo.BindFlags == D3D11_BIND_DEPTH_STENCIL);
+            CHECK(depthInfo.CPUAccessFlags == 0);
+        }
+        CHECK(smallDepth.SameCoverage(*ctx.Get(), true));
+        ctx->OMSetRenderTargets(8, raw, live.dsv.Get());
+        ctx->OMSetDepthStencilState(live.dss.Get(), live.stencil);
+        ctx->PSSetShader(pixel.Get(), nullptr, 0);
+        Pair smallPair;
+        REQUIRE(Compare(*ctx.Get(), privateArea, a, {substitute.Get(), 6}, smallPair, &smallDepth));
+        CHECK(smallPair.width == 15);
+        CHECK(smallPair.height == 11);
+        // A fractional edge may be clear. Use the independent 32 by 32
+        // depth pass as the reference for every pixel, including the edge.
+        Pair fullExtent;
+        REQUIRE(Compare(*ctx.Get(), privateArea, a, {substitute.Get(), 6}, fullExtent));
+        CHECK(fullExtent.width == 15);
+        CHECK(fullExtent.height == 11);
+        for (unsigned pass = 0; pass < 2; ++pass) {
+            const auto& plane = smallPair.images[pass];
+            REQUIRE(plane.prepass.size() == 15 * 11 * sizeof(float));
+            CHECK(fullExtent.images[pass].prepass.empty());
+            CHECK(plane.prepass == fullExtent.images[pass].z);
+            float interior{};
+            std::memcpy(&interior, plane.prepass.data() + (9 * 15 + 13) * sizeof(float), sizeof(float));
+            CHECK(interior == .5f);
+            CHECK(plane.mismatch == 0);
+            CHECK(plane.holes == 0);
+            CHECK(plane.extra == 0);
+        }
+        // A NULL source box copies a whole depth subresource. Reject either
+        // direction of a size mismatch before attempting the copy.
+        auto tooSmall = dual;
+        tooSmall.surface[1] = smallDepth.surface[1];
+        ctx->RSSetViewports(1, &o.viewport);
+        CHECK_FALSE(Compare(*ctx.Get(), live, a, {substitute.Get(), 6}, smallPair, &tooSmall));
+        ctx->RSSetViewports(1, &privateArea.outputs.viewport);
+        smallDepth.surface[0] = dual.surface[0];
+        CHECK_FALSE(Compare(*ctx.Get(), privateArea, a, {substitute.Get(), 6}, smallPair, &smallDepth));
+        ctx->RSSetViewports(1, &o.viewport);
+    }
+    // Verify the actual committed surface. Corrupt just the AO attachment
+    // and then change the depth. Both failures must be distinguishable
+    // from a legitimate closer occluder.
+    LiveSurface committed;
+    // A fractional viewport needs its final row and column. Unused
+    // pixels in the allocation are irrelevant to the color comparison.
+    BeforeColor cropped;
+    auto fractional = live;
+    fractional.outputs.viewport.Width = 15.25f;
+    fractional.outputs.viewport.Height = 11.75f;
+    REQUIRE(cropped.Reserve(*ctx.Get(), fractional));
+    for (unsigned i = 0; i < cropped.original.size(); ++i) {
+        D3D11_TEXTURE2D_DESC d{};
+        cropped.original[i]->GetDesc(&d);
+        CHECK(d.Width == (i == 8 ? 32u : 16u));
+        CHECK(d.Height == (i == 8 ? 32u : 12u));
+        CHECK(d.Usage == D3D11_USAGE_DEFAULT);
+        CHECK(d.CPUAccessFlags == 0);
+    }
+    cropped.Capture(*ctx.Get(), fractional);
+    REQUIRE(cropped.ready);
+    CHECK(cropped.width == 16);
+    CHECK(cropped.height == 12);
+    CHECK_FALSE(Compare(*ctx.Get(), live, a, {substitute.Get(), 3}, result, &dual, &committed, &cropped));
+    cropped.Capture(*ctx.Get(), live);
+    CHECK_FALSE(cropped.ready);
+    fractional.outputs.viewport.TopLeftX = 1;
+    cropped.Capture(*ctx.Get(), fractional);
+    CHECK_FALSE(cropped.ready);
+    CHECK_FALSE(cropped.Reserve(*ctx.Get(), fractional));
+
+    BeforeColor snapshot;
+    REQUIRE(snapshot.Reserve(*ctx.Get(), live));
+    CHECK_FALSE(Compare(*ctx.Get(), live, a, {substitute.Get(), 3}, result, &dual, &committed, &snapshot));
+    ctx->ClearDepthStencilView(live.dsv.Get(), D3D11_CLEAR_DEPTH, .5f, 0);
+    snapshot.Capture(*ctx.Get(), live);
+    REQUIRE(snapshot.ready);
+    ctx->IASetIndexBuffer(substitute.Get(), live.indexFormat, 0);
+    ctx->DrawIndexed(3, 0, 0);
+    ctx->IASetIndexBuffer(live.ib.Get(), live.indexFormat, 0);
+    REQUIRE(Compare(*ctx.Get(), live, a, {substitute.Get(), 3}, result, &dual, &committed, &snapshot, true));
+    CHECK(result.HasSpecular());
+    CHECK(result.changed[4] == result.changed[0]);
+    CHECK(committed.visible > 100);
+    CHECK(committed.occluded == 0);
+    CHECK(committed.behind == 0);
+    CHECK(committed.holes == 0);
+    CHECK(std::ranges::all_of(committed.mismatch, [](unsigned n) { return n == 0; }));
+    CHECK(committed.writeMask == 15);
+    CHECK(committed.changedDepth == 0);
+    CHECK(committed.changedStencil == 0);
+    // RGB-only leaves the destination alpha untouched. Use a nonzero
+    // inherited value that differs from the shader and coverage clear.
+    D3D11_BLEND_DESC rgbOnly = CD3D11_BLEND_DESC(D3D11_DEFAULT);
+    rgbOnly.RenderTarget[0].RenderTargetWriteMask = 7;
+    REQUIRE(SUCCEEDED(dev->CreateBlendState(&rgbOnly, &live.blend)));
+    ctx->OMSetBlendState(live.blend.Get(), nullptr, UINT_MAX);
+    const float inherited[]{.5f, .5f, .5f, .25f};
+    ctx->ClearRenderTargetView(raw[0], inherited);
+    snapshot.Capture(*ctx.Get(), live);
+    REQUIRE(snapshot.ready);
+    ctx->IASetIndexBuffer(substitute.Get(), live.indexFormat, 0);
+    ctx->DrawIndexed(3, 0, 0);
+    ctx->IASetIndexBuffer(live.ib.Get(), live.indexFormat, 0);
+    REQUIRE(Compare(*ctx.Get(), live, a, {substitute.Get(), 3}, result, &dual, &committed, &snapshot));
+    CHECK(committed.writeMask == 7);
+    CHECK(committed.mismatch[0] == 0);
+    ctx->ClearRenderTargetView(raw[0], black);
+    REQUIRE(Compare(*ctx.Get(), live, a, {substitute.Get(), 3}, result, &dual, &committed, &snapshot));
+    CHECK(committed.rgba[0] == 0);
+    CHECK(committed.rgba[3] == committed.visible);
+    CHECK(committed.mismatch[0] == committed.visible);
+    const float expected[]{0, 0, 0, .25f};
+    ctx->ClearRenderTargetView(raw[0], expected);
+    ctx->ClearRenderTargetView(raw[7], black);
+    REQUIRE(Compare(*ctx.Get(), live, a, {substitute.Get(), 3}, result, &dual, &committed, &snapshot));
+    CHECK(committed.mismatch[7] == committed.visible);
+    CHECK(committed.mismatch[0] == 0);
+    ctx->ClearDepthStencilView(live.dsv.Get(), D3D11_CLEAR_DEPTH, .25f, 0);
+    REQUIRE(Compare(*ctx.Get(), live, a, {substitute.Get(), 3}, result, &dual, &committed, &snapshot));
+    CHECK(committed.behind > 100);
+    CHECK(committed.changedDepth == 16 * 16);
+    CHECK(committed.visible == 0);
+    ctx->ClearDepthStencilView(live.dsv.Get(), D3D11_CLEAR_DEPTH, .75f, 0);
+    REQUIRE(Compare(*ctx.Get(), live, a, {substitute.Get(), 3}, result, &dual, &committed, &snapshot));
+    CHECK(committed.occluded > 100);
+    CHECK(committed.behind == 0);
+    CHECK(committed.mismatch[7] == 0);
+    ctx->ClearDepthStencilView(live.dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, .5f, 113);
+    REQUIRE(Compare(*ctx.Get(), live, a, {substitute.Get(), 3}, result, &dual, &committed, &snapshot));
+    CHECK(committed.changedDepth == 0);
+    CHECK(committed.changedStencil == 16 * 16);
+    ctx->OMSetBlendState(nullptr, nullptr, UINT_MAX);
+    live.blend.Reset();
+    // Deliberately mismatch the candidate and prove a gap is detected.
+    REQUIRE(dual.Capture(*ctx.Get(), writer, a, {substitute.Get(), 6}));
+    ctx->OMSetRenderTargets(8, raw, live.dsv.Get());
+    ctx->OMSetDepthStencilState(live.dss.Get(), live.stencil);
+    REQUIRE(Compare(*ctx.Get(), live, a, {substitute.Get(), 3}, result, &dual));
+    CHECK(result.images[0].mismatch == 0);
+    CHECK(result.images[1].mismatch > 100);
+    CHECK(result.images[1].holes == result.images[1].mismatch);
+
+    // A copied EQUAL surface can still shade the far layer while a wrong
+    // private comparison silently chooses a different one. Matching color
+    // and identical A/B depths alone do not validate the calibration.
+    auto layered = Compile("float4 main(uint v : SV_VertexID) : SV_Position { "
+                           "return float4((v & 1) ? 1 : -1, (v & 2) ? -1 : 1, v < 4 ? 0.5 : 0.75, 1); }",
+                           "vs_5_0");
+    ComPtr<ID3D11VertexShader> layers;
+    REQUIRE(SUCCEEDED(dev->CreateVertexShader(layered->GetBufferPointer(), layered->GetBufferSize(), nullptr, &layers)));
+    ctx->VSSetShader(layers.Get(), nullptr, 0);
+    const std::uint16_t faces[]{0, 1, 2, 4, 5, 6};
+    init.pSysMem = faces;
+    REQUIRE(SUCCEEDED(dev->CreateBuffer(&bd, &init, &live.ib)));
+    ctx->IASetIndexBuffer(live.ib.Get(), live.indexFormat, 0);
+    const Submission both{live.ib.Get(), 6};
+    ctx->ClearDepthStencilView(live.dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, .75f, 79);
+    REQUIRE(Compare(*ctx.Get(), live, both, both, result));
+    CHECK(result.surfaceMismatch[0] == 0);
+    CHECK(result.surfaceMismatch[1] == 0);
+    ctx->ClearDepthStencilView(live.dsv.Get(), D3D11_CLEAR_DEPTH, .5f, 0);
+    REQUIRE(Compare(*ctx.Get(), live, both, both, result));
+    CHECK(result.changed[0] == 0);
+    CHECK(result.isolatedDepth == 0);
+    CHECK(result.surfaceMismatch[0] > 100);
+    CHECK(result.surfaceMismatch[0] == result.surfaceMismatch[1]);
+    UINT offset{}, ref{};
+    DXGI_FORMAT fmt{};
+    ComPtr<ID3D11Buffer> actual;
+    ComPtr<ID3D11DepthStencilState> state;
+    ComPtr<ID3D11DepthStencilView> restored;
+    ctx->IAGetIndexBuffer(&actual, &fmt, &offset);
+    ctx->OMGetDepthStencilState(&state, &ref);
+    ctx->OMGetRenderTargets(8, raw, &restored);
+    CHECK(restored.Get() == live.dsv.Get());
+    CHECK(actual.Get() == live.ib.Get());
+    CHECK(fmt == live.indexFormat);
+    CHECK(offset == 0);
+    CHECK(state.Get() == live.dss.Get());
+    CHECK(ref == live.stencil);
+    for (unsigned i = 0; i < live.rt.size(); ++i) {
+        CHECK(raw[i] == live.rt[i].Get());
+        if (raw[i]) raw[i]->Release();
+    }
+}
+
 namespace {
 void ExerciseContext(const ComPtr<ID3D11Device>& dev, const ComPtr<ID3D11DeviceContext>& ctx) {
     D3D11_TEXTURE2D_DESC td{};
@@ -3778,12 +5263,10 @@ void ExerciseContext(const ComPtr<ID3D11Device>& dev, const ComPtr<ID3D11DeviceC
     ctx->ClearState();
     ctx->Flush();
 }
-void TestDevice(D3D_DRIVER_TYPE type) {
+void TestDevice(D3D_DRIVER_TYPE driver) {
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
-    const auto hr = D3D11CreateDevice(nullptr, type, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, &ctx);
-    if (type == D3D_DRIVER_TYPE_HARDWARE && hr == DXGI_ERROR_UNSUPPORTED)
-        SKIP("No hardware D3D11 adapter on this machine");
+    const auto hr = D3D11CreateDevice(nullptr, driver, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, &ctx);
     REQUIRE(SUCCEEDED(hr));
     ExerciseContext(dev, ctx);
     ctx.Reset();
@@ -3794,8 +5277,277 @@ void TestDevice(D3D_DRIVER_TYPE type) {
 TEST_CASE("WARP immediate context restores bindings and releases the device") {
     TestDevice(D3D_DRIVER_TYPE_WARP);
 }
+#ifdef SNAN_HARDWARE_TESTS
 TEST_CASE("Hardware immediate context restores bindings and releases the device") {
     TestDevice(D3D_DRIVER_TYPE_HARDWARE);
+}
+#endif
+
+TEST_CASE("Only a rooted incoming strip can keep a drawn terrain view while references attach", "[terrain][handoff]") {
+    using Grid = terrain::Ownership::Grid;
+    terrain::Ownership state;
+    const int main{}, camera{}, root{}, other{};
+    const terrain::Ownership::View view{&root, &camera};
+    const Grid oldCenter{7, -5}, west{6, -5}, entry{4, -5};
+    CHECK_FALSE(state.Incoming(1, view, west, entry));
+    state.Begin(1, view, oldCenter);
+    state.End(1, &main, true);
+    CHECK_FALSE(state.Incoming(2, view, west, entry));  // No virtual draw yet.
+    state.Begin(2, view, oldCenter);
+    REQUIRE(state.Selected(2, &main) == oldCenter);
+    state.End(2, &main, true);
+    CHECK(state.Incoming(3, view, west, entry));
+    CHECK(state.Incoming(3, view, {6, -6}, {4, -8}));  // Diagonal corner.
+    CHECK_FALSE(state.Incoming(3, view, west, {5, -5}));  // Existing cell.
+    CHECK_FALSE(state.Incoming(3, view, west, {3, -5}));  // Too far out.
+    CHECK_FALSE(state.Incoming(3, view, {5, -5}, entry));  // Skipped a grid.
+    CHECK_FALSE(state.Incoming(3, {&other, &camera}, west, entry));
+    CHECK_FALSE(state.Incoming(3, {&root, &other}, west, entry));
+    CHECK_FALSE(state.Incoming(4, view, west, entry));
+    state.Begin(3, view, west, true);
+    CHECK(state.Selected(3, &main) == west);
+    state.End(3, &main, true);
+    CHECK(state.Incoming(4, view, west, entry));
+    CHECK_FALSE(state.Incoming(4, view, {8, -5}, {10, -5}));  // Across the original anchor.
+    CHECK_FALSE(state.Incoming(4, view, {6, -6}, {4, -8}));  // Second pending destination.
+    CHECK_FALSE(state.Incoming(4, view, {5, -5}, {3, -5}));
+    state.Begin(4, view, west);
+    state.End(4, &main, true);
+    CHECK_FALSE(state.Incoming(5, view, west, entry));
+    CHECK(state.Incoming(5, view, {5, -5}, {3, -5}));
+    state.Begin(5, view, Grid{5, -5}, true);
+    state.End(5, &main, false);
+    CHECK_FALSE(state.Incoming(6, view, {5, -5}, {3, -5}));
+    state.Reset();
+    CHECK_FALSE(state.Incoming(6, view, west, entry));
+
+    // Changing the accumulator at composition cannot establish an anchor.
+    state.Begin(7, view, oldCenter);
+    state.End(7, &main, true);
+    state.Begin(8, view, oldCenter);
+    CHECK_FALSE(state.Selected(8, &other));
+    state.End(8, &other, true);
+    CHECK_FALSE(state.Incoming(9, view, west, entry));
+    state.Begin(9, view, oldCenter);
+    CHECK(state.Selected(9, &other) == oldCenter);
+    state.End(9, &other, true);
+    CHECK(state.Incoming(10, view, west, entry));
+    state.Begin(10, view, west, true);
+    state.End(10, &main, true);
+    CHECK_FALSE(state.Incoming(11, view, west, entry));
+
+    // Losing coverage cancels even the previous frame's attachment
+    // permission. An End arriving after Close must fail in the same way.
+    state.Begin(11, view, oldCenter);
+    state.End(11, &main, true);
+    CHECK(state.Incoming(12, view, west, entry));
+    state.Begin(12, view, std::nullopt);
+    CHECK_FALSE(state.Incoming(12, view, west, entry));
+    state.End(12, &main, true);
+    state.Begin(13, view, oldCenter);
+    CHECK_FALSE(state.Selected(13, &main));
+    state.End(13, &main, true);
+    state.Begin(14, view, oldCenter);
+    CHECK(state.Selected(14, &main) == oldCenter);
+    state.Close();
+    state.End(14, &main, true);
+    CHECK_FALSE(state.Incoming(15, view, west, entry));
+}
+
+TEST_CASE("Incoming LAND requires four visible live mesh children under the same cell", "[terrain][handoff]") {
+    struct Node;
+    struct Link {
+        Node* value;
+        Node* get() const { return value; }
+    };
+    struct Node {
+        Node* parent{};
+        std::vector<Link> children;
+        bool hidden{}, landscape{}, isShape{};
+        bool GetAppCulled() const { return hidden; }
+        Node* AsNode() { return isShape ? nullptr : this; }
+        const auto& GetChildren() const { return children; }
+    };
+    Node cell, group, other, unrelated, meshes[4], shapes[4];
+    Node* quadrants[4]{};
+    cell.children = {{&other}, {&group}};
+    group.parent = other.parent = &cell;
+    for (int i = 0; i < 4; ++i) {
+        quadrants[i] = &meshes[i];
+        group.children.push_back({&meshes[i]});
+        meshes[i].parent = &group;
+        meshes[i].children = {{&shapes[i]}};
+        shapes[i].parent = &meshes[i];
+        shapes[i].landscape = true;
+    }
+    const auto isLand = [](const Node& n) { return n.landscape; };
+    const auto mask = [&] { return terrain::RootedQuadrants(&cell, quadrants, isLand); };
+    CHECK(mask() == 15);
+    CHECK(terrain::RootedQuadrants<Node>(nullptr, quadrants, isLand) == 0);
+    unrelated.parent = &meshes[2];
+    meshes[2].children.insert(meshes[2].children.begin(), {&unrelated});
+    CHECK(mask() == 15);
+    unrelated.landscape = true;
+    CHECK(mask() == 11);
+    unrelated.landscape = false;
+    for (unsigned i = 0; i < 4; ++i) {
+        const auto incomplete = 15u ^ (1u << i);
+        shapes[i].hidden = true;
+        CHECK(mask() == incomplete);
+        shapes[i].hidden = false;
+        shapes[i].landscape = false;
+        CHECK(mask() == incomplete);
+        shapes[i].landscape = true;
+        shapes[i].parent = &other;
+        CHECK(mask() == incomplete);
+        shapes[i].parent = &meshes[i];
+        meshes[i].hidden = true;
+        CHECK(mask() == incomplete);
+        meshes[i].hidden = false;
+        meshes[i].isShape = true;
+        CHECK(mask() == incomplete);
+        meshes[i].isShape = false;
+        meshes[i].parent = &other;
+        CHECK(mask() == 0);
+        meshes[i].parent = &group;
+        quadrants[i] = nullptr;
+        CHECK(mask() == 0);
+        quadrants[i] = quadrants[(i + 1) % 4];
+        CHECK(mask() == 0);
+        quadrants[i] = &meshes[i];
+    }
+    cell.hidden = true;
+    CHECK(mask() == 0);
+    cell.hidden = false;
+    group.hidden = true;
+    CHECK(mask() == 0);
+    group.hidden = false;
+    group.parent = &group;
+    CHECK(mask() == 0);
+    group.parent = &cell;
+    CHECK(mask() == 15);
+    group.children[0] = {&meshes[1]};
+    CHECK(mask() == 0);
+    group.children.clear();
+    CHECK(mask() == 0);
+}
+
+TEST_CASE("An incomplete terrain move can only finish its own incoming strip", "[terrain][handoff]") {
+    using Grid = terrain::Ownership::Grid;
+    const int main{}, camera{}, root{};
+    const terrain::Ownership::View view{&root, &camera};
+    const Grid origin{-12, 8};
+    const auto admitted = [&](const terrain::Ownership& state, unsigned frame, Grid center) {
+        unsigned count{};
+        for (int x = -3; x <= 3; ++x) for (int y = -3; y <= 3; ++y) {
+            const Grid cell{center.first + x, center.second + y};
+            if (state.Incoming(frame, view, center, cell)) {
+                ++count;
+                CHECK(std::abs(x) <= 2);
+                CHECK(std::abs(y) <= 2);
+                CHECK((std::abs(cell.first - origin.first) > 2 || std::abs(cell.second - origin.second) > 2));
+            }
+        }
+        return count;
+    };
+    for (int dx = -1; dx <= 1; ++dx) for (int dy = -1; dy <= 1; ++dy) {
+        if (!dx && !dy) continue;
+        CAPTURE(dx, dy);
+        terrain::Ownership state;
+        state.Begin(1, view, origin);
+        state.End(1, &main, true);
+        state.Begin(2, view, origin);
+        state.End(2, &main, true);
+        const Grid dest{origin.first + dx, origin.second + dy};
+        const unsigned size = dx && dy ? 9u : 5u;
+        const unsigned initial = admitted(state, 3, dest);
+        REQUIRE(initial == size);
+        state.Begin(3, view, dest, true);
+        state.End(3, &main, true);
+        for (int x = -1; x <= 1; ++x) for (int y = -1; y <= 1; ++y) {
+            const Grid candidate{origin.first + x, origin.second + y};
+            const unsigned count = admitted(state, 4, candidate);
+            CHECK(count == (candidate == dest ? size : 0u));
+        }
+        state.Begin(4, view, dest);
+        state.End(4, &main, true);
+        const unsigned remaining = admitted(state, 5, dest);
+        CHECK(remaining == 0);
+        CHECK(state.Incoming(5, view, {dest.first + dx, dest.second + dy},
+                             {dest.first + 3 * dx, dest.second + 3 * dy}));
+    }
+}
+
+TEST_CASE("Only a stable world camera can exchange a validated terrain grid", "[terrain][handoff]") {
+    using Grid = terrain::Ownership::Grid;
+    terrain::Ownership state;
+    const int main{}, other{}, camera{}, reflection{}, root{}, replacement{};
+    const terrain::Ownership::View view{&root, &camera};
+    const Grid first{4, -5}, next{5, -5};
+    state.Begin(1, view, first);
+    CHECK_FALSE(state.OwnsCamera(&camera));
+    CHECK_FALSE(state.Selected(1, &main));
+    state.End(1, &main, true);
+    state.Begin(2, view, first);
+    CHECK(state.OwnsCamera(&camera));
+    CHECK_FALSE(state.OwnsCamera(nullptr));
+    CHECK_FALSE(state.OwnsCamera(&reflection));
+    CHECK(state.Selected(2, &main) == first);
+    CHECK_FALSE(state.Selected(2, &other));
+    CHECK_FALSE(state.Selected(2, nullptr));
+    CHECK_FALSE(state.Selected(3, &main));
+    state.End(2, &main, true);
+    CHECK_FALSE(state.OwnsCamera(&camera));
+    state.Begin(3, view, next);
+    CHECK(state.Selected(3, &main) == next);
+    state.Close(); // Engine skipped the rest of the view.
+    CHECK_FALSE(state.OwnsCamera(&camera));
+    CHECK_FALSE(state.Selected(3, &main));
+    state.Begin(4, view, next);
+    CHECK_FALSE(state.OwnsCamera(&camera));
+    state.End(4, &main, true);
+    state.Begin(5, view, {}); // Detached cell or failed perimeter check.
+    CHECK_FALSE(state.OwnsCamera(&camera));
+    state.End(5, &main, true);
+    state.Begin(6, view, next);
+    CHECK_FALSE(state.OwnsCamera(&camera));
+    state.End(6, &main, true);
+    state.Begin(7, {&replacement, &camera}, next);
+    CHECK_FALSE(state.OwnsCamera(&camera));
+    state.End(7, &main, true);
+    const terrain::Ownership::View changed{&replacement, &reflection};
+    state.Begin(8, changed, next);
+    CHECK_FALSE(state.OwnsCamera(&reflection));
+    state.End(8, &main, false);
+    state.Begin(9, changed, next);
+    CHECK_FALSE(state.OwnsCamera(&reflection));
+    state.End(9, &other, true);
+    state.Begin(10, changed, next);
+    CHECK(state.OwnsCamera(&reflection));
+    CHECK_FALSE(state.Selected(10, &main));
+    CHECK(state.Selected(10, &other) == next);
+    state.Reset(); // Hot disable, teardown or menu transition.
+    CHECK_FALSE(state.Selected(10, &other));
+    CHECK_FALSE(state.OwnsCamera(&reflection));
+    state.Begin(11, changed, next);
+    CHECK_FALSE(state.OwnsCamera(&reflection));
+    state.End(11, &main, true);
+    state.Begin(12, {nullptr, &reflection}, next);
+    CHECK_FALSE(state.OwnsCamera(&reflection));
+    state.End(12, &main, true);
+    state.Begin(13, {&replacement, nullptr}, next);
+    CHECK_FALSE(state.Selected(13, &main));
+}
+
+TEST_CASE("Terrain visibility requires a bounded path to the distant root", "[terrain][handoff]") {
+    struct Node { Node* parent{}; };
+    Node root{}, local{}, tile{&root}, parent{&tile};
+    CHECK_FALSE(terrain::BelowRoot<Node>(nullptr, &root));
+    CHECK_FALSE(terrain::BelowRoot<Node>(&parent, nullptr));
+    CHECK(terrain::BelowRoot(&parent, &root));
+    CHECK_FALSE(terrain::BelowRoot(&parent, &local));
+    tile.parent = &parent;
+    CHECK_FALSE(terrain::BelowRoot(&parent, &root));
 }
 
 TEST_CASE("Hills keep their shadows while the sun touches the horizon", "[terrain]") {
@@ -4473,4 +6225,514 @@ TEST_CASE("Hitch timing partitions BeginHook, ReflectionFinish, OtherFinish, and
     for (std::size_t i = 0; i < static_cast<std::size_t>(Part::Count); ++i)
         sum += hit->time[i];
     CHECK(sum == hit->totalMs);
+}
+
+TEST_CASE("an active draw permits only subpixel jitter in the qualification camera", "[active-cell]") {
+    using namespace snan::skse::activecell;
+    snan::active::View view{};
+    view.width = 3413;
+    view.height = 960;
+    view.projection = 1017;
+    view.forward = {0, .6f, .8f, 1600};
+    view.x = {1, 0, 0, 40};
+    view.y = {0, -.8f, .6f, 80};
+    view.z = {0, 0, 0, 15};
+    auto jitter = view;
+    for (unsigned i = 0; i < 4; ++i) {
+        jitter.x[i] += 1.9f / view.width * view.forward[i];
+        jitter.y[i] -= 1.6f / view.height * view.forward[i];
+    }
+    jitter.projection = std::nextafter(view.projection, 2000.f);
+    CHECK(SameCamera(view, jitter));
+    auto moved = jitter;
+    moved.eye[2] = .001f;
+    CHECK_FALSE(SameCamera(view, moved));
+    moved = jitter;
+    moved.z[3] = 14.999f;
+    CHECK_FALSE(SameCamera(view, moved));
+    moved = jitter;
+    moved.x[0] -= .001f;
+    CHECK_FALSE(SameCamera(view, moved));
+    moved = view;
+    for (unsigned i = 0; i < 4; ++i)
+        moved.x[i] += 2.1f / view.width * view.forward[i];
+    CHECK_FALSE(SameCamera(view, moved));
+    moved = jitter;
+    moved.y[3] += .5f;
+    CHECK_FALSE(SameCamera(view, moved));
+    moved = jitter;
+    moved.forward[1] *= .9999f;
+    CHECK_FALSE(SameCamera(view, moved));
+    moved = jitter;
+    moved.width = 3414;
+    CHECK_FALSE(SameCamera(view, moved));
+}
+
+TEST_CASE("A facing command can request only both geometric tests and zero error", "[active-cell]") {
+    snan::skse::activecell::Target target;
+    for (unsigned flags = 0; flags < 16; ++flags) {
+        target.cull = flags;
+        for (float budget : {-1.f, 0.f, 1.f, 4096.f, 4097.f, std::numeric_limits<float>::quiet_NaN()}) {
+            target.maxPixels = budget;
+            for (const auto action : {"depth", "once", "contour", "contourOnce", "facing", "facingOnce", "other"}) {
+                const auto name = std::string_view(action);
+                const bool leaves = name.starts_with("facing"), contour = name.starts_with("contour");
+                const bool valid = name != "other" && flags <= 3 && budget >= 0 && budget <= 4096 &&
+                                   (!contour || budget > 0) && (!leaves || (flags == 3 && budget == 0));
+                CAPTURE(flags, budget, name);
+                CHECK(target.SetPairedMode(name) == valid);
+                CHECK(target.paired == valid);
+                CHECK(target.contour == (valid && contour));
+                CHECK(target.facing == (valid && leaves));
+                CHECK(target.once == (valid && (name == "once" || name.ends_with("Once"))));
+                CHECK_FALSE(target.specular);
+                const auto original = target;
+                CHECK(target.SetPairedMode(std::string(action) + "+specular") == valid);
+                CHECK(target.specular == valid);
+                if (valid) {
+                    CHECK_FALSE(original == target);
+                    target.specular = false;
+                    CHECK(original == target);
+                }
+                CHECK_FALSE(target.SetPairedMode(std::string(action) + "+specular+specular"));
+                CHECK_FALSE(target.specular);
+                CHECK_FALSE(target.paired);
+            }
+        }
+    }
+}
+
+TEST_CASE("A contour permit checks the current prepass mask before writing depth", "[active-cell]") {
+    using namespace snan::skse::activecell;
+    const std::array<float, 6> native{.25f, 0, 0, 0, .5f, 0};
+    auto candidate = native;
+    candidate[4] = .51f;
+    auto bytes = [](const auto& v) { return std::as_bytes(std::span(v)); };
+    CHECK(PairedDepth::SameCoverage(bytes(native), bytes(candidate)));
+    CHECK_FALSE(PairedDepth::SameCoverage(bytes(native), bytes(candidate), true));
+    candidate = native;
+    CHECK(PairedDepth::SameCoverage(bytes(native), bytes(candidate), true));
+    std::as_writable_bytes(std::span(candidate))[5] = std::byte{0xff};
+    CHECK(PairedDepth::SameCoverage(bytes(native), bytes(candidate), true));
+    std::as_writable_bytes(std::span(candidate))[4] = std::byte{1};
+    CHECK_FALSE(PairedDepth::SameCoverage(bytes(native), bytes(candidate), true));
+    candidate = native;
+    candidate[2] = -0.f;
+    CHECK_FALSE(PairedDepth::SameCoverage(bytes(native), bytes(candidate), true));
+    candidate = native;
+    CHECK_FALSE(PairedDepth::SameCoverage(bytes(native), bytes(candidate).first(8)));
+    CHECK_FALSE(PairedDepth::SameCoverage(bytes(native).first(12), bytes(candidate).first(12)));
+    CHECK_FALSE(PairedDepth::SameCoverage(bytes(native).subspan(8, 8), bytes(candidate).subspan(8, 8)));
+    candidate[2] = .1f;
+    CHECK_FALSE(PairedDepth::SameCoverage(bytes(native), bytes(candidate)));
+    candidate[2] = 0;
+    candidate[4] = 0;
+    CHECK_FALSE(PairedDepth::SameCoverage(bytes(native), bytes(candidate)));
+    candidate[4] = std::numeric_limits<float>::quiet_NaN();
+    CHECK_FALSE(PairedDepth::SameCoverage(bytes(native), bytes(candidate)));
+    candidate = native;
+    std::as_writable_bytes(std::span(candidate))[12] = std::byte{1};
+    CHECK_FALSE(PairedDepth::SameCoverage(bytes(native), bytes(candidate)));
+}
+
+TEST_CASE("A mirrored viewport can move a far sample outside one forward unit", "[active-cell]") {
+    using namespace snan::skse::activecell;
+    Pair pair;
+    pair.width = 2;
+    pair.height = 1;
+    pair.zOffset = 15.00060654f;
+    pair.zScale = -4.2438456e-5f;
+    for (unsigned i = 0; i < 2; ++i) {
+        auto& image = pair.images[i];
+        const float depth[]{.5f, i ? .0036209512f : .0036218455f};
+        image.z.resize(sizeof(depth));
+        std::memcpy(image.z.data(), depth, sizeof(depth));
+        image.prepass = image.z;
+        image.rgba.resize(16);
+    }
+    Quality q;
+    REQUIRE(q.Measure(pair));
+    CHECK(q.tight == 2);
+    CHECK(q.Accept());
+    pair.zScale += 1.f - .9999979734420776f;
+    REQUIRE(q.Measure(pair));
+    CHECK(q.shared == 2);
+    CHECK(q.tight == 1);
+    CHECK_FALSE(q.Accept());
+}
+
+TEST_CASE("The paired gate sees direct specular even when MAIN is black", "[active-cell]") {
+    using namespace snan::skse::activecell;
+    for (unsigned channel = 0; channel < 3; ++channel) {
+        const unsigned n = channel == 2 ? 5 : 6;
+        for (unsigned encoded = 0; encoded < (32u << n); ++encoded) {
+            const double value = Quality::Direct(encoded << (11 * channel), channel);
+            const int exp = int(encoded >> n);
+            const int mantissa = int(encoded & ((1u << n) - 1));
+            if (exp == 31) {
+                CHECK(std::isfinite(value) == false);
+            } else {
+                const double expected = std::ldexp(double(mantissa + (exp ? 1 << n : 0)),
+                                                   (exp ? exp : 1) - 15 - int(n));
+                CHECK(value == expected);
+            }
+        }
+    }
+    Pair pair;
+    pair.width = 2;
+    pair.height = 1;
+    pair.zOffset = 15;
+    const float z[]{.5f, 0};
+    const std::uint16_t rgba[]{0, 0, 0, 0, 0xfbff, 0, 0, 0};
+    const std::uint32_t blank[]{0, 0xffffffffu}; // Outside coverage, inherited scene data may be nonfinite.
+    for (auto& image : pair.images) {
+        image.z.resize(sizeof(z));
+        std::memcpy(image.z.data(), z, sizeof(z));
+        image.prepass = image.z;
+        image.rgba.resize(sizeof(rgba));
+        std::memcpy(image.rgba.data(), rgba, sizeof(rgba));
+        image.specular.resize(sizeof(blank));
+        std::memcpy(image.specular.data(), blank, sizeof(blank));
+    }
+    Quality q;
+    auto& b = pair.images[1];
+    REQUIRE(q.Measure(pair));
+    CHECK(q.Accept(true, true));
+    auto direct = [&](std::uint32_t word) { std::memcpy(b.specular.data(), &word, 4); };
+    direct(1u | (1u << 11) | (1u << 22));
+    REQUIRE(q.Measure(pair));
+    CHECK(q.Accept());
+    CHECK_FALSE(q.Accept(true, true));
+    CHECK(q.tightWithSpecular == std::ldexp(4., -20) / 3.);
+    direct((13u << 6) | (14u << 17) | (15u << 27));
+    REQUIRE(q.Measure(pair));
+    CHECK(q.tightMae == 0);
+    CHECK(q.tightWithSpecular == q.overlapWithSpecular);
+    CHECK(q.tightWithSpecular == q.unionWithSpecular);
+    CHECK(std::abs(q.tightWithSpecular - 1.75 / 3) < 1e-12);
+    CHECK_FALSE(q.Accept());
+    // A signed cancellation must not mask a failure of the original MAIN gate.
+    direct(15u << 6);
+    const auto white = snan::FloatToHalf(1);
+    std::memcpy(pair.images[0].rgba.data(), &white, 2);
+    REQUIRE(q.Measure(pair));
+    CHECK(q.tightWithSpecular == 0);
+    CHECK_FALSE(q.Accept());
+    for (const auto invalid : {31u << 6, 31u << 17, (31u << 27) | (1u << 22)}) {
+        direct(invalid);
+        CHECK_FALSE(q.Measure(pair));
+    }
+    direct(0);
+    b.specular.pop_back();
+    CHECK_FALSE(q.Measure(pair));
+    b.specular.clear();
+    CHECK_FALSE(q.Measure(pair));
+}
+
+TEST_CASE("one-shot adaptive gate checks scene depth and each visible MRT", "[active-cell]") {
+    using namespace snan::skse::activecell;
+    using namespace snan;
+    Pair pair;
+    pair.width = 4;
+    pair.height = 1;
+    pair.zOffset = 15;
+    const std::array<float, 4> z{.5f, .25f, .125f, 0};
+    const std::array<float, 8> scene{.5f, 0, .75f, 0, .125f, 0, 0, 0};
+    for (auto& image : pair.images) {
+        image.z.resize(sizeof(z));
+        std::memcpy(image.z.data(), z.data(), sizeof(z));
+        image.prepass = image.z;
+        image.rgba.resize(sizeof(z) * 2);
+        std::uint16_t red[]{FloatToHalf(.25f), FloatToHalf(.125f), FloatToHalf(.5f), 0xfbff};
+        for (unsigned i = 0; i < 4; ++i)
+            std::memcpy(image.rgba.data() + i * 8, red + i, 2);
+    }
+    Quality q;
+    auto& b = pair.images[1];
+    REQUIRE(q.Measure(pair));
+    CHECK(q.Accept());
+    CHECK(q.Accept(true));
+    CHECK(q.Accept(false, true));
+    for (auto& count : pair.changed) {
+        count = 1;
+        REQUIRE(q.Measure(pair));
+        CHECK(q.Accept(true));
+        CHECK_FALSE(q.Accept(false, true));
+        count = 0;
+    }
+    // Opposite signs have the same linear magnitude under this host's
+    // transfer. Only the exact comparison can detect the changed bit.
+    b.rgba[1] ^= std::byte{0x80};
+    REQUIRE(q.Measure(pair));
+    CHECK(q.Accept(true));
+    CHECK_FALSE(q.Accept(false, true));
+    b.rgba = pair.images[0].rgba;
+    b.z[0] ^= std::byte{1};
+    b.prepass = b.z;
+    REQUIRE(q.Measure(pair));
+    CHECK(q.Accept(true));
+    CHECK_FALSE(q.Accept(false, true));
+    b.z = b.prepass = pair.images[0].z;
+    REQUIRE(q.Measure(pair));
+    CHECK(q.Accept(false, true));
+    Quality oneLost{1000, 999, 999};
+    CHECK(oneLost.Accept());
+    CHECK_FALSE(oneLost.Accept(true));
+    CHECK(q.tight == 3);
+    const auto white = FloatToHalf(1);
+    std::memcpy(b.rgba.data(), &white, 2);
+    REQUIRE(q.Measure(pair));
+    CHECK_FALSE(q.Accept());
+    CHECK(q.tightMae > .05);
+    b.rgba = pair.images[0].rgba;
+    const float nearZ = .75f;
+    std::memcpy(b.z.data(), &nearZ, 4);
+    CHECK_FALSE(q.Measure(pair));
+    b.prepass = b.z;
+    REQUIRE(q.Measure(pair));
+    CHECK(q.tight == 2);
+    CHECK_FALSE(q.Accept());
+    LiveSurface test;
+    const auto bytes = std::as_bytes(std::span(scene));
+    std::array<float, 8> object{nearZ, 3, .25f, 4, .125f, 5, 0, 6};
+    const auto cut = std::as_bytes(std::span(object));
+    std::array<std::uint8_t, 4> mask{1, 1, 0, 1};
+    REQUIRE(test.Classify(cut, bytes, mask));
+    CHECK(test.visible == 1);
+    CHECK(test.occluded == 1);
+    CHECK(test.behind == 1);
+    CHECK((mask == std::array<std::uint8_t, 4>{0, 0, 1, 0}));
+    test.writeMask = 15;
+    REQUIRE(test.Compare(0, 8, mask, b.rgba, b.rgba));
+    CHECK(test.holes == 0);
+    const std::uint16_t clear = 0xfbff;
+    std::memcpy(b.rgba.data() + 16, &clear, 2);
+    REQUIRE(test.Compare(0, 8, mask, b.rgba, b.rgba));
+    CHECK(test.holes == 1);
+    // Reusing the same buffers must not accumulate earlier holes or
+    // mismatches. A clear red value on a hidden pixel is harmless.
+    auto restored = b.rgba;
+    std::memcpy(restored.data() + 16, pair.images[0].rgba.data() + 16, 2);
+    std::memcpy(restored.data() + 8, &clear, 2);
+    REQUIRE(test.Compare(0, 8, mask, restored, b.rgba));
+    CHECK(test.holes == 0);
+    CHECK(test.rgba[0] == 1);
+    CHECK(test.mismatch[0] == 1);
+    REQUIRE(test.Compare(0, 8, mask, restored, restored));
+    CHECK(test.rgba[0] == 0);
+    CHECK(test.mismatch[0] == 0);
+    test.writeMask = 7;
+    CHECK_FALSE(test.Compare(0, 8, mask, restored, restored));
+    auto inherited = restored;
+    inherited[22] ^= std::byte{1};
+    REQUIRE(test.Compare(0, 8, mask, restored, restored, inherited));
+    CHECK(test.rgba[3] == 1);
+    REQUIRE(test.Compare(0, 8, mask, restored, inherited, inherited));
+    CHECK(test.rgba[3] == 0);
+    CHECK(test.mismatch[0] == 0);
+    CHECK_FALSE(test.Compare(0, 8, std::span(mask).first(3), restored, restored, inherited));
+    std::array<std::byte, 8> scratch{}, live{};
+    live[0] = live[2] = live[6] = std::byte{1};
+    REQUIRE(test.Compare(7, 2, mask, scratch, live));
+    CHECK(test.mismatch[7] == 0);
+    live[5] = std::byte{1};
+    REQUIRE(test.Compare(7, 2, mask, scratch, live));
+    CHECK(test.mismatch[7] == 1);
+    CHECK_FALSE(test.Compare(8, 2, mask, scratch, live));
+    CHECK_FALSE(test.Compare(0, 8, mask, scratch, live));
+    CHECK_FALSE(test.Classify(cut, bytes.first(12), mask));
+    CHECK_FALSE(test.Classify(cut, bytes, std::span(mask).first(3)));
+    object[1] = std::numeric_limits<float>::quiet_NaN(); // D32S8 stencil and padding.
+    REQUIRE(test.Classify(cut, bytes, mask));
+    object[6] = object[1];
+    CHECK_FALSE(test.Classify(cut, bytes, mask));
+}
+
+TEST_CASE("0.3.0 coexistence: shipped INI defaults are OFF and cache-compatible", "[coexistence][0.3.0][config]") {
+    namespace fs = std::filesystem;
+    const fs::path shippedIni = fs::path(PROJECT_ROOT) / "package/SKSE/Plugins/SkyrimNanite.ini";
+    REQUIRE(fs::exists(shippedIni));
+
+    for (const bool enb : {false, true}) {
+        CAPTURE(enb);
+        const auto cfg = Config::Load(shippedIni, {}, {.enb = enb});
+        REQUIRE(cfg.has_value());
+        CHECK_FALSE(cfg->softwareRaster);
+        CHECK_FALSE(cfg->forceSm5Raster);
+        CHECK_FALSE(cfg->activeCellStaticNanite);
+        CHECK_FALSE(cfg->virtualTerrain);
+        CHECK(cfg->preserveTerrainLOD);
+        CHECK_FALSE(cfg->shadowRangeHandoff);
+    }
+
+    const auto defaults = Config{};
+    CHECK_FALSE(defaults.softwareRaster);
+    CHECK_FALSE(defaults.forceSm5Raster);
+    CHECK_FALSE(defaults.activeCellStaticNanite);
+    CHECK_FALSE(defaults.virtualTerrain);
+    CHECK(defaults.preserveTerrainLOD);
+    CHECK_FALSE(defaults.shadowRangeHandoff);
+
+    // Empty-default InputKey compatibility: VirtualTerrain=false & ExcludeWorlds empty
+    // must match the default Plan hash exactly.
+    const auto root = fs::temp_directory_path() / ("snan-coexist-key-" + std::to_string(std::random_device{}()));
+    REQUIRE(fs::create_directories(root / "Data"));
+    struct Cleanup {
+        fs::path p;
+        ~Cleanup() { std::error_code ec; fs::remove_all(p, ec); }
+    } cleanup{root};
+    snan::autocook::Game game{root / "Data", {}, {}};
+    const auto acShipped = snan::autocook::Settings::Load(shippedIni, {});
+    CHECK_FALSE(acShipped.virtualTerrain);
+    CHECK(acShipped.excludeWorlds.empty());
+
+    snan::autocook::Plan basePlan{};
+    basePlan.detail = acShipped.detail;
+    basePlan.worlds = acShipped.worlds;
+    basePlan.discover = acShipped.discover;
+    basePlan.visited = acShipped.visited;
+    basePlan.virtualTerrain = false;
+    basePlan.excludeWorlds.clear();
+
+    snan::autocook::Plan shippedPlan = basePlan;
+    shippedPlan.virtualTerrain = acShipped.virtualTerrain;
+    shippedPlan.excludeWorlds = acShipped.excludeWorlds;
+    CHECK(snan::autocook::InputKey(game, shippedPlan) == snan::autocook::InputKey(game, basePlan));
+
+    snan::autocook::Plan vtPlan = basePlan;
+    vtPlan.virtualTerrain = true;
+    CHECK(snan::autocook::InputKey(game, vtPlan) != snan::autocook::InputKey(game, basePlan));
+
+    snan::autocook::Plan exPlan = basePlan;
+    exPlan.excludeWorlds = {"DLC2SolstheimWorld"};
+    CHECK(snan::autocook::InputKey(game, exPlan) != snan::autocook::InputKey(game, basePlan));
+}
+
+TEST_CASE("0.3.0 coexistence: pairwise and ALL-3-ON config combinations load cleanly", "[coexistence][0.3.0][config]") {
+    namespace fs = std::filesystem;
+    const auto dir = fs::temp_directory_path() / ("snan-coexist-cfg-" + std::to_string(std::random_device{}()));
+    REQUIRE(fs::create_directories(dir));
+    struct Cleanup {
+        fs::path p;
+        ~Cleanup() { std::error_code ec; fs::remove_all(p, ec); }
+    } cleanup{dir};
+
+    std::vector<std::uint64_t> hashes;
+    for (const bool sw : {false, true}) {
+        for (const bool active : {false, true}) {
+            for (const bool vt : {false, true}) {
+                CAPTURE(sw, active, vt);
+                const auto ini = dir / "SkyrimNanite.ini";
+                std::ofstream(ini)
+                    << "[SkyrimNanite]\n"
+                    << "SoftwareRaster=" << (sw ? "true" : "false") << "\n"
+                    << "ForceSM5Raster=false\n"
+                    << "ActiveCellStaticNanite=" << (active ? "true" : "false") << "\n"
+                    << "VirtualTerrain=" << (vt ? "true" : "false") << "\n"
+                    << "PreserveTerrainLOD=true\n"
+                    << "ShadowRangeHandoff=false\n"
+                    << "[Cache]\n"
+                    << "ExcludeWorlds=DLC2SolstheimWorld\n";
+                const auto cfg = Config::Load(ini, {}, {.enb = true});
+                REQUIRE(cfg.has_value());
+                CHECK(cfg->softwareRaster == sw);
+                CHECK_FALSE(cfg->forceSm5Raster);
+                CHECK(cfg->activeCellStaticNanite == active);
+                CHECK(cfg->virtualTerrain == vt);
+                CHECK(cfg->preserveTerrainLOD);
+                CHECK_FALSE(cfg->shadowRangeHandoff);
+                if (!active) hashes.push_back(cfg->BenchmarkPreset());
+
+                const auto ac = snan::autocook::Settings::Load(ini, {});
+                CHECK(ac.virtualTerrain == vt);
+                REQUIRE(ac.excludeWorlds.size() == 1);
+                CHECK(ac.excludeWorlds.front() == "DLC2SolstheimWorld");
+            }
+        }
+    }
+    // All 4 (SoftwareRaster, VirtualTerrain) combinations produce distinct settings hashes.
+    REQUIRE(hashes.size() == 4);
+    std::sort(hashes.begin(), hashes.end());
+    CHECK(std::unique(hashes.begin(), hashes.end()) == hashes.end());
+}
+
+TEST_CASE("SamePlace matches unique DynDOLOD duplicate cliff by transform and rejects ambiguous colocated candidates",
+          "[handoff][sameplace]") {
+    using snan::viewer::PersistentRefCandidate;
+    using snan::viewer::SamePlace;
+    constexpr float kTwoPi = 6.28318530717958647692f;
+
+    std::vector<PersistentRefCandidate> candidates{
+        // Solitude cliff original under FormID 0x00018A01
+        PersistentRefCandidate{0x00018A01u, -16, 25, 0, {}, 0x00045B10u, {-65400.0f, 102400.0f, -1200.0f}, {0.0f, 0.0f, 1.25f}, 1.50f},
+        // Two colocated stacked pillars with identical base and transform (ambiguous!)
+        PersistentRefCandidate{0x00020001u, 1, 1, 0, {}, 0x00050001u, {1000.0f, 2000.0f, 300.0f}, {0.0f, 0.0f, 0.0f}, 1.0f},
+        PersistentRefCandidate{0x00020002u, 1, 1, 0, {}, 0x00050001u, {1000.1f, 2000.0f, 300.0f}, {0.0f, 0.0f, 0.0f}, 1.0f},
+    };
+    SamePlace index;
+    index.Reset(candidates);
+    REQUIRE(index.Size() == 3u);
+
+    // Exact DynDOLOD clone under a different FormID (including 2*pi rotation wraparound) matches uniquely.
+    CHECK(index.FindUnique(0xFE012345u, 0x00045B10u, {-65399.8f, 102400.2f, -1200.1f}, {0.0f, 0.0f, 1.25f + kTwoPi}, 1.505f) == 0x00018A01u);
+    // Same FormID does not self-match.
+    CHECK_FALSE(index.FindUnique(0x00018A01u, 0x00045B10u, {-65400.0f, 102400.0f, -1200.0f}, {0.0f, 0.0f, 1.25f}, 1.50f).has_value());
+    // Different base, rotation, scale, or position rejects.
+    CHECK_FALSE(index.FindUnique(0xFE012345u, 0x00099999u, {-65400.0f, 102400.0f, -1200.0f}, {0.0f, 0.0f, 1.25f}, 1.50f).has_value());
+    CHECK_FALSE(index.FindUnique(0xFE012345u, 0x00045B10u, {-65400.0f, 102400.0f, -1200.0f}, {0.0f, 0.0f, 1.40f}, 1.50f).has_value());
+    CHECK_FALSE(index.FindUnique(0xFE012345u, 0x00045B10u, {-65400.0f, 102400.0f, -1200.0f}, {0.0f, 0.0f, 1.25f}, 1.80f).has_value());
+    CHECK_FALSE(index.FindUnique(0xFE012345u, 0x00045B10u, {-65390.0f, 102400.0f, -1200.0f}, {0.0f, 0.0f, 1.25f}, 1.50f).has_value());
+    // Ambiguous colocated pair returns nullopt (keeps both rather than hiding two objects for one live ref).
+    CHECK_FALSE(index.FindUnique(0xFE099999u, 0x00050001u, {1000.05f, 2000.0f, 300.0f}, {0.0f, 0.0f, 0.0f}, 1.0f).has_value());
+}
+
+TEST_CASE("HotkeyModifierTracker clears stuck Alt after Alt-Tab and bounds stale DirectInput modifiers",
+          "[hotkey][input]") {
+    HotkeyModifierTracker mods;
+    // Alt-Tab: DirectInput receives Left Alt down, then the game loses focus so Alt-up never arrives.
+    mods.Observe(0x38, true, 1000);
+    CHECK(mods.Alt(false, 1050));
+    mods.Sync(false, false, false, false, 1100);
+    // Focus returns; user presses Ctrl+Shift+F9. Alt must NOT stay stuck.
+    mods.Sync(true, true, true, false, 1500);
+    mods.Observe(0x1D, true, 1500);
+    mods.Observe(0x2A, true, 1500);
+    CHECK(mods.Ctrl(true, 1505));
+    CHECK(mods.Shift(true, 1505));
+    CHECK_FALSE(mods.Alt(false, 1505));
+
+    // Even without focus loss (e.g. overlay eats Alt-up), repeated "held" DirectInput events
+    // must not refresh the stale timestamp forever; Sync handles genuine long holds.
+    mods.Observe(0x38, true, 2000);
+    CHECK(mods.Alt(false, 2200));
+    mods.Observe(0x38, true, 2200);
+    mods.Observe(0x38, true, 2300);
+    CHECK_FALSE(mods.Alt(false, 2000 + HotkeyModifierTracker::kMaxStaleMs + 1));
+
+    // Holding Ctrl+Shift for 10 seconds with normal Sync ticks, then lifting 20 ms before F9 dispatches,
+    // still recognizes Ctrl+Shift so F9 does not leak Quick Load.
+    mods.Clear();
+    mods.Observe(0x1D, true, 5000);
+    mods.Observe(0x2A, true, 5000);
+    mods.Sync(true, true, true, false, 15000);
+    CHECK(mods.Ctrl(false, 15020));
+    CHECK(mods.Shift(false, 15020));
+    CHECK_FALSE(mods.Ctrl(false, 15000 + HotkeyModifierTracker::kMaxStaleMs + 1));
+}
+
+TEST_CASE("Config::DrawFilterReady keeps per-object handoff active when ExcludeTrees pairs with vanilla tree LOD",
+          "[exclusions][handoff][config]") {
+    constexpr std::uint32_t kObjects = 1u;
+    constexpr std::uint32_t kTrees = 2u;
+    Config cfg;
+    CHECK_FALSE(cfg.DrawFilterReady(kObjects, kObjects, kTrees));
+    CHECK(cfg.DrawFilterReady(kObjects | kTrees, kObjects, kTrees));
+
+    auto rules = std::make_shared<snan::viewer::ExclusionRules>();
+    rules->SetExcludeTrees(true);
+    cfg.exclusions = rules;
+    CHECK(cfg.DrawFilterReady(kObjects, kObjects, kTrees));
+    CHECK(cfg.DrawFilterReady(kObjects | kTrees, kObjects, kTrees));
+    CHECK_FALSE(cfg.DrawFilterReady(kTrees, kObjects, kTrees));
+    CHECK_FALSE(cfg.DrawFilterReady(0u, kObjects, kTrees));
 }

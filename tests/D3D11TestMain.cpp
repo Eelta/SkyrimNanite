@@ -50,8 +50,13 @@ HRESULT WINAPI D3D11CreateDevice(IDXGIAdapter* adapter, D3D_DRIVER_TYPE type, HM
 
 int main(int argc, char* argv[])
 {
+#ifdef SNAN_HARDWARE_TESTS
     allowHardware = snan::viewer::TestSwitch(L"SNAN_TEST_D3D11_HW");
+#else
+    allowHardware = false;
+#endif
     allowDebug = snan::viewer::TestSwitch(L"SNAN_TEST_D3D11_DEBUG");
+    snan::viewer::standaloneWarpOnly = !allowHardware;
     // CTest sets the software switch for every suite. An explicit request for hardware wins.
     Set(L"SNAN_TEST_D3D11_WARP", allowHardware ? nullptr : L"1");
     if (!allowHardware) {

@@ -95,6 +95,16 @@ struct AlternateMesh {
     std::vector<AlternateTexture> textures;
 };
 inline bool IsLandscapeMesh(std::string_view path) noexcept {
+    // PGPatcher moves patched landscape models into meshes\_pgpatcher_dups\<digits>\landscape\...
+    constexpr std::string_view moved = "meshes\\_pgpatcher_dups\\";
+    if (path.starts_with(moved)) {
+        size_t i = moved.size();
+        while (i < path.size() && path[i] >= '0' && path[i] <= '9') ++i;
+        if (i == moved.size()) return false;
+        path.remove_prefix(i);
+        return path.starts_with("\\landscape\\") && path.ends_with(".nif") &&
+               !path.contains("..") && !path.contains(':') && !path.contains("\\\\");
+    }
     return path.starts_with("meshes\\landscape\\") && path.ends_with(".nif") &&
            !path.contains("..") && !path.contains(':') && !path.contains("\\\\");
 }
@@ -250,6 +260,7 @@ struct WorldScanOptions : ScanOutputs { // Here a pointer only asks for that par
     bool seasons{}; // Keep the names that season rules refer to.
     bool lenient{}; // Skip malformed non-target WRLD records/groups with warnings.
     std::span<const SwapFile> swapFiles; // Must outlive the scan.
+    bool landMaterials{}; // Optional TX01 and water metadata for virtual terrain.
 };
 class WorldScan {
 public:
