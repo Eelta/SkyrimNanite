@@ -284,16 +284,37 @@ void CSGrassCull(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         const float4 clip = mul(float4(inst.pos, 1.0f), ViewProj);
         const float3 nativeClip = float3(clip.xy, ReverseZ != 0u ? clip.w - clip.z : clip.z);
         const float nearest = min(dist - radius, length(nativeClip) - projection * radius);
-        // Fade in by root with a stable rank while the player approaches
+        // Fade in by root with a stable, grid-free rank while the player approaches
         // the boundary. A streaming slot or a draw index can be recycled.
-        const float rank = frac(dot(floor(inst.pos.xy), float2(0.0625f, 0.38671875f)));
+        uint rh = uint(int(floor(inst.pos.x))) * 73856093u ^ uint(int(floor(inst.pos.y))) * 19349663u;
+        rh = (rh ^ (rh >> 16u)) * 0x45d9f3bu;
+        const float rank = float((rh ^ (rh >> 16u)) & 0xffffu) * (1.0f / 65536.0f);
         // Skyrim multiplies texture alpha by (1 - saturate((length(clip.xyz)
-        // - start) / range)) and a separate per-instance fade. Even an opaque
-        // texel with a fully grown instance fails the NIF alpha test past this
-        // distance. Manual limits have range zero and keep their exact cutoff.
-        const float limit = end - range * saturate(mesh.alphaThreshold);
-        // A zero alpha reference can pass even with a fully faded vertex.
-        if ((live && NativeGrassAuto && mesh.alphaThreshold <= 0.0f) || nearest <= limit + 512.0f * rank)
+        // - start) / range)) and a separate per-instance fade. Mip-filtered grass
+        // blades visually thin out well before tex.a == 1.0 clips at hardLimit, so
+        // auto mode smoothly cross-fades across [start, fadeEnd] instead of leaving
+        // a bare ring followed by a sharp 512-unit wall. Manual limits (range == 0)
+        // retain their exact cutoff + 512-unit ramp.
+        const float hardLimit = end - range * saturate(mesh.alphaThreshold);
+        const bool autoCrossFade = live && NativeGrassAuto != 0u && range > 0.0f;
+        bool culledByNative = false;
+        if (live && NativeGrassAuto != 0u && mesh.alphaThreshold <= 0.0f)
+        {
+            // A zero alpha reference can pass even with a fully faded vertex.
+            culledByNative = true;
+        }
+        else if (autoCrossFade)
+        {
+            const float fadeStart = max(end - range, 0.0f);
+            const float fadeSpan = max(hardLimit - fadeStart, 0.0f);
+            const float fadeEnd = max(fadeStart + 0.65f * fadeSpan, fadeStart + 512.0f);
+            culledByNative = smoothstep(fadeStart, fadeEnd, nearest) <= rank;
+        }
+        else
+        {
+            culledByNative = nearest <= hardLimit + 512.0f * rank;
+        }
+        if (culledByNative)
         {
             CountGrass(GRASS_STAT_ACTIVE_CELL, 1);
             return;

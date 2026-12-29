@@ -91,6 +91,7 @@ std::uint64_t Config::BenchmarkPreset() const noexcept {
         (unsigned(shadowRangeHandoff) << 18);
     if (softwareRaster && forceSm5Raster) hash = (hash ^ 0x534D3500u) * 1099511628211ull;
     if (nearFeatures) hash = (hash ^ (0x4E440000u | nearFeatures)) * 1099511628211ull;
+    if (virtualTerrain) hash = (hash ^ 0x53565432u) * 1099511628211ull;
     if (grassFullDistance != 0.f) hash = (hash ^ std::bit_cast<std::uint32_t>(grassFullDistance)) * 1099511628211ull;
     if (grassBrightness != 1.f) hash = (hash ^ std::bit_cast<std::uint32_t>(grassBrightness)) * 1099511628211ull;
     if (autoNativeGrassLimit)
@@ -374,6 +375,22 @@ static std::shared_ptr<const viewer::ExclusionRules> LoadExclusions(const std::f
     read("ExcludeRefFormID", Rules::Kind::Ref);
     read("ExcludeBase", Rules::Kind::Base);
     read("ExcludeRef", Rules::Kind::Ref);
+    {
+        CSimpleIniA::TNamesDepend treeFlags;
+        lists.GetAllValues("Exclusions", "ExcludeTrees", treeFlags);
+        treeFlags.sort(CSimpleIniA::Entry::LoadOrder());
+        bool excludeTrees = false;
+        for (const auto& entry : treeFlags) {
+            std::string_view v = entry.pItem ? entry.pItem : "";
+            while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.remove_prefix(1);
+            v = v.substr(0, v.find_first_of(" \t\r\n;#"));
+            std::string low(v);
+            for (char& ch : low) if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + ('a' - 'A'));
+            if (low == "true" || low == "1" || low == "yes" || low == "on") excludeTrees = true;
+            else if (low == "false" || low == "0" || low == "no" || low == "off") excludeTrees = false;
+        }
+        rules.SetExcludeTrees(excludeTrees);
+    }
     return rules.Size() ? std::make_shared<const Rules>(std::move(rules)) : nullptr;
 }
 
@@ -441,6 +458,7 @@ std::optional<Config> Config::Load(const std::filesystem::path& file, const std:
         c.distantRenderScale = static_cast<float>(scale);
     const auto run = ini.GetLongValue(section, "BenchmarkRun", 0);
     c.benchmarkReferenceOnly = ini.GetBoolValue(section, "BenchmarkReferenceOnly", false);
+    c.activeCellStaticNanite = ini.GetBoolValue(section, "ActiveCellStaticNanite", false);
     const auto traversal = ini.GetLongValue(section, "TraversalRun", 0);
     if (traversal > 0 && run <= 0) c.traversalRun = static_cast<std::uint32_t>(traversal);
     const auto capture = ini.GetLongValue(section, "CaptureFrame", 0);
@@ -483,6 +501,7 @@ std::optional<Config> Config::Load(const std::filesystem::path& file, const std:
     c.wideDetail = ini.GetBoolValue(section, "WideDetail", c.wideDetail);
     c.predictiveStreaming = ini.GetBoolValue(section, "PredictiveStreaming", c.predictiveStreaming);
     c.landSurface = ini.GetBoolValue(section, "LandSurface", c.landSurface);
+    c.virtualTerrain = ini.GetBoolValue(section, "VirtualTerrain", c.virtualTerrain);
     c.distantSunShadows = ini.GetBoolValue(section, "DistantSunShadows", c.distantSunShadows);
     c.groundShadows = ini.GetBoolValue(section, "GroundShadows", c.groundShadows);
     // A saved per-player override can outlive the renderer that exposed it.
@@ -553,5 +572,10 @@ std::optional<Config> Config::Load(const std::filesystem::path& file, const std:
     c.debugSplitFeatherPx = bounded("DebugSplitFeatherPx", 400.0);
     c.debugSplitSweep = ini.GetBoolValue(section, "DebugSplitSweep", false);
     return c;
+}
+
+bool Config::DrawFilterReady(std::uint32_t filter, std::uint32_t objectsBit, std::uint32_t treesBit) const noexcept {
+    const bool excludeTrees = exclusions && exclusions->ExcludeTrees();
+    return excludeTrees ? (filter & objectsBit) != 0 : filter == (objectsBit | treesBit);
 }
 } // namespace snan::skse

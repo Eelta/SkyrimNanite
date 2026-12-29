@@ -47,6 +47,7 @@ int wmain(int argc, wchar_t** argv) try {
         // The .sidx indices only help a later bake of the same folder.
         for (const auto* name : {"world.swld", "world.sman", "world.ssrc", "world.smtl", "world.spar", "world.semi",
                                  "world.sani", "world.sfx", "world.slit", "world.land", "land.satl", "terrain.sthf",
+                                 "world.svt", "world.svm", "terrain-diffuse.satl", "terrain-normal.satl",
                                  "mountains.sthf", "grass.sgrs", "grass.slod", "city-buildings.txt", "build.json"}) {
             if (!fs::exists(from / name)) continue;
             fs::copy_file(from / name, work / name);

@@ -10,6 +10,7 @@
 #include "viewer/StandaloneD3D11.h"
 #include "pipeline/DistantTextureAtlas.h"
 #include "ReferenceGeometry.h"
+#include "ActiveCellReplay.h"
 #include <DirectXPackedVector.h>
 #include <miniz.h>
 #include <memory>
@@ -42,6 +43,7 @@ struct Options {
     bool sourceAllMips{};
     std::vector<fs::path> views;
     std::vector<UINT> hideForms;
+    UINT activeForm{};
     UINT frames{90}, warmup{30};
     UINT poolMB{256}, streamMB{8};
     UINT prewarmLimit{};
@@ -71,7 +73,7 @@ struct Options {
     bool reuse{};
     bool backfaceCone{true};
     UINT opaqueDetail{};
-    bool debug{}, scene{true}, grass{true}, grassLod{true}, snow{true}, normals{true}, full{}, copies{true}, repair{}, chunkGrass{}, unindexed{};
+    bool scene{true}, grass{true}, grassLod{true}, snow{true}, normals{true}, full{}, copies{true}, repair{}, chunkGrass{}, unindexed{};
 };
 
 Options Parse(int argc, wchar_t** argv) {
@@ -94,12 +96,16 @@ Options Parse(int argc, wchar_t** argv) {
             o.sourceMiB = n;
         }
         else if (a == L"--out") o.output = value();
-        else if (a == L"--hide-form") {
+        else if (a == L"--hide-form" || a == L"--active-cell-static-nanite") {
             const auto id = value();
             if (id.size() != 8 || id.find_first_not_of(L"0123456789abcdefABCDEF") != std::wstring::npos ||
                 id == L"00000000")
-                throw std::runtime_error("--hide-form expects an eight-digit nonzero hexadecimal REFR ID");
-            o.hideForms.push_back(std::stoul(id, nullptr, 16));
+                throw std::runtime_error("Expected an eight-digit nonzero hexadecimal REFR ID");
+            if (a == L"--hide-form") o.hideForms.push_back(std::stoul(id, nullptr, 16));
+            else {
+                if (o.activeForm) throw std::runtime_error("Select just one active REFR");
+                o.activeForm = std::stoul(id, nullptr, 16);
+            }
         }
         else if (a == L"--frames") {
             o.frames = std::stoul(value());
@@ -149,7 +155,7 @@ Options Parse(int argc, wchar_t** argv) {
                 throw std::runtime_error("Invalid geometry stream limit");
             (a == L"--pool-mb" ? o.poolMB : o.streamMB) = size;
         }
-        else if (a == L"--debug") o.debug = true;
+        else if (a == L"--debug") throw std::runtime_error("Standalone D3D11 debug devices are disabled.");
         else if (a == L"--warp") o.warp = true;
         else if (a == L"--no-scene") o.scene = false;
         else if (a == L"--no-grass-lod") o.grassLod = false;
@@ -263,6 +269,13 @@ Options Parse(int argc, wchar_t** argv) {
         (o.sources.directory.empty() || o.sources.profile.empty() || !o.photo || o.views.size() != 1 ||
          o.output.empty() || (fs::exists(o.output) && (!fs::is_directory(o.output) || !fs::is_empty(o.output)))))
         throw std::runtime_error("Use --photo --source-mo2 DIR --source-profile NAME with one view and a fresh --out");
+    if (o.activeForm) {
+        if (o.views.size() != 1 || !o.scene || o.motionFrames || o.turnFrames || o.preColor || o.preNormal ||
+            o.ignoreParents || o.spotParents || o.legacyParentFlags || o.questBit || !o.hideForms.empty() ||
+            o.still != Options::Still::Off || o.landSurface || o.groundShadows || o.staticLights)
+            throw std::runtime_error("--active-cell-static-nanite REFR needs one isolated view without overrides");
+        o.grass = o.distantFx = false;
+    }
     if (o.doubleTriangleCapacity && o.unindexed)
         throw std::runtime_error("--double-triangle-capacity needs indexed objects");
     if (o.photo && o.still != Options::Still::Off)
@@ -320,14 +333,14 @@ Options Parse(int argc, wchar_t** argv) {
         throw std::runtime_error("Water diagnostics require --repair, --out and synchronized depth copies");
     if (o.cache.empty() || o.views.empty() || o.frames < 1 || o.frames > 100000 || o.warmup > 10000 || o.opaqueDetail > 2)
         throw std::runtime_error("Usage: snan_replay --cache <world cache> [--frames N] [--warmup N] [--out <dir>] "
-                                 "[--debug] [--no-scene] [--no-fx] [--no-grass] [--no-grass-lod] [--no-grass-stats] [--terrain-shadows] [--native-detail] [--distant-sun-shadows] [--shadow-overlap] [--static-lights] [--surface-masks] [--compact-work-buffers] [--land-surface] [--no-snow] [--no-normals] [--no-copies] "
+                                 "[--no-scene] [--no-fx] [--no-grass] [--no-grass-lod] [--no-grass-stats] [--terrain-shadows] [--native-detail] [--distant-sun-shadows] [--shadow-overlap] [--static-lights] [--surface-masks] [--compact-work-buffers] [--land-surface] [--no-snow] [--no-normals] [--no-copies] "
                                  "[--snow-strength N] [--tree-canopy-fade-distance N] [--screen-shadow N] [--screen-occlusion N] "
                                  "[--reuse] [--motion-frames N [--capture-at I ...]] "
                                  "[--all-parents | --quest-stage dead|alive|sapling|growth2|growth3|growth4] [--legacy-parent-flags] "
                                  "[--wide-detail] [--native-grass-limit N] [--grass-brightness N] [--static | --pool-mb N --stream-mb N --predictive-streaming "
                                  "--stream-stress [--prewarm-limit N | --turn-degrees DEG --turn-frames N]] [--repair] [--chunk-grass] "
                                  "[--pre-color] [--pre-normal] [--preserve-native-depth-ties] [--unindexed] [--rebuild-hiz] "
-                                 "[--hide-form XXXXXXXX] [--probe-post-z] [--lod-water-height Z] "
+                                 "[--hide-form XXXXXXXX] [--active-cell-static-nanite XXXXXXXX] [--probe-post-z] [--lod-water-height Z] "
                                  "[--warp] [--double-triangle-capacity] [--opaque-detail 0|1|2] [--error-px N] [--no-cone] [--still adaptive|finest | --photo] "
                                  "[--source-mo2 DIR --source-profile NAME [--source-mib N] [--source-all-mips]] "
                                  "[--finer-needles] [--spot-parents] <view.snview> ...");
@@ -490,7 +503,8 @@ void CompareTurnDepth(ID3D11DeviceContext* ctx, const ReplayFrame& f, ID3D11Text
                 settled, finalCovered, missing, extra, changed);
 }
 
-UINT LoadCache(D3D11NaniteRenderer& r, const Options& opt, UINT world, PhotoCatalog& catalog) {
+UINT LoadCache(D3D11NaniteRenderer& r, const Options& opt, const ReplayFrame& view, PhotoCatalog& catalog) {
+    const auto world = view.world;
     RealTamrielLoadOptions load;
     load.runtimeWorldspace = world;
     load.diskBackedGeometry = !opt.full;
@@ -501,6 +515,23 @@ UINT LoadCache(D3D11NaniteRenderer& r, const Options& opt, UINT world, PhotoCata
     std::string err;
     const auto& dir = opt.cache;
     Require(BuildRealTamrielScene(dir / "world.swld", dir / "world.sman", dir / "diffuse.satl", scene, &atlas, &err, load), err);
+    if (opt.activeForm) {
+        const auto [x, y] = active::LoadedCenter(view.cellMask);
+        const auto input = world::LoadSwldFile(dir / "world.swld");
+        const auto row = std::ranges::find(input.instances, opt.activeForm, &world::WorldInstance::formId);
+        Require(row != input.instances.end() && row->worldspaceFormId == world, "REFR absent from this world");
+        std::erase_if(scene.instances, [&](const auto& i) { return i.formId != opt.activeForm; });
+        Require(scene.instances.size() == 1, "Expected one complete static placement");
+        auto& i = scene.instances.front();
+        const auto& asset = scene.assets.at(i.assetIndex);
+        const auto& path = input.meshes.at(row->meshIndex).path;
+        Require(active::Candidate(*row, path, i, asset, x, y), "Rejected active REFR or material");
+        std::printf("ACTIVE isolated=%08X center=%d,%d cell=%d,%d clusters=%zu groups=%zu mesh=%s\n",
+                    i.formId, x, y, i.cellX, i.cellY, asset.clusters.size(), asset.groups.size(), path.c_str());
+        // Only this instance bypasses cell exclusion. Never unmask a cell shared with other placements.
+        i.cellIndex = kInvalidCell;
+        scene.fx.reset();
+    }
     std::printf("REPLAY order=%016llX streamMiB=%u frames=%u warmup=%u preColor=%d terrain=%d grassLimit=%.1f detail=%u\n",
                 scene.loadOrderHash, opt.streamMB, opt.frames, opt.warmup, opt.preColor, opt.terrain, opt.nativeGrassLimit,
                 opt.opaqueDetail);
@@ -831,6 +862,7 @@ void Run(D3D11NaniteRenderer& r, ID3D11DeviceContext* ctx, const Options& opt, c
         if (index % 30 == 0) peakLocal = std::max(peakLocal, r.QueryProcessVideoMemoryBytes());
     };
     auto prepare = [&](bool synthetic = false) {
+        synthetic |= opt.activeForm != 0; // The input depth already contains the native shape.
         // The captured DSV/color only match the recorded rays. In synthetic
         // directions draw the distant scene alone against the host's sky value.
         if (synthetic) {
@@ -1271,7 +1303,7 @@ int wmain(int argc, wchar_t** argv) try {
     const auto opt = Parse(argc, argv);
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
-    UINT flags = opt.debug ? D3D11_CREATE_DEVICE_DEBUG : 0;
+    UINT flags = 0;
     if (opt.warp) {
         Require(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags, nullptr, 0,
                                             D3D11_SDK_VERSION, &dev, nullptr, &ctx)), "Cannot create D3D11 WARP device");
@@ -1279,15 +1311,14 @@ int wmain(int argc, wchar_t** argv) try {
     } else {
         Require(SUCCEEDED(CreateStandaloneDevice(flags, &dev, &ctx)), "Cannot create hardware D3D11 device");
     }
-    Require(!opt.debug || (flags & D3D11_CREATE_DEVICE_DEBUG), "Debug layer unavailable");
     ComPtr<IDXGIDevice> dxgi;
     ComPtr<IDXGIAdapter> adapter;
     DXGI_ADAPTER_DESC desc{};
     Require(SUCCEEDED(dev.As(&dxgi)) && SUCCEEDED(dxgi->GetAdapter(&adapter)) && SUCCEEDED(adapter->GetDesc(&desc)),
             "Cannot identify replay adapter");
-    std::printf("ADAPTER name=\"%ls\" vendor=%04X device=%04X dedicatedMiB=%.1f feature=%X debug=%d stress=%d\n",
+    std::printf("ADAPTER name=\"%ls\" vendor=%04X device=%04X dedicatedMiB=%.1f feature=%X debug=0 stress=%d\n",
                 desc.Description, desc.VendorId, desc.DeviceId, desc.DedicatedVideoMemory / 1048576.,
-                dev->GetFeatureLevel(), opt.debug, opt.streamStress);
+                dev->GetFeatureLevel(), opt.streamStress);
     D3D11NaniteRenderer r;
     PhotoCatalog catalog;
     UINT world{}, batches{};
@@ -1310,7 +1341,7 @@ int wmain(int argc, wchar_t** argv) try {
             std::string err;
             Require(r.InitializeExternal(dev.Get(), ctx.Get(), cfg, StandaloneShaders(SNAN_SHADER_DIR), &err), err);
             std::printf("Indexed objects=%s\n", r.IndexedObjects() ? "yes" : "no");
-            batches = LoadCache(r, opt, world, catalog);
+            batches = LoadCache(r, opt, f, catalog);
         }
         Require(f.world == world, "Cannot mix worldspaces");
         Run(r, ctx.Get(), opt, file, f, batches, catalog);

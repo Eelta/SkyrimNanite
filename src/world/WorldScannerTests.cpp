@@ -5,6 +5,7 @@
 #include "EnableParents.h"
 #include "FxCatalog.h"
 #include "LandSurface.h"
+#include "VirtualTerrain.h"
 #include "Mo2Profile.h"
 #include "ParentTestCases.h"
 #include "StockObjectLod.h"
@@ -1623,10 +1624,131 @@ TEST_CASE("Full LAND pages keep odd samples, quadrant paint and winning diffuse 
     scan();
     CHECK(surface.tiles.at({-1, 1}).quads[1].layers[0] == 0);
     CHECK(horizon.samples.at(0) == 32768 + 12);
+    // The geometry cache must retain this cell even with unusable paint.
+    const auto dag = BuildVirtualTerrain(surface, 60, order);
+    REQUIRE(dag.pages.size() == 2);
+    CHECK(dag.pages.front().samples[1] == surface.tiles.at({-1, 1}).samples[1]);
+    CHECK(dag.pages.front().samples[32] == dag.pages.back().samples[0]);
     save(patch, join({masters, top("LTEX", record("LTEX", 0x810, 0x20, {}))}));
     scan();
     CHECK_FALSE(surface.diffuse.contains(0x810));
     CHECK_THROWS(SaveLandSurface(file, surface, atlas, 60, order));
+}
+
+TEST_CASE("Virtual terrain resolves winning landscape normals and water without changing LAND", "[synthetic][virtual-terrain]") {
+    TempDir tmp;
+    const auto base = tmp.path / "Skyrim.esm", patch = tmp.path / "Paint.esp";
+    const auto tx = [](const std::string& name) {
+        return top("TXST", record("TXST", 0x810, 0, join({sub("TX00", zstr("Landscape\\Rock.dds")),
+                                                         sub("TX01", zstr(name))})));
+    };
+    const auto cell = [](uint32_t id, int x, uint8_t flags, float water) {
+        return record("CELL", id, 0, join({sub("XCLC", join({pod(x), pod(-1)})),
+                                          sub("DATA", Blob{flags, 0}), sub("XCLW", pod(water))}));
+    };
+    const auto land = [](uint32_t id, float baseHeight = 1.f) {
+        return children(id, 9, record("LAND", id + 1, 0, join({
+            sub("VHGT", join({pod(baseHeight), Blob(33 * 33 + 3)})),
+            sub("BTXT", join({pod(0x811u), Blob{0, 0, 0xff, 0xff}}))})));
+    };
+    const auto world = [](const Blob& records, uint8_t flags = 0) {
+        return top("WRLD", join({record("WRLD", 60, 0, join({sub("DNAM", join({pod(-1.f),pod(-14000.f)})),
+            sub("NAM4", pod(-13000.f)), sub("DATA", Blob{flags})})),
+            group(pod(60u), 1, group(pod(0u), 4, group(pod(0u), 5, records)))}));
+    };
+    save(base, join({tes4(1, {}), tx("Landscape\\Old_n.dds"),
+        top("LTEX", record("LTEX", 0x811, 0, sub("TNAM", pod(0x810u)))),
+        world(join({cell(0x820, 0, 2, 125.f), land(0x820),
+                    cell(0x822, 1, 2, -2147483648.f), land(0x822, 3.f),
+                    cell(0x824, 2, 10, 50.f), land(0x824),
+                    cell(0x826, 3, 0, 60.f), land(0x826)}))}));
+    const auto masters = tes4(0, {"Skyrim.esm"});
+    save(patch, join({masters, tx("Landscape/Rock_n.DDS"), world(cell(0x820, 0, 2, -22.f))}));
+    LandSurface surface;
+    const auto scan = [&](bool enabled) {
+        WorldScanOptions options{};
+        options.landSurface = &surface;
+        options.landMaterials = enabled;
+        WorldScan inputs({base, patch}, 60, {}, options);
+        return inputs.Finish(options, nullptr, true).loadOrderHash;
+    };
+    const auto order = scan(false);
+    CHECK_FALSE(surface.materials);
+    const auto original = surface.tiles;
+    CHECK(scan(true) == order);
+    CHECK(surface.tiles == original);
+    REQUIRE(surface.materials);
+    REQUIRE(surface.materials->nativeEdges.size() == 2);
+    const auto& edges = surface.materials->nativeEdges;
+    CHECK(edges.at({0, -1}).size() == 33);
+    CHECK(edges.at({0, -1}).at(32) == 32768 + 4);
+    CHECK(edges.at({1, -1}).at(32 + 16 * 33) == 32768 + 12);
+    CHECK(surface.tiles.at({0, -1}).samples[32].height == 32768 + 12);
+    REQUIRE(surface.materials->water.size() == 2);
+    CHECK(surface.materials->water.at({0, -1}) == -22.f);
+    CHECK(surface.materials->water.at({1, -1}) == -14000.f);
+    CHECK(surface.materials->normal.at(0x811) == "textures\\landscape\\rock_n.dds");
+    save(patch, join({masters, tx("..\\Bad.dds"), world({}, 8)}));
+    scan(true);
+    CHECK(surface.materials->normal.empty());
+    CHECK(surface.materials->water.empty());
+    CHECK(surface.diffuse.at(0x811) == "textures\\landscape\\rock.dds");
+    save(patch, join({masters, top("TXST", record("TXST", 0x810, 0x20, {}))}));
+    scan(true);
+    CHECK(surface.materials->normal.empty());
+    CHECK(surface.diffuse.empty());
+    CHECK(surface.materials->water.at({0, -1}) == 125.f);
+}
+
+TEST_CASE("Virtual terrain conserves the sparse LAND domain and rejects invalid hierarchies", "[synthetic][virtual-terrain]") {
+    TempDir tmp;
+    const auto file = tmp.path / "world.svt";
+    LandSurface land;
+    CHECK_THROWS(BuildVirtualTerrain(land, 60, 9));
+    for (int y = -5; y < 6; ++y) for (int x = -5; x < 6; ++x) {
+        if (x == 2 && y == 1) continue;
+        auto& tile = land.tiles[{x, y}];
+        for (auto& s : tile.samples) {
+            s.height = 32768;
+            s.normal = {0, 0, 127};
+            s.color = {uint8_t(125 + x), uint8_t(125 + y), 255};
+        }
+    }
+    land.tiles.at({0, 0}).samples[34].height = 65000;
+    auto& extreme = land.tiles.at({-1, 1}).samples;
+    extreme[84] = {1, {-128, 0, 127}, {0, 255, 0}};
+    extreme[85] = {65535, {127, -128, 0}, {255, 0, 255}};
+    extreme[86] = {32767, {0, 127, -128}, {128, 127, 0}};
+    auto dag = BuildVirtualTerrain(land, 60, 9);
+    REQUIRE(dag.pages.size() == 120);
+    REQUIRE(dag.clusters.size() > dag.pages.size() * 4);
+    CHECK(std::ranges::count_if(dag.clusters, [](const auto& n) { return (n.flags & 255) == 1; }) == 480);
+    CHECK(std::ranges::count_if(dag.clusters, [](const auto& n) { return n.heights >> 16 == 65000; }) >= 2);
+    CHECK_THROWS(BuildVirtualTerrain(land, 0, 9));
+    SaveVirtualTerrain(file, dag);
+    CHECK((LoadVirtualTerrain(file, 60, 9) == dag));
+    CHECK_THROWS(LoadVirtualTerrain(file, 60, 10));
+    CHECK_THROWS(LoadVirtualTerrain(file, 61, 9));
+    CHECK_THROWS(LoadVirtualTerrain(file, 0, 9));
+    // Check the topology even on a valid payload hash.
+    dag.clusters[0].origin ^= 16;
+    SaveVirtualTerrain(file, dag);
+    CHECK_THROWS(LoadVirtualTerrain(file));
+    dag.clusters[0].origin ^= 16;
+    dag.pages[0].samples[32].color[1] ^= 128;
+    SaveVirtualTerrain(file, dag);
+    CHECK_THROWS(LoadVirtualTerrain(file));
+    dag.pages[0].samples[32].color[1] ^= 128;
+    SaveVirtualTerrain(file, dag);
+    std::ofstream(file, std::ios::app | std::ios::binary).put('x');
+    CHECK_THROWS(LoadVirtualTerrain(file));
+    fs::resize_file(file, fs::file_size(file) - 2);
+    CHECK_THROWS(LoadVirtualTerrain(file));
+    land.tiles.at({0, 0}).samples[0].height += 1;
+    CHECK_THROWS(BuildVirtualTerrain(land, 60, 9));
+    land.tiles.at({0, 0}).samples[0].height = 32768;
+    land.tiles.at({0, 0}).samples[1].height = 0;
+    CHECK_THROWS(BuildVirtualTerrain(land, 60, 9));
 }
 
 TEST_CASE("Stock Tamriel has full resolution LAND, base palettes and painted layers", "[corpus][land-surface]") {
@@ -4098,6 +4220,76 @@ TEST_CASE("All five walled cities support mod-owned, persistent, navmesh-flagged
     }
     // Verify snowy Windhelm building also populated directional snow assignment.
     CHECK(std::ranges::any_of(scene.snow, [](const auto& s) { return s.baseFormId == 0x806u; }));
+}
+
+TEST_CASE("PGPatcher landscape paths and landscape-only TX04/TX02 swaps preserve strict non-landscape checks",
+          "[synthetic][pgpatcher][landscape]") {
+    CHECK(IsLandscapeMesh("meshes\\landscape\\mountains\\mountaincliff01.nif"));
+    CHECK(IsLandscapeMesh("meshes\\_pgpatcher_dups\\12\\landscape\\mountains\\mountaincliff01.nif"));
+    CHECK(IsLandscapeMesh("meshes\\_pgpatcher_dups\\0\\landscape\\rocks\\rock01.nif"));
+    CHECK_FALSE(IsLandscapeMesh("meshes\\_pgpatcher_dups\\abc\\landscape\\rocks\\rock01.nif"));
+    CHECK_FALSE(IsLandscapeMesh("meshes\\_pgpatcher_dups\\\\landscape\\rocks\\rock01.nif"));
+    CHECK_FALSE(IsLandscapeMesh("meshes\\_pgpatcher_dups\\12\\architecture\\whiterun\\wrhouse01.nif"));
+    CHECK_FALSE(IsLandscapeMesh("meshes\\_pgpatcher_dups\\12\\landscape\\..\\evil.nif"));
+    CHECK_FALSE(IsLandscapeMesh("meshes\\_pgpatcher_dups\\12\\landscape\\rock01.dds"));
+
+    TempDir tmp;
+    const auto esp = tmp.path / "PGPatcherLandscape.esp";
+    auto modsEntry = [](std::string_view shape, uint32_t txstId, uint32_t index) {
+        Blob out = pod(uint32_t(1));
+        out = join({out, pod(uint32_t(shape.size())), Blob(shape.begin(), shape.end()), pod(txstId), pod(index)});
+        return sub("MODS", out);
+    };
+    auto txst = [](uint32_t id, Blob extra) {
+        return record("TXST", id, 0, join({
+            sub("TX00", zstr("landscape\\mountains\\mountain01.dds")),
+            sub("TX01", zstr("landscape\\mountains\\mountain01_n.dds")),
+            extra
+        }));
+    };
+    auto stat = [&](uint32_t id, std::string path, uint32_t txstId) {
+        return record("STAT", id, 0x8000, join({sub("MODL", zstr(path)), modsEntry("Rock:0", txstId, 0), sub("DNAM", Blob(8))}));
+    };
+    const Blob txsts = join({
+        txst(0x701, sub("TX04", zstr("landscape\\mountains\\mountain01_p.dds"))), // Parallax height map -> landscape only
+        txst(0x702, sub("TX02", zstr("landscape\\mountains\\mountain01_m.dds"))), // Standalone mask -> landscape only
+        txst(0x703, sub("TX03", zstr("landscape\\mountains\\palette.dds")))       // CLUT -> always rejected
+    });
+    const Blob stats = join({
+        stat(0x801, "_pgpatcher_dups\\42\\landscape\\mountains\\cliff01.nif", 0x701),
+        stat(0x802, "_pgpatcher_dups\\7\\landscape\\rocks\\rock02.nif", 0x702),
+        stat(0x803, "_pgpatcher_dups\\7\\landscape\\rocks\\rock03.nif", 0x703),
+        stat(0x804, "architecture\\whiterun\\wrbuildings\\wrhouse01.nif", 0x701) // Non-landscape rejects TX04
+    });
+    const Blob refs = join({
+        ref(0x901, 0, 0x801, 0, 0), ref(0x902, 0, 0x802, 1, 0),
+        ref(0x903, 0, 0x803, 2, 0), ref(0x904, 0, 0x804, 3, 0)
+    });
+    const Blob cell = record("CELL", 0x810, 0, sub("XCLC", join({pod(3), pod(-4)})));
+    save(esp, join({tes4(1, {}), top("TXST", txsts), top("STAT", stats),
+                    wrld({}, join({cell, children(0x810, 9, refs)}))}));
+
+    const auto scan = ScanWorldspace({esp}, 0x3cu, {}, nullptr, nullptr, nullptr, nullptr, true);
+    auto findBase = [&](uint32_t id) -> const BaseModel* {
+        for (const auto& b : scan.bases)
+            if (b.formId == id) return &b;
+        return nullptr;
+    };
+    const auto* b1 = findBase(0x801u);
+    const auto* b2 = findBase(0x802u);
+    const auto* b3 = findBase(0x803u);
+    const auto* b4 = findBase(0x804u);
+    REQUIRE(b1 != nullptr);
+    REQUIRE(b2 != nullptr);
+    REQUIRE(b3 != nullptr);
+    REQUIRE(b4 != nullptr);
+    REQUIRE(b1->alternateTextures.size() == 1u);
+    CHECK(b1->alternateTextures[0].diffuse == "textures\\landscape\\mountains\\mountain01.dds");
+    CHECK(b1->alternateTextures[0].normal == "textures\\landscape\\mountains\\mountain01_n.dds");
+    REQUIRE(b2->alternateTextures.size() == 1u);
+    CHECK(b2->alternateTextures[0].mask.empty());
+    CHECK(b3->alternateTextures.empty()); // TX03 CLUT rejected
+    CHECK(b4->alternateTextures.empty()); // Non-landscape rejects TX04 landscape-only TXST
 }
 
 TEST_CASE("Summarize installed Tamriel grass cache", "[.][cgid-full]") {

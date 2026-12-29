@@ -39,6 +39,10 @@ class SettingsPanel {
     static bool Open();
     // Presses of these stay between the player and this mod. F9 alone would load the last quicksave.
     static void KeepKeys(const std::array<Hotkey, 3>& keys);
+    // Tell the input sink that PollHotkeys just fired ownKeys[index], so late DirectInput button events stay swallowed.
+    static void NoteKeyTriggered(std::size_t index);
+    // Keep DirectInput modifier tracking aligned with window focus and async key state (clears stuck Alt after Alt-Tab).
+    static void SyncModifiers(bool foreground, bool ctrl, bool shift, bool alt);
     static void Toggle();
     static Result Draw(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11RenderTargetView* target, const View& view);
     static void Shutdown();

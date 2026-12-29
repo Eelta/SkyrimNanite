@@ -120,10 +120,11 @@ BakeResult runBake(BakeRequest request, const std::function<void(const BakeProgr
         request.key = InputKey(request.game, request.plan);
     }
     request.plan.detail = detail;
+    const auto failureFingerprint = FailureFingerprint(request.game);
     auto result = Bake(request, report, stop);
     if (result.code == Failed && !result.temporary && request.additions.empty()) {
         try {
-            SaveFailure(request.folder, {request.key, result.message});
+            SaveFailure(request.folder, {request.key, result.message, failureFingerprint});
             DeleteFileW((request.folder / L"rebuild.txt").c_str());
         } catch (const std::exception&) {} // The log already has the reason.
     }

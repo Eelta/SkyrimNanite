@@ -4,15 +4,25 @@ UE5 Nanite-inspired virtualized meshlet DAGs, continuous screen-space error LOD,
 
 ## One-click mod
 
-Version 0.2.7 fixes dark checkerboard and patchy rock/wall artifacts under ENB
-(especially with ENB Terrain Blending) by turning off legacy active-cell
-`ShadowRangeHandoff` depth-pull overdraw by default while keeping distant
-ground shadows active, adds `ExcludeWorlds` in `[Cache]` (EditorIDs or hex
-FormIDs), and updates hardware triangle emission to 32-lane grouping. You can
-also exclude individual distant meshes, base forms or references in
-`SkyrimNanite_Custom.ini`. See the [INI examples](package/SKSE/Plugins/SkyrimNanite.ini).
-Existing 0.2.1–0.2.6 caches work without rebuilding when mods, build settings
-and `ExcludeWorlds` stay unchanged.
+Version 0.3.0 adds three opt-in experimental renderer features — clustered
+**Virtual Terrain** (`VirtualTerrain=false`), the updated adaptive/coverage
+**Software Rasterizer** (`SoftwareRaster=false`), and **Active-Cell CS Static
+Nanite** (`ActiveCellStaticNanite=false`, AE + Community Shaders) — all off by
+default so existing 0.2.1–0.2.7 caches work without rebuilding when mods and
+build settings stay unchanged.
+
+0.3.0 also adds `ExcludeTrees=true` under `[Exclusions]` (pair with
+`SuppressVanillaTreeLOD=false` to keep vanilla/CS billboard trees while keeping
+per-object handoff on buildings and rocks), smooths the `NativeGrassLimit=auto`
+distant-to-native grass cross-fade to eliminate the moving bare-ground grass
+transition ring, prevents `Ctrl+Shift+F9` from
+leaking Quick Load (including after Alt-Tab), retries the startup builder
+automatically after a broken plugin is fixed in place, adds `GetDeviceRemovedReason()`
+diagnostics during exterior GPU activation, adds PGPatcher
+landscape path support (existing PGPatcher caches should use **Rebuild at the
+next launch** in the settings panel to pick up the fixed landscape textures),
+and adds unique-transform handoff for persistent/FullLOD DynDOLOD duplicate
+references. See the [INI examples](package/SKSE/Plugins/SkyrimNanite.ini).
 
 Install one zip with Mod Organizer 2 or Vortex and start the game. The
 first launch builds the distance from the installed mods in a small window,
@@ -228,8 +238,7 @@ Requires Visual Studio 2022, CMake 3.24+, `VCPKG_ROOT` (`spdlog`, `simpleini`, `
 cmake --preset default
 cmake --build --preset release
 
-# 3. Run all tests. D3D11 suites default to WARP without the debug layer.
-# Set SNAN_TEST_D3D11_HW=1 only for real GPU tests.
+# 3. Run the CPU and software D3D11 (WARP) suites (SNAN_HARDWARE_TESTS=OFF by default)
 ctest --test-dir out/build/default -C Release --output-on-failure
 
 # 4. With Python 3.10+ and Tcl/Tk, build and test the private kit locally
@@ -237,6 +246,17 @@ python -B scripts/test_build_mo2_cache.py
 python -B scripts/package_preview.py
 python -B scripts/test_preview.py
 ```
+
+The default `SNAN_HARDWARE_TESTS=OFF` build runs CPU tests and uses WARP for
+D3D11 shader creation, shadows, texture baking and synthetic backend tests.
+The optional `[community-lighting]` check uses the same software device with
+`SNAN_TEST_HOST_SHADERS` pointing to the installed Shaders directory. These
+checks do not measure GPU performance or debug-layer diagnostics.
+
+Standalone hardware tests are excluded from the default build. The real
+Tamriel backend upload also stays hidden in hardware builds. Hardware debug
+device tests have coincided with system resets on the development machine.
+This test setting does not change the plugin, viewer or cookers.
 
 ## CLI Workflow (Offline Scan → Cook → Real Tamriel Flyover)
 

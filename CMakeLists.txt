@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 
 project(
     SkyrimNanite
-    VERSION 0.2.7
+    VERSION 0.3.0
     LANGUAGES C CXX
 )
 
@@ -17,6 +17,7 @@ option(SNAN_BUILD_WORLD "Build Stage 2a ESM/BSA world scanner" ON)
 option(SNAN_BUILD_PIPELINE "Build Stage 2c Tamriel cooker & distant texture atlas" ON)
 option(SNAN_BUILD_PLUGIN "Build Stage 2b SkyrimNanite SKSE plugin DLL (SE 1.5.97 + AE 1.6.1170)" ON)
 option(SNAN_BUILD_TESTS "Build Catch2 unit and GPU tests" ON)
+option(SNAN_HARDWARE_TESTS "Build and register standalone hardware D3D11 tests (includes debug devices)" OFF)
 
 if(MSVC)
     # Source names in messages stay short, and a download does not name the folders of the PC it was built on.
@@ -79,6 +80,8 @@ if(SNAN_BUILD_STAGE0 OR SNAN_BUILD_PIPELINE OR SNAN_BUILD_PLUGIN)
     add_library(SkyrimNaniteCore STATIC
         src/core/DagBuilder.h
         src/core/DagBuilder.cpp
+        src/core/StaticMeshCut.h
+        src/core/StaticMeshCut.cpp
         src/core/NifLoader.h
         src/core/NifLoader.cpp
     )
@@ -166,6 +169,8 @@ if(SNAN_BUILD_WORLD OR SNAN_BUILD_PIPELINE OR SNAN_BUILD_STAGE1 OR SNAN_BUILD_PL
         src/world/TerrainShadow.h
         src/world/TerrainShadow.cpp
         src/world/LandSurface.cpp
+        src/world/VirtualTerrain.cpp
+        src/world/VirtualTerrain.h
         src/world/WorldCacheFormat.h
         src/world/WorldCacheFormat.cpp
     )
@@ -213,6 +218,8 @@ if(SNAN_BUILD_PIPELINE OR SNAN_BUILD_STAGE1 OR SNAN_BUILD_PLUGIN)
         src/pipeline/QuestTrees.cpp
         src/pipeline/DistantTextureAtlas.h
         src/pipeline/DistantTextureAtlas.cpp
+        src/pipeline/VirtualTerrainMaterials.h
+        src/pipeline/VirtualTerrainMaterials.cpp
         src/pipeline/GrassCacheBuilder.h
         src/pipeline/GrassCacheBuilder.cpp
         src/pipeline/GroundNoise.cpp
@@ -284,6 +291,8 @@ if(SNAN_BUILD_STAGE1 OR SNAN_BUILD_PLUGIN)
         src/viewer/TerrainLighting.h
         src/viewer/TerrainLighting.cpp
         src/viewer/LandPass.cpp
+        src/viewer/VirtualTerrainPass.cpp
+        src/viewer/VirtualTerrainPass.h
         src/viewer/DistantSun.cpp
         src/viewer/CellTransition.cpp
         src/viewer/NativeLighting.h
@@ -338,6 +347,7 @@ if(SNAN_BUILD_STAGE1 OR SNAN_BUILD_PLUGIN)
         target_link_libraries(SkyrimNaniteViewer
             PRIVATE
                 SkyrimNaniteViewerLib
+                SkyrimNaniteWorldCodecs
                 imgui::imgui
         )
         if(MSVC)
@@ -379,6 +389,10 @@ if(SNAN_BUILD_PLUGIN)
         src/skse/ActiveCellMask.h
         src/skse/GrassHandoff.h
         src/skse/ActiveCellMask.cpp
+        src/skse/ActiveCellPair.cpp
+        src/skse/ActiveIndexCache.cpp
+        src/skse/ActiveCellCoverage.cpp
+        src/skse/ActiveTrial.cpp
         src/skse/D3D11StateGuard.h
         src/skse/D3D11StateGuard.cpp
     )
@@ -387,7 +401,7 @@ if(SNAN_BUILD_PLUGIN)
         PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src"
         SYSTEM PRIVATE "${SNAN_SIMPLEINI_INCLUDE_DIR}"
     )
-    target_link_libraries(SkyrimNaniteRuntime PUBLIC d3d11 dxgi)
+    target_link_libraries(SkyrimNaniteRuntime PUBLIC d3d11 dxgi PRIVATE SkyrimNaniteCore)
     target_compile_definitions(SkyrimNaniteRuntime PUBLIC UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 
     add_library(SkyrimNanite SHARED
@@ -402,8 +416,13 @@ if(SNAN_BUILD_PLUGIN)
         src/skse/SettingsPanel.cpp
         src/skse/GroundNoiseSwap.h
         src/skse/GroundNoiseSwap.cpp
+        src/skse/TerrainHandoff.h
+        src/skse/TerrainHandoff.cpp
         src/skse/ActiveStaticShadowRegistry.h
         src/skse/ActiveStaticShadowRegistry.cpp
+        src/skse/ActiveCellCensus.cpp
+        src/skse/ActiveCellProbe.cpp
+        src/skse/ActiveCellExperiment.cpp
         src/skse/SkyrimHookLayer.cpp
         src/skse/NaniteRuntimeBackend.h
         src/skse/NaniteRuntimeBackend.cpp
@@ -464,15 +483,22 @@ if(SNAN_BUILD_TESTS)
 
     # Suites that can make D3D11 devices get software devices without the debug layer, from CTest or by hand.
     # Dozens of hardware debug devices in one run have crashed the NVIDIA driver (0x116).
-    # SNAN_TEST_D3D11_HW=1 and SNAN_TEST_D3D11_DEBUG=1 opt in, see src/viewer/StandaloneD3D11.h.
+    # SNAN_HARDWARE_TESTS=OFF (default) compiles out hardware-device opt-in completely.
     function(snan_d3d11_tests target)
         target_sources(${target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/TestDevice.h" "${CMAKE_CURRENT_SOURCE_DIR}/tests/D3D11TestMain.cpp")
         target_link_libraries(${target} PRIVATE Catch2::Catch2 d3d11)
-        set_tests_properties(${ARGN} PROPERTIES ENVIRONMENT "SNAN_TEST_D3D11_WARP=1")
+        if(SNAN_HARDWARE_TESTS)
+            target_compile_definitions(${target} PRIVATE SNAN_HARDWARE_TESTS)
+            set_tests_properties(${ARGN} PROPERTIES ENVIRONMENT "SNAN_TEST_D3D11_WARP=1")
+        else()
+            set_tests_properties(${ARGN} PROPERTIES
+                ENVIRONMENT "SNAN_TEST_D3D11_WARP=1"
+                ENVIRONMENT_MODIFICATION "SNAN_ADAPTER=unset:;SNAN_ATLAS_WARP=set:1;SNAN_TEST_D3D11_HW=unset:")
+        endif()
     endfunction()
 
     if(SNAN_BUILD_STAGE0)
-        add_executable(SkyrimNaniteStage0Tests tests/DagBuilderTests.cpp)
+        add_executable(SkyrimNaniteStage0Tests tests/DagBuilderTests.cpp tests/StaticMeshCutTests.cpp)
         target_link_libraries(SkyrimNaniteStage0Tests PRIVATE SkyrimNaniteCore Catch2::Catch2WithMain)
         if(MSVC)
             target_compile_options(SkyrimNaniteStage0Tests PRIVATE /MP /W4 /permissive- /Zc:__cplusplus /utf-8 /FS)
@@ -481,7 +507,7 @@ if(SNAN_BUILD_TESTS)
     endif()
 
     if(SNAN_BUILD_STAGE1)
-        add_executable(SkyrimNaniteStage1Tests tests/D3D11NaniteGpuTests.cpp tests/AtlasUploadTests.cpp tests/DistantSunTests.cpp tests/LandPassTests.cpp tests/CellTransitionTests.cpp tests/PredictiveStreamingTests.cpp)
+        add_executable(SkyrimNaniteStage1Tests tests/D3D11NaniteGpuTests.cpp tests/AtlasUploadTests.cpp tests/DistantSunTests.cpp tests/LandPassTests.cpp tests/VirtualTerrainTests.cpp tests/Coexistence030Tests.cpp tests/CellTransitionTests.cpp tests/PredictiveStreamingTests.cpp)
         target_link_libraries(SkyrimNaniteStage1Tests PRIVATE SkyrimNaniteViewerLib)
         target_compile_definitions(SkyrimNaniteStage1Tests PRIVATE PROJECT_ROOT=L"${CMAKE_CURRENT_SOURCE_DIR}")
         if(MSVC)
@@ -532,6 +558,9 @@ if(SNAN_BUILD_TESTS)
     if(SNAN_BUILD_PLUGIN)
         add_executable(SkyrimNaniteSkseUnitTests
             src/skse/UnitTests.cpp
+            tests/ActiveSourceTests.cpp
+            tests/ActiveCoverageTests.cpp
+            tests/ActiveTrialTests.cpp
             src/skse/PhotoCapture.cpp
             src/skse/PhotoSourceSession.cpp
             src/skse/PhotoCaptureTests.cpp
@@ -539,6 +568,8 @@ if(SNAN_BUILD_TESTS)
             src/skse/NaniteRuntimeBackend.cpp
         )
         target_include_directories(SkyrimNaniteSkseUnitTests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/skse")
+        # Exercise the real NiPointer and pointer hash without loading the game allocator.
+        target_include_directories(SkyrimNaniteSkseUnitTests SYSTEM PRIVATE "${SNAN_COMMONLIBSSE_NG_DIR}/include")
         target_link_libraries(SkyrimNaniteSkseUnitTests PRIVATE SkyrimNaniteRuntime SkyrimNaniteViewerLib spdlog::spdlog d3dcompiler)
         target_compile_definitions(SkyrimNaniteSkseUnitTests PRIVATE PROJECT_ROOT=L"${CMAKE_CURRENT_SOURCE_DIR}")
         if(MSVC)

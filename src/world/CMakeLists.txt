@@ -22,6 +22,7 @@ add_library(SkyrimNaniteWorldLib STATIC
     EnableParents.cpp EnableParents.h
     TerrainShadow.cpp TerrainShadow.h
     LandSurface.cpp LandSurface.h
+    VirtualTerrain.cpp VirtualTerrain.h
     CgidGrassLoader.cpp CgidGrassLoader.h Mo2Profile.cpp Mo2Profile.h BsaReader.cpp BsaReader.h EsmWorldScanner.cpp EsmWorldScanner.h WorldCacheFormat.cpp WorldCacheFormat.h)
 target_include_directories(SkyrimNaniteWorldLib PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(SkyrimNaniteWorldLib PRIVATE SkyrimNaniteWorldCodecs)

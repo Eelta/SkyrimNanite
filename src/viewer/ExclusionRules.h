@@ -36,7 +36,9 @@ public:
         }
     }
 
-    std::size_t Size() const noexcept { return nifs_.size() + bases_.size() + refs_.size(); }
+    void SetExcludeTrees(bool exclude) noexcept { excludeTrees_ = exclude; }
+    bool ExcludeTrees() const noexcept { return excludeTrees_; }
+    std::size_t Size() const noexcept { return nifs_.size() + bases_.size() + refs_.size() + (excludeTrees_ ? 1u : 0u); }
     bool MatchesRef(std::uint32_t id) const { return refs_.contains(id); }
     bool MatchesBase(std::uint32_t id) const { return bases_.contains(id); }
     bool MatchesNif(std::string_view path) const {
@@ -85,5 +87,6 @@ private:
 
     std::unordered_set<std::string> nifs_;
     std::unordered_set<std::uint32_t> bases_, refs_;
+    bool excludeTrees_{};
 };
 } // namespace snan::viewer

@@ -196,6 +196,9 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
     RasterStatus MainRasterStatus() const override;
     void OnShutdown() override;
     bool IsDatasetReady() const override;
+    bool PrepareTerrainBoundary(const world::TerrainBoundary& boundary, float& maxError) override {
+        return IsDatasetReady() && requestedWorld_ == 0x3cu && renderer_.PrepareTerrainBoundary(boundary, maxError);
+    }
     void PollPendingDataset(const Config& settings) override;
     bool HasPendingDataset() const override;
     bool IsResumedReady() const override;
@@ -210,6 +213,7 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
     std::span<const viewer::PersistentRefCandidate> GetPersistentRefCandidates() const override {
         return renderer_.PersistentRefCandidates();
     }
+    std::uint64_t SceneGeneration() const override { return renderer_.SceneGeneration(); }
     std::uint32_t HiddenInstanceCount() const override { return renderer_.HiddenInstanceCount(); }
     std::span<const viewer::ObjectPlacement> ObjectPlacements(std::uint32_t cell) const override {
         return renderer_.ObjectPlacements(cell);
@@ -278,12 +282,12 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
     struct ExteriorUpload;
     struct UploadSettings {
         std::uint32_t pool{}, budget{};
-        bool disk{}, grass{}, land{}, lights{}, masks{};
+        bool disk{}, grass{}, land{}, lights{}, masks{}, virtualTerrain{};
         Config::HalfTextures half{};
         explicit UploadSettings(const Config& c)
             : pool(c.geometryPoolMB), budget(c.streamBudgetMBPerFrame),
               disk(c.diskBackedStreaming), grass(c.enableDistantGrass), land(c.landSurface),
-              lights(c.staticLights), masks(c.surfaceMasks), half(c.halfTextures) {}
+              lights(c.staticLights), masks(c.surfaceMasks), virtualTerrain(c.virtualTerrain), half(c.halfTextures) {}
         bool operator==(const UploadSettings&) const = default;
     };
     struct Dataset {
@@ -296,6 +300,8 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
         world::TerrainHeightfield terrain, mountainCasters;
         std::vector<float> waterHeights; // of the game's own water, by viewer::CellGridIndex
         std::unique_ptr<viewer::LandPass> land;
+        std::unique_ptr<viewer::VirtualTerrainPass> virtualTerrain;
+        bool verifiedTerrain{};
         pipeline::AtlasUpload atlas, normals, pbr;
         std::vector<std::vector<std::uint8_t>> glowBlobs;
         std::size_t glowMappedMaterials{};

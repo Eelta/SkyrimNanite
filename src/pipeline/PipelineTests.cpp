@@ -2269,7 +2269,11 @@ TEST_CASE("Pinned atlas bakes reject unknown adapters and invalidate default-dev
     {
         REQUIRE(desc.VendorId == 0x1414);
         REQUIRE(SetEnvironmentVariableW(key, nullptr));
-        CHECK(bake().pixels == cold.pixels);
+        // Keep the full byte comparison, but avoid formatting both raw BC3
+        // vectors as console text in a verbose Catch2 run.
+        const auto reused = bake();
+        CAPTURE(reused.pixels.size(), cold.pixels.size());
+        CHECK((reused.pixels == cold.pixels));
         CHECK(reuse.hits == 1);
         return; // Hardware pinning requires a hardware test run.
     }

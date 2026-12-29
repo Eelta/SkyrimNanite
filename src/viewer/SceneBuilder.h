@@ -87,6 +87,9 @@ namespace snan::viewer
         std::uint32_t worldFlags = 0;    // SWLD REFR record flags (e.g. 0x400 Persistent, 0x10000 IsFullLOD)
         std::int16_t cellX = 0;
         std::int16_t cellY = 0;
+        std::uint32_t baseFormId = 0;
+        std::array<float, 3> rotation{};
+        float scale = 1.0f;
     };
 
     struct UnresolvedParentSummary

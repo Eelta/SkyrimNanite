@@ -7,6 +7,10 @@
 
 namespace snan::viewer
 {
+    // Shared by the test executable, viewer --warp, and statically linked renderer.
+    // Set once at process startup. The SKSE renderer uses the game's device.
+    inline bool standaloneWarpOnly = false;
+
     inline bool TestSwitch(const wchar_t* name)
     {
         wchar_t value[2]{};
@@ -16,8 +20,8 @@ namespace snan::viewer
     // Test suites make dozens of devices. As debug devices on the display adapter
     // they exhausted the NVIDIA driver and stopped the PC (0x116), so tests get
     // software devices (WARP) without the debug layer. Every test program sets
-    // SNAN_TEST_D3D11_WARP=1 for itself unless SNAN_TEST_D3D11_HW=1 asks for the
-    // real adapter. SNAN_TEST_D3D11_DEBUG=1 brings back the debug layer.
+    // standaloneWarpOnly and SNAN_TEST_D3D11_WARP=1 unless built with
+    // SNAN_HARDWARE_TESTS=ON and SNAN_TEST_D3D11_HW=1.
     // With neither switch set, the viewer and tools choose as before.
     struct StandaloneChoice
     {
@@ -37,7 +41,12 @@ namespace snan::viewer
     // back to the default adapter if the requested hardware is missing.
     inline HRESULT CreateStandaloneDevice(UINT& flags, ID3D11Device** device, ID3D11DeviceContext** context)
     {
-        const auto choice = ChooseStandaloneDevice(flags);
+        auto choice = ChooseStandaloneDevice(flags);
+        if (standaloneWarpOnly) {
+            choice.software = true;
+            if (!TestSwitch(L"SNAN_TEST_D3D11_DEBUG"))
+                choice.flags &= ~static_cast<UINT>(D3D11_CREATE_DEVICE_DEBUG);
+        }
         flags = choice.flags;
         Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
         if (!choice.software) {
@@ -52,16 +61,8 @@ namespace snan::viewer
             return D3D11CreateDevice(adapter.Get(), driver, nullptr, flags, levels + start, 2 - start,
                 D3D11_SDK_VERSION, device, nullptr, context);
         };
-        auto tryLevels = [&] {
-            const HRESULT hr = create(0);
-            return hr == E_INVALIDARG ? create(1) : hr;
-        };
-        HRESULT hr = tryLevels();
-        if (FAILED(hr) && (flags & D3D11_CREATE_DEVICE_DEBUG)) {
-            flags &= ~static_cast<UINT>(D3D11_CREATE_DEVICE_DEBUG);
-            hr = tryLevels();
-        }
-        return hr;
+        const HRESULT hr = create(0);
+        return hr == E_INVALIDARG ? create(1) : hr;
     }
 
     // Standalone benchmarks can travel with a matching Shaders directory. The

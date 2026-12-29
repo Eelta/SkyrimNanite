@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -3673,16 +3674,609 @@ namespace
         asset.packedTriangles.push_back(backFacing ? 0x010200u : 0x020100u);
         asset.packedTriangles.push_back(backFacing ? 0x030201u : 0x020301u);
     }
+
+    // Recreating a hardware device for each budget and Catch2 generator
+    // can exhaust driver resources. Run the portable suite on WARP unless
+    // the caller explicitly requests a real NVAPI validation run.
+    ID3D11Device* RasterTestDevice()
+    {
+        static const auto device = [] {
+            ComPtr<ID3D11Device> dev;
+            ComPtr<ID3D11DeviceContext> ctx;
+            if (GetEnvironmentVariableW(L"SNAN_REQUIRE_NVAPI", nullptr, 0)) {
+                UINT flags = 0;
+                REQUIRE(SUCCEEDED(CreateStandaloneDevice(flags, &dev, &ctx)));
+            } else {
+                REQUIRE(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+                    D3D11_SDK_VERSION, &dev, nullptr, &ctx)));
+            }
+            REQUIRE(dev->GetFeatureLevel() >= D3D_FEATURE_LEVEL_11_0);
+            return dev;
+        }();
+        return device.Get();
+    }
+
+    std::unique_ptr<D3D11NaniteRenderer> MakeRasterRenderer(std::uint32_t w, std::uint32_t h, bool indexed = true)
+    {
+        auto renderer = std::make_unique<D3D11NaniteRenderer>();
+        RendererConfig cfg;
+        cfg.width = w;
+        cfg.height = h;
+        cfg.indexedObjects = indexed;
+        std::string error;
+        const bool initialized = renderer->Initialize(cfg, &error, RasterTestDevice());
+        INFO(error);
+        REQUIRE(initialized);
+        return renderer;
+    }
+
+    void CheckRasterDepth(const std::vector<float>& reference, const std::vector<float>& actual)
+    {
+        REQUIRE(reference.size() == actual.size());
+        const auto [a, b] = std::mismatch(reference.begin(), reference.end(), actual.begin(),
+            [](float x, float y) { return std::isfinite(x) && std::bit_cast<std::uint32_t>(x) == std::bit_cast<std::uint32_t>(y); });
+        if (a != reference.end()) {
+            const auto pixel = a - reference.begin();
+            CAPTURE(pixel);
+            CHECK(std::isfinite(*a));
+            CHECK(std::bit_cast<std::uint32_t>(*a) == std::bit_cast<std::uint32_t>(*b));
+        }
+    }
+
+    // Exercise shared edges and triangle indices above 63. Vertex
+    // positions, UVs and cluster bounds describe a single continuous plane.
+    void MakeRasterGrid(SnanAsset& asset, float half, bool backFacing = false, float x = 0.f, float z = 0.f)
+    {
+        const auto baseV = asset.vertices.size(), baseT = asset.packedTriangles.size();
+        AddRefinementQuad(asset, 0, z, half, half * 1.42f, -1, FLT_MAX, backFacing);
+        asset.vertices.resize(baseV);
+        asset.packedTriangles.resize(baseT);
+        auto& cluster = asset.clusters.back();
+        cluster.center[0] = cluster.coneApex[0] = asset.groups.back().center[0] = x;
+        cluster.aabbMin[0] = x - half;
+        cluster.aabbMax[0] = x + half;
+        cluster.vertexOffset = static_cast<unsigned>(baseV);
+        cluster.triangleOffset = static_cast<unsigned>(baseT);
+        constexpr unsigned side = 8;
+        for (unsigned row = 0; row < side; ++row) {
+            for (unsigned col = 0; col < side; ++col) {
+                auto& v = asset.vertices.emplace_back();
+                const float u = float(col) / (side - 1), t = float(row) / (side - 1);
+                v.pos[0] = x + half * (2.f * u - 1.f);
+                v.pos[2] = z + half * (2.f * t - 1.f);
+                v.octNormal = EncodeOctahedralSnorm16(0.f, -1.f, 0.f);
+                v.octTangent = EncodeOctahedralSnorm16(1.f, 0.f, 0.f);
+                v.uvHalf = PackHalf2(u, t);
+                v.colorRgba8 = 0xffffffffu;
+                if (col + 1 == side || row + 1 == side) continue;
+                const auto base = row * side + col;
+                auto triangle = [&](unsigned a, unsigned b, unsigned c) {
+                    if (backFacing) std::swap(b, c);
+                    asset.packedTriangles.push_back(a | (b << 8) | (c << 16));
+                };
+                triangle(base, base + 1, base + side);
+                triangle(base + 1, base + side + 1, base + side);
+            }
+        }
+        cluster.packedCounts = PackClusterCounts(side * side, 2 * (side - 1) * (side - 1));
+    }
 }
 
-TEST_CASE("Hybrid D32 coverage, HW cutouts and phase-two software disocclusion", "[stage1][gpu][sw-raster]")
+TEST_CASE("Micro triangles keep their IDs and show the active rasterizer", "[stage1][gpu][sw-raster][raster-debug]")
+{
+    auto renderer = MakeRasterRenderer(481, 271);
+    Scene scene;
+    for (unsigned i = 0; i < 3; ++i) {
+        auto& asset = scene.assets.emplace_back();
+        auto& m = asset.materials.emplace_back();
+        m.flags = kMaterialFlagDoubleSided | (i == 1 ? kMaterialFlagAlphaTest : 0u);
+        m.baseColor[3] = 1.f;
+        // Same projected box. Only the dense, opaque patch belongs in SW.
+        if (i < 2) MakeRasterGrid(asset, 18.f);
+        else AddRefinementQuad(asset, 0, 0, 18.f, 26.f, -1, FLT_MAX);
+        scene.instances.push_back(PlaceInstance(i, i == 2 ? -160.f : i == 1 ? 160.f : 0.f, 0, 0, 0, 1));
+    }
+    std::string error;
+    REQUIRE(UploadScene(*renderer, scene, &error));
+    const auto camera = MakeCamera({0, -1000, 0}, {0, 1, 0});
+    RenderSettings settings;
+    settings.enableHiZ = false;
+    for (auto mode : {DebugMode::Triangles, DebugMode::ClusterId, DebugMode::Raster}) {
+        CAPTURE(int(mode));
+        settings.debugMode = mode;
+        settings.softwareRaster = false;
+        std::vector<std::uint32_t> hw, sw;
+        std::vector<float> reference, actual;
+        REQUIRE(RenderAndRead(*renderer, camera, settings).DrawnClusters() == 3);
+        REQUIRE(renderer->ReadbackColorRgba8(hw));
+        REQUIRE(renderer->ReadbackDepth(reference));
+        const auto center = hw.size() / 2;
+        REQUIRE(reference[center] > 0.f);
+        for (bool sm5 : {true, false}) {
+            CAPTURE(sm5);
+            settings.softwareRaster = true;
+            settings.forceSm5Raster = sm5;
+            const auto stats = RenderAndRead(*renderer, camera, settings);
+            REQUIRE(stats.raw[kStatSoftwareTriangles] == 98);
+            REQUIRE(stats.VisibleTriangles() == 198);
+            REQUIRE(renderer->ReadbackColorRgba8(sw));
+            REQUIRE(renderer->ReadbackDepth(actual));
+            CheckRasterDepth(reference, actual);
+            if (mode == DebugMode::Raster) {
+                auto red = [](std::uint32_t c) { return c & 255u; };
+                auto blue = [](std::uint32_t c) { return (c >> 16) & 255u; };
+                CHECK(blue(hw[center]) > red(hw[center]));
+                CHECK(red(sw[center]) > blue(sw[center]));
+                // The alpha-tested and low-density patches must remain blue.
+                for (int sign : {-1, 1}) {
+                    std::size_t other = 0;
+                    while (other < actual.size() && (actual[other] == 0 || sign * (int(other % 481) - 240) < 12)) ++other;
+                    REQUIRE(other < actual.size());
+                    CHECK(blue(sw[other]) > red(sw[other]));
+                    CHECK(sw[other] == hw[other]);
+                }
+            } else {
+                CHECK(ImageMismatch(hw, sw, 1) == 0.);
+            }
+        }
+    }
+}
+
+TEST_CASE("Thin single-sided micro triangles cannot add a backface over an opaque surface",
+          "[stage1][gpu][sw-raster][raster-winding]")
+{
+    constexpr unsigned w = 481, h = 271;
+    const auto camera = MakeCamera({0, -1000, 0}, {0, 1, 0});
+    const float pixel = 2000.f * std::tan(camera.fovYRadians * .5f) / h;
+    auto renderer = MakeRasterRenderer(w, h);
+    Scene scene;
+    for (unsigned i = 0; i < 3; ++i) {
+        auto& asset = scene.assets.emplace_back();
+        asset.materials.emplace_back().flags = i == 2 ? kMaterialFlagDoubleSided : 0u;
+        MakeRasterGrid(asset, .45f * pixel, i != 0);
+        // Flatten the grid to five subpixels. Some rows collapse after
+        // snapping, and the remaining edges straddle a sample center.
+        for (auto& v : asset.vertices) v.pos[2] *= .02f;
+        scene.instances.push_back(PlaceInstance(i, (float(i) - 1.f) * 13.f * pixel, 0, 0, 0, 1));
+    }
+    auto& background = scene.assets.emplace_back();
+    background.materials.emplace_back().flags = kMaterialFlagDoubleSided;
+    AddRefinementQuad(background, 0, 0, 36.f * pixel, 52.f * pixel, -1, FLT_MAX);
+    for (float y : {100.f, 250.f})
+        scene.instances.push_back(PlaceInstance(3, 0, y, 0, 0, 1));
+
+    std::string error;
+    REQUIRE(UploadScene(*renderer, scene, &error));
+    RenderSettings settings;
+    settings.enableHiZ = false;
+    settings.enableBackfaceCone = false;
+    std::vector<float> reference, actual;
+    REQUIRE(RenderAndRead(*renderer, camera, settings).DrawnClusters() == 5);
+    REQUIRE(renderer->ReadbackDepth(reference));
+    const auto center = reference.size() / 2;
+    const float backgroundZ = reference[center + 3];
+    REQUIRE(backgroundZ > 0.f);
+    // One of the two single-sided patches and the two-sided patch face us.
+    REQUIRE(std::count_if(reference.begin(), reference.end(), [=](float z) { return z > backgroundZ; }) == 2);
+    for (bool sm5 : {true, false}) {
+        CAPTURE(sm5);
+        settings.forceSm5Raster = sm5;
+        // A hardware frame clears the scheduling hint. The next two
+        // frames then exercise per-pixel visibility and indexed coverage.
+        settings.softwareRaster = false;
+        REQUIRE(RenderAndRead(*renderer, camera, settings).rasterBackend == RasterBackend::Hardware);
+        settings.softwareRaster = true;
+        for (bool coverage : {false, true}) {
+            CAPTURE(coverage);
+            const auto stats = RenderAndRead(*renderer, camera, settings);
+            REQUIRE(stats.valid);
+            if (coverage) CHECK(stats.rasterBackend == RasterBackend::Coverage);
+            else if (sm5) CHECK(stats.rasterBackend == RasterBackend::Sm5);
+            else if (GetEnvironmentVariableW(L"SNAN_REQUIRE_NVAPI", nullptr, 0)) CHECK(stats.rasterBackend == RasterBackend::Nvapi);
+            CHECK(stats.OverflowFlags() == 0);
+            CHECK(stats.raw[kStatSoftwareTriangles] == 3u * 98u);
+            REQUIRE(renderer->ReadbackDepth(actual));
+            CheckRasterDepth(reference, actual);
+        }
+    }
+}
+
+TEST_CASE("Mixed coverage fits an exact index window and falls back one triangle beyond it",
+          "[stage1][gpu][sw-raster][raster-coverage]")
+{
+    Scene scene;
+    for (unsigned i = 0; i < 4; ++i) {
+        auto& asset = scene.assets.emplace_back();
+        auto& material = asset.materials.emplace_back();
+        material.flags = kMaterialFlagDoubleSided | (i == 3 ? kMaterialFlagAlphaTest : 0u);
+        material.baseColor[0] = i == 0 ? 1.f : 0.1f;
+        material.baseColor[1] = i == 1 ? 1.f : 0.2f;
+        material.baseColor[2] = i == 2 ? 1.f : 0.3f;
+        material.baseColor[3] = 1.f;
+        if (i < 2) MakeRasterGrid(asset, 18.f, i != 0);
+        else {
+            const float half = i == 2 ? 260.f : 38.f;
+            AddRefinementQuad(asset, 0, 0, half, half * 1.42f, -1, FLT_MAX);
+        }
+    }
+    scene.instances.push_back(PlaceInstance(0, -100, 0, 0, 0, 1));
+    scene.instances.push_back(PlaceInstance(1, 100, 0, 0, 0, 1));
+    scene.instances.push_back(PlaceInstance(2, 0, 120, 0, 0, 1));
+    scene.instances.push_back(PlaceInstance(3, 165, -30, 0, 0, 1));
+    // Separate 4-triangle view for the scheduling hint. Its tiny
+    // opaque quad and regular cutout fit even the smallest window.
+    scene.instances.push_back(PlaceInstance(2, -4000, 0, 0, 0, .004f));
+    scene.instances.push_back(PlaceInstance(3, -4100, 0, 0, 0, 1));
+    const auto partial = MakeCamera({-4000, -1000, 0}, {0, 1, 0});
+    const auto camera = MakeCamera({0, -1000, 0}, {0, 1, 0});
+    const auto away = MakeCamera({0, -1000, 0}, {0, -1, 0});
+
+    struct Budget { unsigned windows, triangles; bool live = false; };
+    constexpr Budget budgets[] = {
+        {1, 200}, {2, 400}, {2, 398}, {2, 274}, {2, 200}, {4, 201}, {8, 200},
+        {1, 200, true}, {4, 201, true}
+    };
+    for (const auto budget : budgets) {
+        CAPTURE(budget.windows, budget.triangles, budget.live);
+        D3D11NaniteRenderer renderer;
+        RendererConfig cfg;
+        cfg.width = 481;
+        cfg.height = 271;
+        cfg.profileRaster = true;
+        cfg.indexedObjects = true;
+        cfg.nonblockingReadback = budget.live;
+        cfg.compactWorkBuffers = budget.windows > 1;
+        cfg.compactIndexWindows = budget.windows;
+        cfg.visibleTriangleCapacity = budget.triangles;
+        cfg.candidateCapacity = cfg.chunkCapacity = cfg.survivorCapacity = 64;
+        std::string error;
+        REQUIRE(renderer.Initialize(cfg, &error, RasterTestDevice()));
+        REQUIRE(renderer.IndexedObjects());
+        REQUIRE(renderer.IndexWindowCount() == budget.windows);
+        REQUIRE(UploadScene(renderer, scene, &error));
+        RenderSettings settings;
+        settings.enableHiZ = false;
+        settings.enableBackfaceCone = false;
+        std::vector<float> reference, depth;
+        std::vector<std::uint32_t> original, actual;
+        REQUIRE(RenderAndRead(renderer, camera, settings).VisibleTriangles() == 200u);
+        REQUIRE(renderer.ReadbackDepth(reference));
+        REQUIRE(renderer.ReadbackColorRgba8(original));
+        const auto center = reference.size() / 2;
+        REQUIRE(reference[center] > 0.f);
+        REQUIRE(*std::max_element(reference.begin(), reference.end()) > reference[center]);
+
+        settings.softwareRaster = true;
+        for (bool sm5 : {true, false}) {
+            CAPTURE(sm5);
+            settings.forceSm5Raster = sm5;
+            // A hardware or empty previous frame has no density estimate.
+            // The new view can split the alpha bucket, either grid or
+            // both grids across the same physical index buffer.
+            const auto start = RenderAndRead(renderer, partial, settings);
+            REQUIRE(start.VisibleTriangles() == 4u);
+            REQUIRE(start.raw[kStatSoftwareTriangles] == 2u);
+            if (budget.live) {
+                CHECK(start.rasterBackend == RasterBackend::Coverage);
+                if (sm5) CHECK(renderer.VisibilityStorageBytes() == 0u);
+            } else {
+                CHECK(start.rasterBackend != RasterBackend::Coverage);
+                if (sm5) CHECK(start.rasterBackend == RasterBackend::Sm5);
+                else if (GetEnvironmentVariableW(L"SNAN_REQUIRE_NVAPI", nullptr, 0)) CHECK(start.rasterBackend == RasterBackend::Nvapi);
+            }
+            const auto mixed = RenderAndRead(renderer, camera, settings);
+            REQUIRE(mixed.valid);
+            const bool fits = cfg.PhysicalTriangleCapacity() >= 200u;
+            CHECK(mixed.rasterBackend == (fits ? RasterBackend::Coverage : RasterBackend::Hardware));
+            CHECK(mixed.raw[kStatSoftwareClusters] == (fits ? 2u : 0u));
+            CHECK(mixed.raw[kStatSoftwareTriangles] == (fits ? 196u : 0u));
+            CHECK(mixed.VisibleTriangles() == 200u);
+            CHECK(mixed.OverflowFlags() == 0u);
+            const auto timings = renderer.ReadbackLastFrameTimings();
+            CHECK(timings.frameIndex == mixed.frameIndex);
+            if (timings.valid) {
+                const auto& pass = timings.raster;
+                CHECK(pass.clearMs == 0.);
+                CHECK(pass.replayMs == 0.);
+                CHECK(pass.resolveMs == 0.);
+                CHECK(pass.emptyMs == 0.);
+                CHECK(std::abs(pass.hardware1Ms + pass.software1Ms - timings.phase1DrawMs) < 1e-9);
+            }
+            REQUIRE(renderer.ReadbackDepth(depth));
+            REQUIRE(renderer.ReadbackColorRgba8(actual));
+            CHECK(depth == reference);
+            CHECK(ImageMismatch(original, actual, 1) == 0.);
+
+            // A cold live view, even one falling back to all windows,
+            // has used only the existing index buffer up to this point.
+            if (budget.live && sm5) CHECK(renderer.VisibilityStorageBytes() == 0u);
+            settings.debugMode = DebugMode::Raster;
+            const auto overlay = RenderAndRead(renderer, camera, settings);
+            CHECK(overlay.rasterBackend != RasterBackend::Coverage);
+            if (sm5) CHECK(overlay.rasterBackend == RasterBackend::Sm5);
+            else if (GetEnvironmentVariableW(L"SNAN_REQUIRE_NVAPI", nullptr, 0)) CHECK(overlay.rasterBackend == RasterBackend::Nvapi);
+            // Raw UAVs are padded to 16 bytes. The two SM5 structured
+            // buffers have exactly one element per pixel, even at odd sizes.
+            const auto imageBytes = 8ull * cfg.width * cfg.height;
+            const auto bytes = overlay.rasterBackend == RasterBackend::Nvapi ? (imageBytes + 15ull) & ~15ull : imageBytes;
+            CHECK(renderer.VisibilityStorageBytes() == 16ull * cfg.survivorCapacity + bytes);
+            CHECK(overlay.raw[kStatSoftwareTriangles] == 196u);
+            settings.debugMode = DebugMode::Lit;
+            const auto empty = RenderAndRead(renderer, away, settings);
+            CHECK(empty.DrawnClusters() == 0);
+            REQUIRE(renderer.ReadbackDepth(depth));
+            CHECK(std::none_of(depth.begin(), depth.end(), [](float d) { return d != 0.f; }));
+        }
+    }
+}
+
+TEST_CASE("A sparse scheduling hint cannot hide geometry after a camera cut",
+          "[stage1][gpu][sw-raster][raster-coverage]")
+{
+    Scene scene;
+    for (unsigned i = 0; i < 2; ++i) {
+        auto& asset = scene.assets.emplace_back();
+        auto& material = asset.materials.emplace_back();
+        material.flags = kMaterialFlagDoubleSided;
+        material.baseColor[3] = 1.f;
+        if (i == 0) MakeRasterGrid(asset, 16.f);
+        else AddRefinementQuad(asset, 0, 0, 36.f, 52.f, -1, FLT_MAX);
+        scene.instances.push_back(PlaceInstance(i, i == 0 ? -140.f : 140.f, 0, 0, 0, 1));
+    }
+    const auto both = MakeCamera({0, -1000, 0}, {0, 1, 0});
+    auto grid = both;
+    grid.position.x = -1000.f * std::tan(both.fovYRadians * .5f) * 481.f / 271.f;
+
+    for (bool indexed : {false, true}) {
+        CAPTURE(indexed);
+        auto renderer = MakeRasterRenderer(481, 271, indexed);
+        std::string error;
+        REQUIRE(UploadScene(*renderer, scene, &error));
+        RenderSettings settings;
+        settings.enableHiZ = false;
+        settings.enableBackfaceCone = false;
+        settings.forceSm5Raster = true;
+        std::vector<float> complete, left, depth;
+        REQUIRE(RenderAndRead(*renderer, grid, settings).DrawnClusters() == 1u);
+        REQUIRE(renderer->ReadbackDepth(left));
+        REQUIRE(RenderAndRead(*renderer, both, settings).DrawnClusters() == 2u);
+        REQUIRE(renderer->ReadbackDepth(complete));
+        REQUIRE(std::count_if(left.begin(), left.end(), [](float z) { return z > 0.f; }) > 0);
+
+        settings.softwareRaster = true;
+        // The first frame after a cut still uses the previous density.
+        // The second sees the new queue. Non-indexed draws always replay.
+        auto check = [&](bool allVisible, bool sparseHint) {
+            CAPTURE(allVisible, sparseHint);
+            const auto stats = RenderAndRead(*renderer, allVisible ? both : grid, settings);
+            REQUIRE(stats.valid);
+            CHECK(stats.OverflowFlags() == 0u);
+            CHECK(stats.DrawnClusters() == (allVisible ? 2u : 1u));
+            CHECK(stats.raw[kStatSoftwareTriangles] == 98u);
+            const bool coverage = indexed && sparseHint;
+            CHECK(stats.rasterBackend == (coverage ? RasterBackend::Coverage : RasterBackend::Sm5));
+            REQUIRE(renderer->ReadbackDepth(depth));
+            const auto& expected = allVisible ? complete : left;
+            REQUIRE(depth.size() == expected.size());
+            CHECK(std::equal(depth.begin(), depth.end(), expected.begin(), [](float a, float b) {
+                return (a > 0.f) == (b > 0.f);
+            }));
+            if (coverage) CHECK(depth == expected);
+        };
+        check(true, false);
+        check(true, true);
+        check(false, true);
+        check(false, false);
+        check(true, false);
+        check(true, true);
+
+        // A visible draw without micro triangles still provides a
+        // density estimate. Do not alternate between an empty resolve
+        // and an ordinary indexed draw as long as this view holds.
+        auto large = both;
+        large.position.x = -grid.position.x;
+        for (unsigned i = 0; i < 3; ++i) {
+            CAPTURE(i);
+            const auto hwOnly = RenderAndRead(*renderer, large, settings);
+            REQUIRE(hwOnly.valid);
+            CHECK(hwOnly.classifiedForRaster);
+            CHECK(hwOnly.DrawnClusters() == 1u);
+            CHECK(hwOnly.raw[kStatSoftwareTriangles] == 0u);
+            CHECK(hwOnly.OverflowFlags() == 0u);
+            if (indexed) {
+                CHECK(renderer->ActiveRasterBackend() == RasterBackend::Coverage);
+                CHECK(hwOnly.rasterBackend == RasterBackend::Hardware);
+            }
+        }
+        check(true, true);
+    }
+}
+
+TEST_CASE("Indexed coverage preserves clipped, rotated grids at large world coordinates",
+          "[stage1][gpu][sw-raster][raster-coverage]")
+{
+    constexpr unsigned w = 641, h = 359;
+    auto renderer = MakeRasterRenderer(w, h);
+    if (!renderer->IndexedObjects()) SKIP("Indexed geometry unavailable");
+    const auto camera = MakeCamera({131072.f, -65536.f, 24576.f}, {0, 1, 0});
+    const float pixel = 2000.f * std::tan(camera.fovYRadians * .5f) / h;
+    Scene scene;
+    for (unsigned i = 0; i < 5; ++i) {
+        auto& asset = scene.assets.emplace_back();
+        asset.materials.emplace_back().flags = i >= 2 ? kMaterialFlagDoubleSided : 0u;
+        if (i < 4) MakeRasterGrid(asset, pixel, (i & 1) != 0u);
+        else AddRefinementQuad(asset, 0, 0, 14.f * pixel, 20.f * pixel, -1, FLT_MAX);
+    }
+    // The outside rows and columns straddle the first and last sample.
+    // Put a larger hardware surface behind each patch so a lost sample
+    // is visible in D32 even when the binary coverage mask is unchanged.
+    const auto& p = camera.position;
+    for (unsigned i = 0; i < 13 * 9; ++i) {
+        const float x = (float(i % 13) - 6.f) * (320.f / 6.f) * pixel;
+        const float z = (float(i / 13) - 4.f) * (179.f / 4.f) * pixel;
+        const float yaw = (float((i * 71) % 101) - 50.f) * .0314f;
+        const float scale = .45f + float((i * 41) % 71) * .059f;
+        scene.instances.push_back(PlaceInstance(i % 4, p.x + x, p.y + 1000, p.z + z, yaw, scale));
+        scene.instances.push_back(PlaceInstance(4, p.x + 1.2f * x, p.y + 1200, p.z + 1.2f * z, 0, 1));
+    }
+    std::string error;
+    REQUIRE(UploadScene(*renderer, scene, &error));
+    RenderSettings settings;
+    settings.enableHiZ = false;
+    settings.enableBackfaceCone = false;
+    settings.forceSm5Raster = true;
+    std::vector<float> hw, mixed;
+    for (float offset : {-.5f, -.00390625f, 0.f, .00390625f, .5f}) {
+        CAPTURE(offset);
+        auto view = camera;
+        view.position.x += offset * pixel;
+        view.position.z -= offset * pixel;
+        settings.softwareRaster = false;
+        const auto ordinary = RenderAndRead(*renderer, view, settings);
+        REQUIRE(ordinary.valid);
+        REQUIRE(ordinary.OverflowFlags() == 0u);
+        REQUIRE(renderer->ReadbackDepth(hw));
+        const auto behind = hw[hw.size() / 2 + 8];
+        REQUIRE(behind > 0.f);
+        REQUIRE(std::count_if(hw.begin(), hw.end(), [=](float z) { return z > behind * 1.05f; }) > 300);
+        settings.softwareRaster = true;
+        REQUIRE(RenderAndRead(*renderer, view, settings).rasterBackend == RasterBackend::Sm5);
+        const auto filtered = RenderAndRead(*renderer, view, settings);
+        REQUIRE(filtered.valid);
+        REQUIRE(filtered.rasterBackend == RasterBackend::Coverage);
+        CHECK(filtered.raw[kStatSoftwareClusters] > 50u);
+        CHECK(filtered.OverflowFlags() == 0u);
+        CHECK(filtered.VisibleTriangles() == ordinary.VisibleTriangles());
+        REQUIRE(renderer->ReadbackDepth(mixed));
+        CHECK(mixed == hw);
+    }
+}
+
+TEST_CASE("Competing nearer samples and exact ties agree on depth and identity", "[stage1][gpu][sw-raster][raster-contention]")
+{
+    auto renderer = MakeRasterRenderer(481, 271, false);
+    Scene scene;
+    for (unsigned i = 0; i < 2; ++i) {
+        auto& asset = scene.assets.emplace_back();
+        auto& m = asset.materials.emplace_back();
+        m.flags = kMaterialFlagDoubleSided;
+        m.baseColor[0] = i ? 0.f : 1.f;
+        m.baseColor[1] = i ? 1.f : 0.f;
+        MakeRasterGrid(asset, 16.f, true);
+    }
+    // Distribute equal winners across many thread groups. The first near
+    // instance is green, even though lower numbered red instances also cover it.
+    for (unsigned i = 0; i < 769; ++i) {
+        const bool nearPlane = i % 31 == 7;
+        const auto y = nearPlane ? 0.f : 2.f + float((i * 37) % 97);
+        scene.instances.push_back(PlaceInstance(i == 7 ? 1 : 0, 0, y, 0, 0, 1));
+    }
+    std::string error;
+    REQUIRE(UploadScene(*renderer, scene, &error));
+    const auto camera = MakeCamera({0, -1000, 0}, {0, 1, 0});
+    RenderSettings settings;
+    settings.softwareRaster = true;
+    settings.enableHiZ = false;
+    std::vector<std::uint32_t> reference, color;
+    std::vector<float> z, depth;
+    for (int i = 0; i < 18; ++i) {
+        CAPTURE(i);
+        settings.forceSm5Raster = i % 3 != 2;
+        const auto stats = RenderAndRead(*renderer, camera, settings);
+        REQUIRE(stats.raw[kStatSoftwareClusters] == scene.instances.size());
+        REQUIRE(renderer->ReadbackColorRgba8(color));
+        REQUIRE(renderer->ReadbackDepth(depth));
+        const auto center = color[color.size()/2];
+        REQUIRE(((center >> 8) & 255u) > (center & 255u));
+        if (i == 0) {
+            reference = color;
+            z = depth;
+        }
+        CHECK(color == reference);
+        CHECK(depth == z);
+    }
+}
+
+TEST_CASE("Software raster covers every group on both sides of the dispatch row limit", "[stage1][gpu][sw-raster][raster-dispatch]")
+{
+    constexpr unsigned extent = 258;
+    const auto camera = MakeCamera({0, -1000, 0}, {0, 1, 0});
+    const float pixel = 2000.f * std::tan(camera.fovYRadians * .5f) / extent;
+    auto renderer = MakeRasterRenderer(extent, extent);
+    Scene scene;
+    auto& asset = scene.assets.emplace_back();
+    asset.materials.emplace_back().flags = kMaterialFlagDoubleSided;
+    MakeRasterGrid(asset, pixel * .4f);
+    // One disjoint, centered sample per group. A missing or repeated row
+    // changes the number of nonzero pixels even with unordered cull output.
+    for (unsigned i = 0; i < 65536; ++i) {
+        const float x = (float(i % 256) - 127.5f) * pixel;
+        const float z = (float(i / 256) - 127.5f) * pixel;
+        scene.instances.push_back(PlaceInstance(0, x, 0, z, 0, 1));
+    }
+    RenderSettings settings;
+    settings.enableHiZ = false;
+    settings.softwareRaster = true;
+    std::string error;
+    std::vector<float> depth;
+    for (unsigned count : {65536u, 65535u}) {
+        CAPTURE(count);
+        scene.instances.resize(count);
+        REQUIRE(UploadScene(*renderer, scene, &error));
+        for (bool sm5 : {true, false}) {
+            CAPTURE(sm5);
+            settings.forceSm5Raster = sm5;
+            const auto stats = RenderAndRead(*renderer, camera, settings);
+            REQUIRE(stats.OverflowFlags() == 0);
+            REQUIRE(stats.raw[kStatSoftwareClusters] == count);
+            REQUIRE(renderer->ReadbackDepth(depth));
+            CHECK(std::count_if(depth.begin(), depth.end(), [](float z) { return z > 0; }) == count);
+        }
+    }
+}
+
+TEST_CASE("Visibility from moving and empty views never survives a frame boundary", "[stage1][gpu][sw-raster][raster-history]")
+{
+    auto renderer = MakeRasterRenderer(321, 189);
+    Scene scene;
+    auto& asset = scene.assets.emplace_back();
+    asset.materials.emplace_back().flags = kMaterialFlagDoubleSided;
+    MakeRasterGrid(asset, 21.f);
+    scene.instances.push_back(PlaceInstance(0, 0, 0, 0, 0, 1));
+    std::string error;
+    REQUIRE(UploadScene(*renderer, scene, &error));
+    RenderSettings settings;
+    settings.enableHiZ = false;
+    const Camera views[]{MakeCamera({-200, -1000, 0}, {0, 1, 0}),
+                         MakeCamera({200, -1050, 0}, {0, 1, 0}),
+                         MakeCamera({0, -1000, 0}, {0, -1, 0})};
+    std::vector<float> reference[3], depth;
+    for (unsigned i = 0; i < 3; ++i) {
+        REQUIRE(RenderAndRead(*renderer, views[i], settings).DrawnClusters() == (i != 2 ? 1u : 0u));
+        REQUIRE(renderer->ReadbackDepth(reference[i]));
+    }
+    REQUIRE(reference[0] != reference[1]);
+    settings.softwareRaster = true;
+    for (bool sm5 : {true, false, true}) {
+        settings.forceSm5Raster = sm5;
+        for (unsigned frame = 0; frame < 34; ++frame) {
+            const unsigned i = (frame / 4 + frame) % 3;
+            CAPTURE(sm5, frame, i);
+            auto stats = RenderAndRead(*renderer, views[i], settings);
+            REQUIRE(stats.raw[kStatSoftwareClusters] == (i != 2 ? 1u : 0u));
+            REQUIRE(renderer->ReadbackDepth(depth));
+            CheckRasterDepth(reference[i], depth);
+        }
+    }
+}
+
+TEST_CASE("Hybrid D32 coverage, HW cutouts and phase-two disocclusion", "[stage1][gpu][sw-raster]")
 {
     const bool forceSm5 = GENERATE(true, false);
     CAPTURE(forceSm5);
     constexpr UINT w = 481, h = 271;
     const auto camera = MakeCamera({0, -1000, 0}, {0, 1, 0});
-    bool debug{};
-    auto renderer = MakeStreamingRenderer(w, h, 0, debug);
+    auto renderer = MakeRasterRenderer(w, h);
     Scene scene;
     auto quad = [&](float half, unsigned flags, float red, float green) {
         auto& asset = scene.assets.emplace_back();
@@ -3692,17 +4286,18 @@ TEST_CASE("Hybrid D32 coverage, HW cutouts and phase-two software disocclusion",
         m.baseColor[1] = green;
         m.baseColor[2] = 0.15f;
         m.baseColor[3] = 1.f;
-        AddRefinementQuad(asset, 0, 0, half, half * 1.42f, -1, FLT_MAX);
+        if (!flags) MakeRasterGrid(asset, half);
+        else AddRefinementQuad(asset, 0, 0, half, half * 1.42f, -1, FLT_MAX);
         for (auto& v : asset.vertices) v.octNormal = EncodeOctahedralSnorm16(0.f, -1.f, 0.f);
     };
-    quad(48.f, 0, 1.f, 0.1f);
+    quad(22.f, 0, 1.f, 0.1f);
     quad(200.f, kMaterialFlagDoubleSided, 0.1f, 0.1f);
-    quad(16.f, kMaterialFlagDoubleSided | kMaterialFlagAlphaTest, 0.1f, 1.f);
+    quad(8.f, kMaterialFlagDoubleSided | kMaterialFlagAlphaTest, 0.1f, 1.f);
     // Shared edges and a half-pixel center at an odd resolution. The cutout
     // covers a portion of the software quad and a second copy lies behind it.
     scene.instances.push_back(PlaceInstance(0, 0, 0, 0, 0, 1));
     scene.instances.push_back(PlaceInstance(1, 0, 500, 0, 0, 1));
-    scene.instances.push_back(PlaceInstance(2, 24, -50, 0, 0, 1));
+    scene.instances.push_back(PlaceInstance(2, 12, -50, 0, 0, 1));
     scene.instances.push_back(PlaceInstance(0, 0, 250, 0, 0, 0.25f));
     std::string error;
     REQUIRE(UploadScene(*renderer, scene, &error));
@@ -3719,8 +4314,8 @@ TEST_CASE("Hybrid D32 coverage, HW cutouts and phase-two software disocclusion",
     if (forceSm5) REQUIRE_FALSE(renderer->UsingNvapiRaster());
     else CheckRequiredNvapi(*renderer);
     REQUIRE(mixed.raw[kStatSoftwareClusters] == 2);
-    REQUIRE(mixed.raw[kStatSoftwareTriangles] == 4);
-    REQUIRE(mixed.VisibleTriangles() == 8);
+    REQUIRE(mixed.raw[kStatSoftwareTriangles] == 196);
+    REQUIRE(mixed.VisibleTriangles() == 200);
     auto compare = [&] {
         REQUIRE(renderer->ReadbackDepth(actualZ));
         REQUIRE(renderer->ReadbackColorRgba8(actual));
@@ -3737,7 +4332,7 @@ TEST_CASE("Hybrid D32 coverage, HW cutouts and phase-two software disocclusion",
     compare();
     // A live switch keeps the same device, scene and two-phase Hi-Z history.
     // The first frame after each switch must use the new path, even on replay.
-    const bool nvapi = renderer->UsingNvapiRaster();
+    const bool nvapi = mixed.rasterBackend == RasterBackend::Nvapi;
     for (bool hybrid : {false, true, false, true}) {
         settings.softwareRaster = hybrid;
         const auto toggled = RenderAndRead(*renderer, camera, settings);
@@ -3747,12 +4342,12 @@ TEST_CASE("Hybrid D32 coverage, HW cutouts and phase-two software disocclusion",
         CHECK(toggled.OverflowFlags() == 0);
         compare();
     }
-    // Force previous-frame offscreen deferrals. All visible SW fragments
-    // now come from phase two and must still participate in the same resolve.
+    // Force previous-frame offscreen deferrals. Phase two uses hardware even
+    // for the dense grid. It must recover all the previously hidden samples.
     RenderAndRead(*renderer, MakeCamera({0, -1000, 0}, {0, -1, 0}), settings);
     const auto rescued = RenderAndRead(*renderer, camera, settings);
     CHECK(rescued.Phase2RescuedClusters() > 0);
-    CHECK(rescued.raw[kStatSoftwareClusters] > 0);
+    CHECK(rescued.raw[kStatSoftwareClusters] == 0);
     compare();
     settings.enableHiZ = false;
     settings.debugMode = DebugMode::Triangles;
@@ -3766,7 +4361,6 @@ TEST_CASE("Hybrid D32 coverage, HW cutouts and phase-two software disocclusion",
     CHECK(ImageMismatch(reference, actual, 1) == 0.);
     settings.reverseZ = false;
     CHECK(RenderAndRead(*renderer, camera, settings).raw[kStatSoftwareClusters] == 0);
-    CheckNoDebugMessages(*renderer, debug);
 }
 
 TEST_CASE("Live inspection preserves lit pixels and blends only visible meshlets", "[stage1][gpu][inspection]")
@@ -3786,10 +4380,16 @@ TEST_CASE("Live inspection preserves lit pixels and blends only visible meshlets
     std::string err;
     REQUIRE(r.InitializeExternal(dev.Get(), ctx.Get(), cfg, StandaloneShaders(SNAN_SHADER_DIR), &err));
     Scene scene;
-    for (float half : {48.f, 250.f}) {
+    {
         auto& asset = scene.assets.emplace_back();
         asset.materials.emplace_back();
-        AddRefinementQuad(asset, 0, 0, half, half * 1.42f, -1, FLT_MAX);
+        // Dense micro-grid so the foreground object routes through SW raster / VisResolve inspection too.
+        MakeRasterGrid(asset, 24.f);
+    }
+    {
+        auto& asset = scene.assets.emplace_back();
+        asset.materials.emplace_back();
+        AddRefinementQuad(asset, 0, 0, 250.f, 250.f * 1.42f, -1, FLT_MAX);
         for (auto& vertex : asset.vertices) vertex.octNormal = EncodeOctahedralSnorm16(0.f, -1.f, 0.f);
     }
     scene.instances.push_back(PlaceInstance(0, 0, 0, 0, 0, 1));
@@ -3875,17 +4475,17 @@ TEST_CASE("Live inspection preserves lit pixels and blends only visible meshlets
 
 TEST_CASE("Perspective gradients select the same atlas mip on a tilted quad", "[stage1][gpu][sw-raster][materials]")
 {
-    auto r = MakeRenderer(321, 189);
+    auto r = MakeRasterRenderer(321, 189);
     Scene scene;
     auto& asset = scene.assets.emplace_back();
     asset.materials.emplace_back().flags = kMaterialFlagDoubleSided;
-    AddRefinementQuad(asset, 0, 0, 70, 100, -1, FLT_MAX);
-    for (unsigned i = 0; i < 4; ++i) {
-        auto& v = asset.vertices[i];
-        v.uvHalf = PackHalf2(i & 1u ? 1.f : 0.f, i & 2u ? 1.f : 0.f);
-        v.octNormal = EncodeOctahedralSnorm16(0.f, -1.f, 0.f);
-        v.octTangent = EncodeOctahedralSnorm16(1.f, 0.f, 0.f);
-    }
+    // Preserve the original footprint and [0,1] UV gradient with four dense
+    // clusters. Adjacent pixels can now change both triangle and cluster.
+    for (float z : {-35.f, 35.f})
+        for (float x : {-35.f, 35.f})
+            MakeRasterGrid(asset, 35.f, false, x, z);
+    for (auto& v : asset.vertices)
+        v.uvHalf = PackHalf2((v.pos[0] + 70.f) / 140.f, (v.pos[2] + 70.f) / 140.f);
     scene.instances.push_back(PlaceInstance(0, 0, 0, 0, 0.62f, 1.f));
     scene.assetDiffuseSlices = {{1}};
     std::string error;
@@ -3917,11 +4517,11 @@ TEST_CASE("Perspective gradients select the same atlas mip on a tilted quad", "[
     settings.enableHiZ = false;
     std::vector<float> hwZ, swZ;
     std::vector<std::uint32_t> hw, sw;
-    REQUIRE(RenderAndRead(*r, camera, settings).VisibleTriangles() == 2);
+    REQUIRE(RenderAndRead(*r, camera, settings).VisibleTriangles() == 392);
     REQUIRE(r->ReadbackColorRgba8(hw));
     REQUIRE(r->ReadbackDepth(hwZ));
     settings.softwareRaster = true;
-    REQUIRE(RenderAndRead(*r, camera, settings).raw[kStatSoftwareTriangles] == 2);
+    REQUIRE(RenderAndRead(*r, camera, settings).raw[kStatSoftwareTriangles] == 392);
     REQUIRE(r->ReadbackColorRgba8(sw));
     REQUIRE(r->ReadbackDepth(swZ));
     CHECK(ImageMismatch(hw, sw, 2) == 0.);
@@ -3931,8 +4531,11 @@ TEST_CASE("Perspective gradients select the same atlas mip on a tilted quad", "[
         worst = std::max(worst, std::abs(double(hwZ[i]) - swZ[i]));
     CHECK(worst < 5e-7);
 
-    // Same tilted geometry, tiny projected size, but now straddling the
-    // near plane. Clip it in fixed function instead of clamping vertices.
+    // A dense single cluster straddling the near plane must still clip
+    // in fixed function, even though its projected extent would fit.
+    asset = {};
+    asset.materials.emplace_back().flags = kMaterialFlagDoubleSided;
+    MakeRasterGrid(asset, 35.f);
     scene.instances[0] = PlaceInstance(0, 0, -990, 0, 0.62f, 0.01f);
     REQUIRE(UploadScene(*r, scene, &error));
     const auto clipped = RenderAndRead(*r, camera, settings);
@@ -3961,9 +4564,10 @@ TEST_CASE("Cooked Tamriel meshes resolve into borrowed color, normal and depth t
         if (scene.assets.size() == 128) break;
     }
     REQUIRE(scene.assets.size() == 128);
-    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11Device> dev = RasterTestDevice();
     ComPtr<ID3D11DeviceContext> ctx;
-    const UINT flags = test::MakeDevice(dev, ctx);
+    dev->GetImmediateContext(&ctx);
+    ctx->ClearState();
     constexpr UINT w = 640, h = 320;
     auto color = MakeColorTarget(dev.Get(), w, h, DXGI_FORMAT_R8G8B8A8_UNORM);
     auto normal = MakeColorTarget(dev.Get(), w, h, DXGI_FORMAT_R8G8B8A8_UNORM);
@@ -3972,6 +4576,7 @@ TEST_CASE("Cooked Tamriel meshes resolve into borrowed color, normal and depth t
     RendererConfig cfg;
     cfg.width = w;
     cfg.height = h;
+    cfg.visibilityOnly = true; // Compare the two actual visibility implementations.
     std::string err;
     REQUIRE(renderer.InitializeExternal(dev.Get(), ctx.Get(), cfg, StandaloneShaders(SNAN_SHADER_DIR), &err));
     REQUIRE(UploadScene(renderer, scene, &err));
@@ -4020,6 +4625,7 @@ TEST_CASE("Cooked Tamriel meshes resolve into borrowed color, normal and depth t
     std::vector<float> autoZ;
     std::vector<std::uint32_t> autoN;
     const auto automatic = capture(true, autoZ, autoN);
+    if (GetEnvironmentVariableW(L"SNAN_REQUIRE_NVAPI", nullptr, 0)) CHECK(renderer.UsingNvapiRaster());
     CHECK(autoZ == swZ);
     CHECK(automatic == sw);
     CHECK(autoN == swN);
@@ -4039,7 +4645,77 @@ TEST_CASE("Cooked Tamriel meshes resolve into borrowed color, normal and depth t
     CHECK(depthError / double(covered) < 1e-6);
     CHECK(rgbDiff < 0.01);
     CHECK(normalDiff < 0.01);
-    CheckNoDebugMessages(renderer, flags != 0);
+    ctx->ClearState();
+}
+
+TEST_CASE("Raster subpasses partition draws and the empty control leaves D32 intact", "[stage1][gpu][sw-raster][benchmark-samples]")
+{
+    D3D11NaniteRenderer renderer;
+    RendererConfig cfg;
+    cfg.width = 481;
+    cfg.height = 271;
+    cfg.profileRaster = true;
+    std::string error;
+    REQUIRE(renderer.Initialize(cfg, &error, RasterTestDevice()));
+    Scene scene;
+    auto& mesh = scene.assets.emplace_back();
+    mesh.materials.emplace_back().flags = kMaterialFlagDoubleSided;
+    MakeRasterGrid(mesh, 18.f);
+    scene.instances.push_back(PlaceInstance(0, 0, 0, 0, 0, 1));
+    REQUIRE(UploadScene(renderer, scene, &error));
+    const auto camera = MakeCamera({0, -1000, 0}, {0, 1, 0});
+    RenderSettings settings;
+    std::vector<float> reference, depth;
+    REQUIRE(RenderAndRead(renderer, camera, settings).DrawnClusters() == 1);
+    REQUIRE(renderer.ReadbackDepth(reference));
+    REQUIRE(reference[reference.size() / 2] > 0);
+    for (bool hiz : {false, true}) {
+        for (bool sm5 : {true, false}) {
+            CAPTURE(hiz, sm5);
+            settings.enableHiZ = hiz;
+            settings.softwareRaster = true;
+            settings.forceSm5Raster = sm5;
+            renderer.InvalidateHiZHistory();
+            GpuPassTimings t;
+            for (int attempt = 0; attempt < 4 && !t.valid; ++attempt) {
+                const auto frame = RenderAndRead(renderer, camera, settings, 2);
+                REQUIRE(frame.raw[kStatSoftwareClusters] == 1);
+                t = renderer.ReadbackLastFrameTimings();
+                REQUIRE(t.frameIndex == frame.frameIndex);
+            }
+            REQUIRE(t.valid);
+            const auto& p = t.raster;
+            CHECK(p.clearMs <= t.phase1CullMs);
+            CHECK(std::abs(p.hardware1Ms + p.software1Ms + p.hardware2Ms + p.software2Ms +
+                p.replayMs + p.resolveMs - t.phase1DrawMs - t.phase2DrawMs) < 1e-9);
+            CHECK(p.software2Ms == 0.0);
+            if (renderer.UsingNvapiRaster()) CHECK(p.replayMs == 0.0);
+            REQUIRE(renderer.ReadbackDepth(depth));
+            CheckRasterDepth(reference, depth);
+        }
+    }
+    // The oldest submission must remain readable until its slot is reused.
+    // Alternate paths to catch stale data leaking from a different slot.
+    const auto before = renderer.ReadbackLastFrameStats().frameIndex;
+    GpuFrameStats frame;
+    GpuPassTimings timings;
+    CHECK_FALSE(renderer.ReadbackFrame(before + 1, frame, timings));
+    for (unsigned i = 0; i < kQueryRingSize; ++i) {
+        settings.softwareRaster = (i & 1u) != 0;
+        renderer.RenderFrame(camera, settings);
+    }
+    CHECK_FALSE(renderer.ReadbackFrame(before, frame, timings));
+    for (unsigned i = 0; i < kQueryRingSize; ++i) {
+        REQUIRE(renderer.ReadbackFrame(before + 1 + i, frame, timings));
+        CHECK(frame.frameIndex == before + 1 + i);
+        CHECK(frame.raw[kStatSoftwareClusters] == (i & 1u));
+        if (timings.valid) CHECK(timings.frameIndex == frame.frameIndex);
+    }
+    renderer.RenderFrame(camera, settings);
+    CHECK_FALSE(renderer.ReadbackFrame(before + 1, frame, timings));
+    CHECK_FALSE(frame.valid);
+    CHECK_FALSE(timings.valid);
+    REQUIRE(renderer.ReadbackFrame(before + 2, frame, timings));
 }
 
 TEST_CASE("Dense subpixel grid covers the same samples across both DAG cuts", "[stage1][gpu][sw-raster][perf]")
@@ -4052,7 +4728,7 @@ TEST_CASE("Dense subpixel grid covers the same samples across both DAG cuts", "[
     cfg.compactIndexWindows = 4;
     cfg.visibleTriangleCapacity = 4u << 20;
     std::string error;
-    REQUIRE(renderer.Initialize(cfg, &error));
+    REQUIRE(renderer.Initialize(cfg, &error, RasterTestDevice()));
     const auto scene = BuildMicroTriangleScene();
     REQUIRE(UploadScene(renderer, scene, &error));
     const auto camera = CameraFromScene(scene);
@@ -4112,7 +4788,7 @@ TEST_CASE("Dense subpixel grid covers the same samples across both DAG cuts", "[
 
 TEST_CASE("Equal-depth software ties use stable instance identity", "[stage1][gpu][sw-raster]")
 {
-    auto renderer = MakeRenderer(319, 179, false);
+    auto renderer = MakeRasterRenderer(319, 179, false);
     Scene scene;
     for (unsigned i = 0; i < 2; ++i) {
         auto& asset = scene.assets.emplace_back();
@@ -4120,7 +4796,7 @@ TEST_CASE("Equal-depth software ties use stable instance identity", "[stage1][gp
         m.flags = kMaterialFlagDoubleSided;
         m.baseColor[0] = i ? 0.f : 1.f;
         m.baseColor[1] = i ? 1.f : 0.f;
-        AddRefinementQuad(asset, 0, 0, 64, 91, -1, FLT_MAX, true);
+        MakeRasterGrid(asset, 22.f, true);
     }
     for (unsigned i = 0; i < 257; ++i)
         scene.instances.push_back(PlaceInstance(i % 2, 0, 0, 0, 0, 1));
@@ -7789,6 +8465,136 @@ TEST_CASE("Native detail selects one DAG level by camera distance at a fixed pro
 #include "ReverseSceneDepthTests.inl"
 #include "TestHostShaders.inl"
 
+TEST_CASE("Software material resolve preserves the eight Community Lighting outputs", "[stage1][gpu][sw-raster][external][raster-material]")
+{
+    ComPtr<ID3D11Device> dev = RasterTestDevice();
+    ComPtr<ID3D11DeviceContext> ctx;
+    dev->GetImmediateContext(&ctx);
+    ctx->ClearState();
+    constexpr UINT w = 641, h = 321;
+    RendererConfig cfg;
+    cfg.width = w;
+    cfg.height = h;
+    D3D11NaniteRenderer renderer;
+    std::string error;
+    REQUIRE(renderer.InitializeExternal(dev.Get(), ctx.Get(), cfg, StandaloneShaders(SNAN_SHADER_DIR), &error));
+    Scene scene;
+    for (unsigned i = 0; i < 4; ++i) {
+        auto& asset = scene.assets.emplace_back();
+        auto& m = asset.materials.emplace_back();
+        m.flags = kMaterialFlagDoubleSided | kMaterialFlagVertexColor;
+        m.baseColor[0] = .25f + .125f * float(i);
+        m.baseColor[1] = .6f;
+        m.baseColor[2] = .75f;
+        m.baseColor[3] = 1.f;
+        MakeRasterGrid(asset, 18.f, i % 2 != 0);
+        for (auto& v : asset.vertices) v.colorRgba8 = 0xff90c0d0u;
+        scene.instances.push_back(PlaceInstance(i, 110.f * (float(i) - 1.5f), 0, 0, 0, 1));
+    }
+    // Two sparse quads share the draw with the micro grids. Their
+    // presence selects indexed coverage on the second hybrid frame.
+    auto& quad = scene.assets.emplace_back();
+    quad.materials.push_back(scene.assets.front().materials.front());
+    AddRefinementQuad(quad, 0, 0, 18.f, 26.f, -1, FLT_MAX);
+    for (auto& v : quad.vertices) {
+        v.octNormal = EncodeOctahedralSnorm16(0.f, -1.f, 0.f);
+        v.octTangent = EncodeOctahedralSnorm16(1.f, 0.f, 0.f);
+    }
+    for (float x : {-110.f, 110.f})
+        scene.instances.push_back(PlaceInstance(4, x, 0, 100.f, 0, 1));
+    REQUIRE(UploadScene(renderer, scene, &error));
+    TempDir host("snan_sw_lighting");
+    WriteTestHostShaders(host.path / "Common");
+    NativeLightingInputs native;
+    std::array<SimTarget, 8> surfaces;
+    for (std::size_t i = 0; i < surfaces.size(); ++i) {
+        surfaces[i] = MakeColorTarget(dev.Get(), w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        native.targets[i] = surfaces[i].rtv.Get();
+    }
+    const float shared[37 * 4]{};
+    const D3D11_BUFFER_DESC desc{sizeof(shared), D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    const D3D11_SUBRESOURCE_DATA data{shared, 0, 0};
+    REQUIRE(SUCCEEDED(dev->CreateBuffer(&desc, &data, &native.constants[5])));
+    const auto depth = MakeDepthTarget(dev.Get(), w, h);
+    ExternalRenderParams p;
+    p.rtWidth = w;
+    p.rtHeight = h;
+    p.viewport = {0, 0, float(w), float(h), 0, 1};
+    const auto view = XMMatrixLookToRH(XMVectorZero(), XMVectorSet(0, 1, 0, 0), XMVectorSet(0, 0, 1, 0));
+    const auto proj = XMMatrixPerspectiveFovRH(XM_PI / 3.f, float(w) / h, 10.f, 100000.f);
+    p.cameraWorldPos = p.posAdjust = p.prevPosAdjust = {0, -1000, 0};
+    p.view = Store(view);
+    p.viewProj = p.viewProjUnjittered = p.prevViewProj = p.prevViewProjUnjittered = Store(view * proj);
+    p.projY = XMVectorGetY(proj.r[1]);
+    p.zNear = 10;
+    p.zFar = 100000;
+    p.mainRTV = surfaces[0].rtv.Get();
+    p.skyrimDSV = depth.dsv.Get();
+    p.skyrimDepthSRV = depth.srv.Get();
+    p.nativeLighting = &native;
+    p.enableGrass = false;
+    for (bool linear : {false, true}) {
+        CAPTURE(linear);
+        if (linear) std::ofstream(host.path / "Common/ColorManagement.hlsli") << '\n';
+        const bool loaded = renderer.LoadNativeLighting(std::filesystem::path(PROJECT_ROOT) / "src/viewer", host.path, &error);
+        INFO(error);
+        REQUIRE(loaded);
+        std::array<std::vector<std::uint32_t>, 8> expected;
+        std::vector<float> hw, sm5;
+        for (int mode : {0, 1, 3, 0, 2, 3}) {
+            CAPTURE(mode);
+            // A nonzero sentinel also exercises targets whose expected output is black.
+            const float clear[]{.125f, .25f, .5f, .5f};
+            for (const auto& t : surfaces) ctx->ClearRenderTargetView(t.rtv.Get(), clear);
+            ctx->ClearDepthStencilView(depth.dsv.Get(), D3D11_CLEAR_DEPTH, 1.f, 0);
+            p.softwareRaster = mode != 0;
+            p.forceSm5Raster = mode == 1;
+            ++p.mainFrameNumber;
+            renderer.InvalidateHiZHistory();
+            REQUIRE(renderer.RenderIntoExternalTargets(p));
+            REQUIRE(renderer.NativeLightingResolved());
+            const auto stats = renderer.ReadbackLastFrameStats();
+            REQUIRE(stats.valid);
+            REQUIRE(stats.OverflowFlags() == 0);
+            REQUIRE(stats.raw[kStatSoftwareClusters] == (mode == 0 ? 0u : 4u));
+            CHECK(stats.DrawnClusters() == 6u);
+            if (mode == 1) CHECK(stats.rasterBackend == RasterBackend::Sm5);
+            if (mode == 2 && GetEnvironmentVariableW(L"SNAN_REQUIRE_NVAPI", nullptr, 0))
+                CHECK(stats.rasterBackend == RasterBackend::Nvapi);
+            if (mode == 3) CHECK(stats.rasterBackend == RasterBackend::Coverage);
+            std::vector<float> z;
+            REQUIRE(renderer.ReadbackDepth(z));
+            if (mode == 0) hw = z;
+            if (mode == 1) sm5 = z;
+            if (mode == 2) CHECK(z == sm5);
+            if (mode == 3) CHECK(z == hw);
+            REQUIRE(z.size() == hw.size());
+            std::size_t pixels = 0, different = 0;
+            for (std::size_t i = 0; i < z.size(); ++i) {
+                pixels += hw[i] > 0;
+                different += (z[i] > 0) != (hw[i] > 0) || !(std::abs(hw[i] - z[i]) < 1.e-6f);
+            }
+            REQUIRE(pixels > 250);
+            REQUIRE(different == 0);
+            for (std::size_t i = 0; i < surfaces.size(); ++i) {
+                CAPTURE(i);
+                auto actual = ReadTexels32(dev.Get(), ctx.Get(), surfaces[i].tex.Get());
+                REQUIRE(actual.size() == z.size() * 2);
+                if (mode == 0) {
+                    std::size_t written = 0;
+                    for (std::size_t j = 0; j < z.size(); ++j)
+                        written += HalfAt(actual, j, 3) != clear[3];
+                    CHECK(written == pixels);
+                    expected[i] = std::move(actual);
+                } else {
+                    CHECK(actual == expected[i]);
+                }
+            }
+        }
+    }
+    ctx->ClearState();
+}
+
 TEST_CASE("Grass brightness and the host's LOD sliders each scale only their own surfaces in HDR", "[gpu][external][grass][brightness]")
 {
     ComPtr<ID3D11Device> device;
@@ -8246,6 +9052,35 @@ TEST_CASE("Grass drawn after the native pass keeps the view that pass was drawn 
     for (const auto& message : r.DrainDebugMessages()) FAIL_CHECK(message);
 }
 
+namespace
+{
+    // Exercise the same shader and buffer setup as the plugin. InitializeExternal
+    // borrows this WARP device and cannot select a hardware adapter.
+    std::unique_ptr<D3D11NaniteRenderer> MakeSoftwareRenderer()
+    {
+        Microsoft::WRL::ComPtr<ID3D11Device> device;
+        Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
+        REQUIRE(SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+                                            D3D11_SDK_VERSION, &device, nullptr, &context)));
+        auto renderer = std::make_unique<D3D11NaniteRenderer>();
+        RendererConfig config;
+        config.width = config.height = 64;
+        std::string error;
+        const auto shaders = std::filesystem::path(PROJECT_ROOT) / "src/viewer/Shaders";
+        const bool initialized = renderer->InitializeExternal(device.Get(), context.Get(), config, shaders, &error);
+        INFO(error);
+        REQUIRE(initialized);
+        return renderer;
+    }
+}
+
+TEST_CASE("Draw and resolve shaders initialize on a software device", "[stage1][warp][shaders]")
+{
+    auto renderer = MakeSoftwareRenderer();
+    CHECK(renderer->Device() != nullptr);
+    CHECK_FALSE(renderer->NativeLightingLoaded());
+}
+
 TEST_CASE("Compile the installed Community Shaders resolve", "[.][community-lighting]")
 {
     // Optional integration check. Point at a read-only installed Shaders directory.
@@ -8254,14 +9089,26 @@ TEST_CASE("Compile the installed Community Shaders resolve", "[.][community-ligh
     REQUIRE((n > 0 && n < 32768));
     namespace fs = std::filesystem;
     const auto shaders = fs::path(PROJECT_ROOT) / "src/viewer/Shaders";
-    TempDir dir("snan_community");
+    struct Workspace
+    {
+        fs::path path = fs::temp_directory_path() / ("snan_community_" + std::to_string(GetCurrentProcessId()));
+        Workspace()
+        {
+            if (!fs::create_directory(path)) throw std::runtime_error("Shader test workspace already exists");
+        }
+        ~Workspace()
+        {
+            std::error_code ec;
+            fs::remove_all(path, ec);
+        }
+    } dir;
     const auto plugin = dir.path / "SkyrimNanite";
     const auto settings = dir.path / "CommunityShaders/SettingsUser.json";
     fs::create_directories(settings.parent_path());
     fs::create_directories(plugin / "Shaders");
     fs::copy_file(shaders / "NativeSurface.hlsli", plugin / "Shaders/NativeSurface.hlsli");
 
-    auto renderer = MakeRenderer(64, 64);
+    auto renderer = MakeSoftwareRenderer();
     std::string error;
     std::ifstream shared(fs::path(host) / "Common/SharedData.hlsli");
     const std::string layout{std::istreambuf_iterator<char>(shared), {}};

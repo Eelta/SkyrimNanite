@@ -64,7 +64,9 @@ REQUIRED_SHADERS = (
     "NanitePlacement.hlsli", "NaniteShadowDraw.hlsl", "StreamScatterCS.hlsl",
     "DistantSun.hlsl", "DistantSun.hlsli", "NativeSunMask.hlsl", "LandPass.hlsl", "CellTransition.hlsl",
     "NativeDepthCS.hlsl", "CommunityLighting.hlsl", "NativeSurface.hlsli",
+    "VirtualTerrain.hlsl", "VirtualTerrainMaterial.hlsli",
 )
+VIRTUAL_TERRAIN_FILES = ("world.svt", "world.svm", "terrain-diffuse.satl", "terrain-normal.satl")
 
 
 def cache_dir(world_hex):
@@ -663,8 +665,9 @@ def profile_bindings(cache):
     return struct.pack("<4Q", *result)
 
 
-def inspect_profile_sources(cache):
+def inspect_profile_sources(cache, *, entries=None):
     """Reject missing, mixed or truncated source tables before staging a new profile."""
+    collected = {} if entries is not None else None
     path = cache / "world.ssrc"
     if not path.is_file() or path.stat().st_size > 64 * 1024 * 1024:
         raise ValueError("Missing or oversized world.ssrc. Use the matching profile cooker.")
@@ -681,6 +684,8 @@ def inspect_profile_sources(cache):
             if n > limit or (not n and label == "plugins"):
                 raise ValueError(f"Invalid source count for {label}")
             counts[label] = n
+            if collected is not None:
+                collected[label] = []
             checksum = xxh64(struct.pack("<I", n), checksum)
             for _ in range(n):
                 name = read_string(f)
@@ -690,11 +695,15 @@ def inspect_profile_sources(cache):
                 if label == "plugins":
                     plugins.add(name)
                 checksum = xxh64(stamp, xxh64(name, checksum))
+                if collected is not None:
+                    collected[label].append((name, stamp))
         for label, limit in (("full", 254), ("light", 4096)):
             n, = read_fields(f, "I")
             if n > limit:
                 raise ValueError(f"Invalid {label} slot count")
             counts[label] = n
+            if collected is not None:
+                collected[label] = []
             checksum = xxh64(struct.pack("<I", n), checksum)
             for _ in range(n):
                 name = read_string(f)
@@ -702,6 +711,8 @@ def inspect_profile_sources(cache):
                     raise ValueError("Unknown or duplicate plugin slot")
                 plugins.remove(name)
                 checksum = xxh64(name, checksum)
+                if collected is not None:
+                    collected[label].append((name, None))
         bindings = f.read(32)
         if len(bindings) != 32 or bindings != profile_bindings(cache):
             raise ValueError("Cache manifests do not match world.ssrc")
@@ -709,6 +720,8 @@ def inspect_profile_sources(cache):
         if (plugins or counts["full"] + counts["light"] != counts["plugins"]
                 or read_fields(f, "Q")[0] != checksum or f.read(1)):
             raise ValueError("Invalid profile source digest or slot list")
+    if entries is not None:
+        entries.update(collected)
     return dict(counts, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
 
 
@@ -947,6 +960,54 @@ def inspect_parents(cache, *, args=None, parent_links=()):
     return dict(**details, parents=parents, initially_disabled=initially_disabled, owners=owners,
                 world=f"{world:08X}", load_order_hash=f"{order:016x}",
                 bytes=path.stat().st_size, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+
+def inspect_virtual_terrain(cache, args):
+    """Check identity, complete page framing and atlas sizes. The cooker and loader verify decoded content."""
+    for name in VIRTUAL_TERRAIN_FILES:
+        path = cache / name
+        require_file(path, "Missing virtual terrain sidecar " + name)
+        if path.is_symlink() or path.stat().st_size > 800 * 1024 * 1024:
+            raise ValueError("Invalid virtual terrain sidecar " + name)
+    with (cache / "world.swld").open("rb") as stream:
+        _, _, order, world = read_fields(stream, "4sIQI")
+    with (cache / "world.svt").open("rb") as stream:
+        magic, version, target, cells, stamp, nodes, reserved = read_fields(stream, "4sIIIQII")
+        if ((magic, version, target, stamp, reserved) != (b"SVT1", 2, world, order, 0)
+                or not 1 <= cells <= 65536 or not 4 * cells <= nodes <= 6 * cells):
+            raise ValueError("Virtual terrain does not match this world")
+        stream.seek(nodes * 12, 1)
+        for _ in range(0, cells, 32):
+            length, = read_fields(stream, "I")
+            if not 0 < length <= 32 * 8720 + 32 * 8720 // 255 + 16:
+                raise ValueError("Invalid virtual terrain batch")
+            stream.seek(length, 1)
+        if len(stream.read(9)) != 8:
+            raise ValueError("Incomplete virtual terrain geometry")
+    with (cache / "world.svm").open("rb") as stream:
+        header = read_fields(stream, "4sIII4QIf")
+        if (header[0] != b"SVM1" or header[1] not in (1, 2) or header[2:5] != (world, cells, order)
+                or not 0 <= header[-1] <= 1):
+            raise ValueError("Virtual terrain material identity mismatch")
+        for _ in range(cells):
+            stream.seek(4 + 289 * 4, 1)
+            length, = read_fields(stream, "I")
+            if not 0 < length <= 9376 + 9376 // 255 + 16:
+                raise ValueError("Invalid virtual terrain paint page")
+            stream.seek(length, 1)
+        if header[1] == 2:
+            edges, = read_fields(stream, "I")
+            if edges > cells * 128:
+                raise ValueError("Invalid native terrain edge count")
+            stream.seek(edges * 8, 1)
+        if len(stream.read(9)) != 8:
+            raise ValueError("Incomplete virtual terrain materials")
+    options = argparse.Namespace(atlas_size=min(128, args.atlas_size), max_atlas_slices=2048)
+    slices = [atlas_count(cache / name, kind, options) for kind, name in enumerate(VIRTUAL_TERRAIN_FILES[2:])]
+    if header[-2] >= slices[0]:
+        raise ValueError("Invalid virtual terrain noise slice")
+    return dict(cells=cells, nodes=nodes, diffuse=slices[0], normal=slices[1],
+                bytes=sum((cache / name).stat().st_size for name in VIRTUAL_TERRAIN_FILES))
 
 
 def inspect_terrain(cache, *, land=None):
@@ -1258,7 +1319,7 @@ def build(args):
         args.grid_continuity = True
     if args.grid_continuity:
         args.land_surface = True
-    if args.land_surface:
+    if args.land_surface or args.virtual_terrain:
         args.terrain_shadows = True
     if args.mountain_shadows and not args.terrain_shadows:
         raise ValueError("--mountain-shadows requires --terrain-shadows")
@@ -1297,6 +1358,10 @@ def build(args):
     if args.seasons and not any(fid == WORLD for fid, _, _ in targets):
         raise ValueError("--seasons only applies to Tamriel (0000003C)")
     settings = dict(HIGH_DETAIL) if args.preset else {}
+    if args.virtual_terrain:
+        if not has_tamriel:
+            raise ValueError("--virtual-terrain requires Tamriel (0000003C)")
+        settings.update(VirtualTerrain="true")
     if args.static_lights:
         settings.update(StaticLights="true")
     if args.walk_test:
@@ -1384,6 +1449,8 @@ def build(args):
             opts.append("--static-lights")
         if args.land_surface:
             opts.append("--land-surface")
+        if is_tamriel and args.virtual_terrain:
+            opts.append("--virtual-terrain")
         if args.mountain_shadows:
             opts.append("--mountain-shadows")
         if is_tamriel:
@@ -1446,6 +1513,8 @@ def build(args):
             if not args.allow_partial:
                 raise ValueError("Partial cook rejected. Use --allow-partial only if you accept the gaps.")
         inspect_profile_sources(work)
+        if args.virtual_terrain:
+            inspect_virtual_terrain(work, args)
         (work / "grass.slod").unlink(missing_ok=True)
         if with_lod and (work / "grass.sgrs").exists():
             baked = subprocess.run([lod_tool, work, *lod_options])
@@ -1578,6 +1647,10 @@ def build(args):
                         if not (work / k).stat().st_size or (work / k).is_symlink():
                             raise ValueError("Invalid LAND sidecar " + k)
                         files[k] = k
+            virtual = None
+            if args.virtual_terrain and is_tamriel:
+                virtual = inspect_virtual_terrain(work, args)
+                files.update({name: name for name in VIRTUAL_TERRAIN_FILES})
             terrain = None
             if args.terrain_shadows:
                 if is_tamriel or (work / "terrain.sthf").exists():
@@ -1660,6 +1733,8 @@ def build(args):
                           compact_requested=args.compact,
                           reuse_requested=bool(w_incremental), fast_reuse="--fast-reuse" in w_incremental,
                           reuse_indices=[idx_name for idx_name in REUSE_INDICES if idx_name in files])
+            if virtual:
+                report["virtual_terrain"] = virtual
             if is_tamriel and args.seasons:
                 report["seasons"] = {season: add_season(season, cache, Path(tmp) / f"season-{season}", bool(grass_lod))
                                      for season in args.seasons}
@@ -1812,6 +1887,8 @@ def main(argv=None):
                         help="Collect eligible point lights for the optional StaticLights experiment")
     parser.add_argument("--land-surface", action="store_true",
                         help="Compile and enable experimental textured LAND detail outside loaded cells. Includes terrain shadows.")
+    parser.add_argument("--virtual-terrain", action="store_true",
+                        help="Cook and enable experimental Tamriel LAND clusters and materials. Includes terrain shadows.")
     parser.add_argument("--terrain-shadows", action="store_true",
                         help="Bake and enable experimental distant terrain shadows from LAND records")
     parser.add_argument("--mountain-shadows", action="store_true",

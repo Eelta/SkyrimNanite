@@ -20,7 +20,10 @@
 #include "viewer/D3D11NaniteRenderer.h"
 #include "viewer/SceneBuilder.h"
 #include "viewer/StandaloneD3D11.h"
+#include "viewer/TerrainBenchmarkViews.h"
+#include "viewer/TerrainProof.h"
 
+#include <xxhash.h>
 #include <imgui.h>
 #include <imgui_impl_dx11.h>
 #include <imgui_impl_win32.h>
@@ -30,6 +33,7 @@
 #include <psapi.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -39,6 +43,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -51,6 +56,12 @@ namespace
     struct Options
     {
         bool benchmark = false;
+        std::filesystem::path rasterBenchmark;
+        bool profileRaster = false;
+        bool rasterMatrix = false;
+        bool pipelineRaster = false;
+        bool visibilityOnly = false;
+        bool doubleTriangleCapacity = false;
         bool softwareRaster = false;
         bool forceSm5Raster = false;
         std::uint32_t instances = 100000;
@@ -63,15 +74,23 @@ namespace
         bool hiz = true;
         bool cone = true;
         bool widthSet = false;
+        bool heightSet = false;
         std::string sceneName = "tamriel";
         std::string view = "ground";
-        bool d3dDebug = false;
         std::uint32_t poolMB = 0;
         std::uint32_t streamMB = 8;
         std::string screenshot;
         std::string depthDump;
         std::filesystem::path captureRoute, captureRgba;
         bool tamrielLand = false;
+        std::filesystem::path virtualTerrain;
+        TerrainView terrainView;
+        bool warp = false;
+        std::filesystem::path terrainList, terrainOutput;
+        std::vector<benchmark::TerrainPose> terrainPoses;
+        bool verifyTerrain = false;
+        bool terrainTurns = false;
+        bool d3dDebug = false;
         DebugMode debugMode = DebugMode::Lit;
         std::vector<std::filesystem::path> snanPaths;
         std::filesystem::path tamrielSwld;
@@ -116,6 +135,21 @@ namespace
             };
             if (a == "--benchmark") {
                 o.benchmark = true;
+            } else if (a == "--raster-benchmark") {
+                const char* dir = next("--raster-benchmark");
+                if (!dir || !*dir) return false;
+                o.rasterBenchmark = dir;
+                o.benchmark = true;
+            } else if (a == "--raster-matrix") {
+                o.rasterMatrix = true;
+            } else if (a == "--profile-raster") {
+                o.profileRaster = true;
+            } else if (a == "--pipeline-raster") {
+                o.pipelineRaster = true;
+            } else if (a == "--visibility-only") {
+                o.visibilityOnly = true;
+            } else if (a == "--double-triangle-capacity") {
+                o.doubleTriangleCapacity = true;
             } else if (a == "--sw-raster" || a == "--sw-raster-sm5") {
                 o.softwareRaster = true;
                 o.forceSm5Raster = a == "--sw-raster-sm5";
@@ -129,6 +163,33 @@ namespace
                 o.benchmark = true;
             } else if (a == "--tamriel-land") {
                 o.tamrielLand = true;
+            } else if (a == "--virtual-terrain") {
+                const char* v = next("--virtual-terrain");
+                if (!v) return false;
+                o.virtualTerrain = v;
+            } else if (a == "--warp") {
+                o.warp = true;
+            } else if (a == "--terrain-views") {
+                const char* list = next("--terrain-views");
+                const char* output = next("--terrain-views");
+                if (!list || !*list || !output || !*output || !o.terrainList.empty()) return false;
+                o.benchmark = true;
+                o.terrainList = list;
+                o.terrainOutput = output;
+            } else if (a == "--terrain-grid") {
+                const char* v = next("--terrain-grid");
+                int x{}, y{};
+                char trailing{};
+                if (!v || sscanf_s(v, "%d,%d%c", &x, &y, &trailing, 1u) != 2 || x < -128 || x >= 128 || y < -128 || y >= 128)
+                    return false;
+                o.terrainView.grid.emplace(x, y);
+            } else if (a == "--verify-terrain" || a == "--verify-terrain-turns") {
+                o.verifyTerrain = o.benchmark = true;
+                o.terrainTurns |= a == "--verify-terrain-turns";
+            } else if (a == "--terrain-albedo") {
+                o.terrainView.albedoOnly = true;
+            } else if (a == "--terrain-enb-material") {
+                o.terrainView.enbMaterial = true;
             } else if (a == "--instances") {
                 const char* v = next("--instances");
                 if (!v) return false;
@@ -142,6 +203,7 @@ namespace
                 const char* v = next("--height");
                 if (!v) return false;
                 o.height = static_cast<std::uint32_t>(std::strtoul(v, nullptr, 10));
+                o.heightSet = true;
             } else if (a == "--frames") {
                 const char* v = next("--frames");
                 if (!v) return false;
@@ -171,7 +233,8 @@ namespace
                 if (!v) return false;
                 o.streamMB = std::max<std::uint32_t>(static_cast<std::uint32_t>(std::strtoul(v, nullptr, 10)), 1u);
             } else if (a == "--d3d-debug") {
-                o.d3dDebug = true;
+                std::fprintf(stderr, "Standalone D3D11 debug devices are disabled.\n");
+                return false;
             } else if (a == "--view") {
                 const char* v = next("--view");
                 if (!v) return false;
@@ -262,6 +325,11 @@ namespace
                             "                           [--frames N] [--warmup N] [--threshold PX] [--standard-z] [--no-hiz] [--no-cone]\n"
                             "                           [--scene tamriel|wall|hero|micro] [--view ground|vista] [--sw-raster|--sw-raster-sm5] [--debug-mode lit|clusterid|lodlevel|normals|overdraw|wireframe|raster|triangles]\n"
                             "                           [--capture-route camera.txt out.rgba] [--tamriel-land]\n"
+                            "                           [--double-triangle-capacity] (two index windows for large raster comparisons)\n"
+                            "                           [--raster-benchmark DIR [--profile-raster] [--pipeline-raster] [--visibility-only]] (3 rotated runs, 2 and 1 px, static residency)\n"
+                            "                           [--raster-matrix] (benchmark 1080p, 1440p and 3840x1080 on one device, add micro after real Tamriel)\n"
+                            "                           [--virtual-terrain world.svt [--terrain-grid cellX,cellY | --terrain-views LIST NEW_DIR]\n"
+                            "                            [--verify-terrain | --verify-terrain-turns] [--terrain-albedo] [--terrain-enb-material] [--warp]]\n"
                             "                           [--screenshot out.bmp] [--depth-dump out.f32] [--d3d-debug]] [--pool-mb N] [--stream-mb N]\n"
                             "                          [--tamriel-swld W.swld --tamriel-manifest W.sman [--tamriel-atlas D.satl] [--tamriel-normal N.satl] [--no-snow]\n"
                             "                           [--snow-strength N] [--tree-canopy-fade-distance N]\n"
@@ -276,17 +344,90 @@ namespace
                 o.snanPaths.emplace_back(a);
             }
         }
+        if (o.rasterMatrix) {
+            if (o.rasterBenchmark.empty() || o.d3dDebug || o.visibilityOnly || o.widthSet || o.heightSet) {
+                std::fprintf(stderr, "Use --raster-matrix with --raster-benchmark DIR. The matrix selects sizes and visibility modes on one non-debug device.\n");
+                return false;
+            }
+            o.width = 1920;
+            o.height = 1080;
+            o.doubleTriangleCapacity = true;
+            o.profileRaster = true;
+            o.pipelineRaster = true;
+        }
+        if ((!o.rasterBenchmark.empty() && (o.poolMB || !o.captureRoute.empty() || !o.reverseZ ||
+            !o.screenshot.empty() || !o.depthDump.empty() || o.softwareRaster)) ||
+            ((o.profileRaster || o.pipelineRaster || o.visibilityOnly || o.doubleTriangleCapacity) && o.rasterBenchmark.empty())) {
+            std::fprintf(stderr, "Raster comparison runs all modes with static residency and reverse Z. Use --raster-benchmark DIR alone for captures.\n");
+            return false;
+        }
         if (!o.captureRoute.empty() && (!o.RealTamriel() || o.poolMB || o.captureRgba.empty() || o.captureRoute == o.captureRgba)) {
             std::fprintf(stderr, "Route capture requires a cooked Tamriel scene, static geometry and a distinct output file.\n");
             return false;
         }
+        if ((!o.virtualTerrain.empty() && (o.tamrielLand || !o.reverseZ || (o.RealTamriel() && o.verifyTerrain))) ||
+            ((o.verifyTerrain || o.terrainView.grid || o.terrainView.albedoOnly || o.terrainView.enbMaterial) &&
+             o.virtualTerrain.empty())) {
+            std::fprintf(stderr, "Use --virtual-terrain FILE with reverse Z. Verification requires a terrain-only scene.\n");
+            return false;
+        }
+        if ((o.warp || !o.terrainList.empty()) &&
+            (!o.benchmark || o.virtualTerrain.empty() || !o.tamrielSwld.empty() || !o.tamrielManifest.empty() ||
+             !o.snanPaths.empty() || !o.width || !o.height || !(o.threshold > 0 && std::isfinite(o.threshold)))) {
+            std::fprintf(stderr, "Use --warp or --terrain-views only with a terrain-only benchmark.\n");
+            return false;
+        }
+        if (!o.terrainList.empty()) {
+            if (o.camPosSet || o.camTargetSet || o.terrainView.grid || !o.screenshot.empty() || !o.depthDump.empty()) {
+                std::fprintf(stderr, "--terrain-views supplies the cameras, grids and output paths.\n");
+                return false;
+            }
+            // Validate the complete route before creating a D3D11 device or writing a capture.
+            try {
+                std::ifstream input(o.terrainList);
+                o.terrainPoses = benchmark::ReadTerrainViews(input, o.warp ? &o.terrainList : nullptr, o.width, o.height);
+                if (!std::filesystem::create_directory(o.terrainOutput))
+                    throw std::runtime_error("Terrain capture requires a new output directory");
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "%s\n", e.what());
+                return false;
+            }
+        }
         return true;
+    }
+
+    Scene TerrainScene(const Options& o)
+    {
+        Scene scene;
+        scene.name = "Virtual terrain";
+        scene.cameraPosition = {30208, -16400, 7800};
+        scene.cameraTarget = {-18000, -27500, 1200};
+        if (o.camPosSet) scene.cameraPosition = o.camPos;
+        if (o.camTargetSet) scene.cameraTarget = o.camTarget;
+        return scene;
+    }
+
+    VirtualTerrainPass* LoadTerrain(const Options& o, D3D11NaniteRenderer& renderer, const Scene& scene)
+    {
+        auto pass = VirtualTerrainPass::Load(renderer.Device(), StandaloneShaders(SNAN_SHADER_DIR), o.virtualTerrain,
+                                            o.RealTamriel() ? 0x3cu : 0u, scene.loadOrderHash);
+        pass->SetView(o.terrainView);
+        if ((o.terrainView.albedoOnly || o.terrainView.enbMaterial) && !pass->HasMaterials())
+            throw std::runtime_error("This view requires a virtual terrain material cache");
+        const auto horizon = o.virtualTerrain.parent_path() / "terrain.sthf";
+        if (std::filesystem::exists(horizon) &&
+            !renderer.SetTerrain(snan::world::LoadTerrain(horizon, pass->Data().world, pass->Data().order), true))
+            throw std::runtime_error("Unable to load virtual terrain shadow grid");
+        auto* result = pass.get();
+        renderer.SetVirtualTerrain(std::move(pass));
+        return result;
     }
 
     bool LoadViewerLand(const Options& o, D3D11NaniteRenderer& renderer, const Scene& scene)
     {
-        if (!o.tamrielLand) return true;
         try {
+            if (!o.virtualTerrain.empty()) return LoadTerrain(o, renderer, scene) != nullptr;
+            if (!o.tamrielLand) return true;
             renderer.SetLandSurface(LandPass::Load(renderer.Device(), StandaloneShaders(SNAN_SHADER_DIR),
                 o.tamrielSwld.parent_path(), 0x3cu, scene.loadOrderHash, true));
             return true;
@@ -457,33 +598,434 @@ namespace
         header[26] = 1;
         header[28] = 24;
         put32(34, dataSize);
-        std::fwrite(header, 1, sizeof(header), f);
+        bool ok = std::fwrite(header, 1, sizeof(header), f) == sizeof(header);
         std::vector<std::uint8_t> row(rowBytes + pad, 0u);
-        for (std::uint32_t y = 0; y < h; ++y) {
+        for (std::uint32_t y = 0; ok && y < h; ++y) {
             const std::uint32_t* src = rgba.data() + static_cast<std::size_t>(h - 1u - y) * w;
             for (std::uint32_t x = 0; x < w; ++x) {
                 row[x * 3u + 0u] = static_cast<std::uint8_t>((src[x] >> 16) & 0xFFu);
                 row[x * 3u + 1u] = static_cast<std::uint8_t>((src[x] >> 8) & 0xFFu);
                 row[x * 3u + 2u] = static_cast<std::uint8_t>(src[x] & 0xFFu);
             }
-            std::fwrite(row.data(), 1, row.size(), f);
+            ok = std::fwrite(row.data(), 1, row.size(), f) == row.size();
         }
-        std::fclose(f);
-        return true;
+        return std::fclose(f) == 0 && ok;
     }
 
     // =========================================================================================
     // Headless benchmark
     // =========================================================================================
+    // Load the scene once. Rotate the path order so warm clocks and slow
+    // drift do not systematically favour the last backend. Reset history
+    // and run precisely the normal benchmark's yaw sequence for each path.
+    int CompareRaster(const Options& o, D3D11NaniteRenderer& renderer, RenderSettings settings, const Camera& base)
+    {
+        std::error_code ec;
+        std::filesystem::create_directories(o.rasterBenchmark, ec);
+        if (ec) {
+            std::fprintf(stderr, "Could not create the raster benchmark directory.\n");
+            return 4;
+        }
+        constexpr const char* modes[] = { "hw", "sm5", "nvapi" };
+        auto available = [&](const std::filesystem::path& name) {
+            const auto path = o.rasterBenchmark / name;
+            if (!std::filesystem::exists(path, ec) && !ec) return true;
+            std::fprintf(stderr, "Use a fresh output directory. Cannot create %s.\n", path.string().c_str());
+            return false;
+        };
+        if (!available("frames.csv")) return 4;
+        for (unsigned cut : { 2u, 1u }) {
+            for (auto mode : modes) {
+                const auto file = std::to_string(cut) + "px-" + mode;
+                if (!available(file + ".bmp") || !available(file + ".f32")) return 4;
+            }
+        }
+        std::ofstream csv(o.rasterBenchmark / "frames.csv");
+        if (!csv) return 4;
+        csv.precision(12);
+        csv << "px,repeat,requested,actual,frame,valid,overflow,clusters,triangles,sw_clusters,sw_triangles,"
+               "total,phase1_cull,phase1_draw,hiz1,phase2_cull,phase2_draw,hiz2,land,grass,composite";
+        if (o.profileRaster)
+            csv << ",clear,cull1,hw1,sw1,hw2,sw2,replay,resolve,empty_control";
+        csv << '\n';
+        std::uint64_t submitted = renderer.NextFrameIndex();
+        for (unsigned cut : { 2u, 1u }) {
+            // The first HW run can remain at idle clocks through an entire
+            // short capture. Prime all three paths once before measuring.
+            // Keep every valid sample from the three rotated comparisons.
+            for (unsigned run = o.warmup ? 0u : 1u; run <= 3; ++run) {
+                if (run == 0) std::printf("  %u px priming all raster paths (untimed)\n", cut);
+                for (unsigned step = 0; step < 3; ++step) {
+                    const unsigned mode = (step + (run ? run - 1 : 0)) % 3;
+                    settings.errorThresholdPx = float(cut);
+                    settings.softwareRaster = mode != 0;
+                    settings.forceSm5Raster = mode == 1;
+                    renderer.InvalidateHiZHistory();
+                    benchmark::Samples total;
+                    auto invalidFrame = [&](const GpuFrameStats& s, std::uint64_t expected) {
+                        std::fprintf(stderr, "Raster benchmark invalid at %u px, run %u, %s, frame %llu "
+                            "(read %llu, valid %u, overflow 0x%x, clusters %u, triangles %u).\n",
+                            cut, run, modes[mode], static_cast<unsigned long long>(expected),
+                            static_cast<unsigned long long>(s.frameIndex), unsigned(s.valid), s.OverflowFlags(),
+                            s.DrawnClusters(), s.VisibleTriangles());
+                        return 4;
+                    };
+                    auto draw = [&](unsigned frame) {
+                        Camera camera = base;
+                        camera.forward = RotateYaw(base.forward, 0.0015f * float(frame));
+                        renderer.RenderFrame(camera, settings);
+                        // Headless rendering has no Present to submit work.
+                        // Keep the GPU fed between delayed query reads.
+                        if (o.pipelineRaster) renderer.Context()->Flush();
+                        ++submitted;
+                    };
+                    for (unsigned i = 0; i < o.warmup; ++i) {
+                        draw(i);
+                        if (i == 0 || i + 1 == o.warmup) {
+                            const auto s = renderer.ReadbackLastFrameStats();
+                            if (!s.valid || s.frameIndex != submitted - 1 || s.OverflowFlags())
+                                return invalidFrame(s, submitted - 1);
+                        }
+                    }
+                    // Read the oldest slot before wrapping the ring. Both modes
+                    // use exactly the same camera sequence, cut and last capture.
+                    const auto first = submitted;
+                    const unsigned inFlight = o.pipelineRaster ? kQueryRingSize : 1u;
+                    unsigned next = 0;
+                    for (unsigned i = 0; i < o.frames; ++i) {
+                        while (next < o.frames && next - i < inFlight) draw(o.warmup + next++);
+                        GpuFrameStats s;
+                        GpuPassTimings t;
+                        if (!renderer.ReadbackFrame(first + i, s, t) || s.OverflowFlags())
+                            return invalidFrame(s, first + i);
+                        if (run == 0) continue;
+                        const bool valid = t.valid && t.frameIndex == s.frameIndex;
+                        if (valid) total.Add(t.totalMs);
+                        const char* actual = RasterBackendName(s.rasterBackend);
+                        csv << cut << ',' << run << ',' << modes[mode] << ',' << actual << ',' << i << ','
+                            << valid << ',' << s.OverflowFlags() << ',' << s.DrawnClusters() << ',' << s.VisibleTriangles()
+                            << ',' << s.raw[kStatSoftwareClusters] << ',' << s.raw[kStatSoftwareTriangles] << ','
+                            << t.totalMs << ',' << t.phase1CullMs << ',' << t.phase1DrawMs << ',' << t.hizBuild1Ms
+                            << ',' << t.phase2CullMs << ',' << t.phase2DrawMs << ',' << t.hizBuild2Ms
+                            << ',' << t.landMs << ',' << t.grassMs << ',' << t.compositeMs;
+                        if (o.profileRaster) {
+                            const auto& p = t.raster;
+                            csv << ',' << p.clearMs << ',' << t.phase1CullMs - p.clearMs << ',' << p.hardware1Ms
+                                << ',' << p.software1Ms << ',' << p.hardware2Ms << ',' << p.software2Ms
+                                << ',' << p.replayMs << ',' << p.resolveMs << ',' << p.emptyMs;
+                        }
+                        csv << '\n';
+                    }
+                    if (run == 0) continue;
+                    if (!total.count || !csv.flush()) {
+                        std::fprintf(stderr, "Raster benchmark could not record valid samples for %u px, run %u, %s.\n",
+                            cut, run, modes[mode]);
+                        return 4;
+                    }
+                    std::printf("  %u px run %u %s: %.6f ms (%u valid)\n", cut, run, modes[mode], total.Mean(), total.count);
+                    if (run == 1) {
+                        const auto file = o.rasterBenchmark / (std::to_string(cut) + "px-" + modes[mode]);
+                        std::vector<std::uint32_t> pixels;
+                        std::vector<float> depth;
+                        if (!renderer.ReadbackColorRgba8(pixels) || !SaveBmp(file.string() + ".bmp", pixels, o.width, o.height) ||
+                            !renderer.ReadbackDepth(depth) || !std::ofstream(file.string() + ".f32", std::ios::binary)
+                                .write(reinterpret_cast<const char*>(depth.data()), std::streamsize(depth.size() * sizeof(float)))) return 4;
+                    }
+                }
+            }
+        }
+        if (o.d3dDebug) {
+            const auto messages = renderer.DrainDebugMessages();
+            for (const auto& message : messages) std::fprintf(stderr, "%s\n", message.c_str());
+            if (!messages.empty()) return 4;
+        }
+        return 0;
+    }
+
+    // ClearScene keeps the FX catalog and grass for geometry changes in
+    // the same world. Procedural presets must not inherit those passes.
+    void ClearViewerWorld(D3D11NaniteRenderer& renderer)
+    {
+        renderer.ClearGrass();
+        renderer.ClearFxCatalog();
+        renderer.SetDiffuseAtlas(nullptr);
+        renderer.SetNormalAtlas(nullptr);
+        renderer.SetMaterialDetail(false, false);
+    }
+
+    int CompareRasterMatrix(const Options& o, D3D11NaniteRenderer& renderer, const RenderSettings& settings,
+                            const Camera& camera, const char* scene)
+    {
+        std::printf("  matrix scene       : %s, %u FX instances, grass %u, land %u\n", scene, renderer.FxInstanceCount(),
+            unsigned(renderer.HasGrass()), unsigned(renderer.LandSurfaceReady()));
+        if (std::strcmp(scene, "micro") == 0 && (renderer.FxInstanceCount() || renderer.HasGrass() || renderer.LandSurfaceReady())) {
+            std::fprintf(stderr, "Unexpected world data in the micro benchmark.\n");
+            return 4;
+        }
+        struct Size { unsigned w, h; };
+        constexpr Size sizes[] = { {1920, 1080}, {2560, 1440}, {3840, 1080} };
+        struct Pass { const char* name; bool profile, visibility; };
+        constexpr Pass passes[] = { {"adaptive", true, false}, {"basic", false, false}, {"visibility", true, true} };
+        for (const auto& size : sizes) {
+            std::string error;
+            if (!renderer.Resize(size.w, size.h, &error)) {
+                std::fprintf(stderr, "Matrix resize failed: %s\n", error.c_str());
+                return 4;
+            }
+            const std::string res = std::to_string(size.w) + "x" + std::to_string(size.h);
+            for (const auto& pass : passes) {
+                Options batch = o;
+                batch.width = size.w;
+                batch.height = size.h;
+                batch.rasterBenchmark = o.rasterBenchmark / pass.name / res / scene;
+                batch.profileRaster = pass.profile;
+                if (!renderer.SetRasterBenchmarkMode(pass.profile, pass.visibility)) return 4;
+                std::printf("  matrix %s %s %s, first frame %llu\n", scene, res.c_str(), pass.name,
+                    static_cast<unsigned long long>(renderer.NextFrameIndex()));
+                const int result = CompareRaster(batch, renderer, settings, camera);
+                if (result) return result;
+            }
+        }
+        return 0;
+    }
+
+    int RunTerrainView(const Options& o, D3D11NaniteRenderer& renderer, VirtualTerrainPass* pass,
+                       const std::optional<Camera>& capture = std::nullopt)
+    {
+        const auto camera = capture ? *capture : CameraFromScene(TerrainScene(o));
+        pass->SetView(o.terrainView);
+        float perimeterError = 0;
+        if (capture) {
+            if (pass->Data().world != 0x3cu || !o.terrainView.grid ||
+                !pass->PrepareBoundary(benchmark::ReplayBoundary(pass->Data().pages, pass->NativeEdges(), *o.terrainView.grid),
+                                       perimeterError))
+                throw std::runtime_error("Missing replay terrain or incompatible native perimeter");
+        }
+        renderer.InvalidateHiZHistory();
+        const auto firstFrame = renderer.NextFrameIndex();
+        RenderSettings settings;
+        settings.enableHiZ = o.hiz;
+        settings.enableGrass = false;
+        settings.errorThresholdPx = o.threshold;
+        settings.debugMode = o.debugMode;
+        const auto& data = pass->Data();
+        std::printf("SVT world=%08X cells=%zu nodes=%zu threshold=%.3f eye=%.1f,%.1f,%.1f\n",
+            data.world, data.pages.size(), data.clusterCount, o.threshold,
+            camera.position.x, camera.position.y, camera.position.z);
+        VirtualTerrainPass::Uploads arrival;
+        for (unsigned i = 0; i < o.warmup; ++i) {
+            renderer.RenderFrame(camera, settings);
+            if (!i && o.verifyTerrain) arrival = pass->LastUploads();
+        }
+        std::vector<double> samples;
+        benchmark::Samples total, first, pyramid, rescue, cpu;
+        for (unsigned i = 0; i < o.frames; ++i) {
+            const auto start = std::chrono::steady_clock::now();
+            renderer.RenderFrame(camera, settings);
+            const auto end = std::chrono::steady_clock::now();
+            if (!o.warmup && !i && o.verifyTerrain) arrival = pass->LastUploads();
+            const auto t = renderer.ReadbackLastFrameTimings();
+            if (!t.valid || t.disjoint || t.frameIndex != firstFrame + o.warmup + i) continue;
+            total.Add(t.totalMs);
+            first.Add(t.phase1DrawMs);
+            pyramid.Add(t.hizBuild1Ms);
+            rescue.Add(t.phase2DrawMs);
+            cpu.Add(std::chrono::duration<double, std::milli>(end - start).count());
+            samples.push_back(t.totalMs);
+        }
+        const auto stats = pass->Readback(renderer.Context());
+        if (o.warp) {
+            std::printf("SVT software frames=%u (WARP, GPU timing disabled)\n", o.frames);
+        } else {
+            if (samples.empty()) throw std::runtime_error("Terrain GPU timestamps unavailable");
+            std::sort(samples.begin(), samples.end());
+            std::printf("SVT timing samples=%u/%u gpuMeanMs=%.5f gpuMedianMs=%.5f gpuP95Ms=%.5f phase1Ms=%.5f "
+                        "hizMs=%.5f rescueMs=%.5f cpuSubmitMs=%.5f\n", total.count, o.frames, total.Mean(),
+                        samples[samples.size()/2], samples[(samples.size()-1)*95/100], first.Mean(), pyramid.Mean(), rescue.Mean(), cpu.Mean());
+        }
+        std::printf("SVT draw first=%u deferred=%u rescued=%u tris=%u gpuBytes=%llu resident=%u uploaded=%u firstSplit=%.3f\n",
+                    stats.first, stats.deferred, stats.rescued, stats.triangles(), stats.gpuBytes, stats.resident,
+                    stats.uploaded, stats.firstSplit);
+        if (pass->HasMaterials())
+            std::printf("SVT paintResident=%u paintUploaded=%u\n", stats.paintResident, stats.paintUploaded);
+        if (capture)
+            std::printf("SVT replay projectedJoins=%u maxHeightDelta=%.1f projY=%.8g\n",
+                        stats.stitches, perimeterError, camera.recorded->projY);
+        if (!stats.triangles()) throw std::runtime_error("No terrain in the requested view");
+        const bool verifySaved = o.verifyTerrain && !o.terrainPoses.empty();
+        std::uint64_t colorHash = 0;
+        if (!o.screenshot.empty()) {
+            std::vector<std::uint32_t> pixels;
+            if (!renderer.ReadbackColorRgba8(pixels) || !SaveBmp(o.screenshot, pixels, o.width, o.height))
+                throw std::runtime_error("Terrain screenshot failed");
+            if (verifySaved) {
+                // BMP stores no alpha. Hash its decoded, top-down RGBA pixels.
+                for (auto& pixel : pixels) pixel |= 0xFF000000u;
+                colorHash = XXH64(pixels.data(), pixels.size() * sizeof(pixels[0]), 0);
+            }
+        }
+        const auto depth = [&] {
+            std::vector<float> values;
+            if (!renderer.ReadbackDepth(values)) throw std::runtime_error("Terrain depth readback failed");
+            return values;
+        };
+        std::vector<float> saved;
+        if (!o.depthDump.empty()) {
+            auto values = depth();
+            std::ofstream file(o.depthDump, std::ios::binary);
+            file.write(reinterpret_cast<const char*>(values.data()), std::streamsize(values.size() * sizeof(float)));
+            file.close();
+            if (!file) throw std::runtime_error("Terrain depth dump failed");
+            if (verifySaved) saved = std::move(values);
+        }
+        if (!o.verifyTerrain) return 0;
+
+        // The two-phase result must also hold after an unrelated history,
+        // not just at a stationary camera. Compare all D32 samples exactly.
+        settings.enableHiZ = false;
+        renderer.RenderFrame(camera, settings);
+        const auto reference = depth();
+        const auto baseline = pass->Readback(renderer.Context());
+        settings.enableHiZ = true;
+        bool ok = true;
+        if (verifySaved) {
+            // Check the exact benchmark frame written to disk. The later history
+            // trials can recover a previously missing page before reaching it.
+            if (saved.size() != reference.size()) throw std::runtime_error("Incomplete terrain dump");
+            size_t changed = 0, missing = 0;
+            for (size_t i = 0; i < saved.size(); ++i) {
+                changed += saved[i] != reference[i];
+                missing += reference[i] > 0 && saved[i] == 0;
+            }
+            std::printf("SVT saved views=%zu rgba=%016llX d32=%016llX compared=%zu mismatches=%zu holes=%zu\n",
+                        o.terrainPoses.size(), colorHash, XXH64(saved.data(), saved.size() * sizeof(float), 0),
+                        saved.size(), changed, missing);
+            ok = !changed;
+        }
+        size_t mismatches = 0, holes = 0;
+        unsigned rescues = 0;
+        VirtualTerrainPass::Uploads travel;
+        const auto moves = o.terrainTurns ? std::array{5, -60, 165} : std::array{0, 4200, -71000};
+        for (const int move : moves) {
+            auto history = camera;
+            if (o.terrainTurns) {
+                history = benchmark::TurnCamera(camera, float(move));
+            } else {
+                const float shift = float(move);
+                history.position.x += shift;
+                history.position.y -= 0.5f * shift;
+                if (history.recorded) {
+                    history.recorded->posAdjust.x += shift;
+                    history.recorded->posAdjust.y -= 0.5f * shift;
+                }
+            }
+            renderer.RenderFrame(history, settings);
+            const auto away = pass->LastUploads();
+            renderer.RenderFrame(camera, settings);
+            const auto back = pass->Readback(renderer.Context());
+            // Count both passes. A different history can move a patch
+            // between them without changing the number of triangles drawn.
+            std::printf("SVT history %s=%d first=%u deferred=%u rescued=%u tris=%u\n",
+                        o.terrainTurns ? "yawDeg" : "shiftX", move,
+                        back.first, back.deferred, back.rescued, back.triangles());
+            ok &= back.first + back.deferred == baseline.first + baseline.deferred &&
+                  back.rescued <= back.deferred && back.stitches == baseline.stitches;
+            rescues += back.rescued;
+            travel.fine += away.fine + back.uploaded;
+            travel.paint += away.paint + back.paintUploaded;
+            const auto actual = depth();
+            for (size_t i = 0; i < actual.size(); ++i) {
+                mismatches += reference[i] != actual[i];
+                holes += reference[i] > 0 && actual[i] == 0;
+            }
+        }
+        std::printf("SVT stream arrivalFine=%u arrivalPaint=%u travelFine=%u travelPaint=%u\n",
+                    arrival.fine, arrival.paint, travel.fine, travel.paint);
+        std::printf("SVT depth compared=%zu mismatches=%zu holes=%zu rescued=%u noHiZTris=%u\n",
+                    reference.size() * 3, mismatches, holes, rescues, baseline.triangles());
+        settings.enableHiZ = false;
+        ok &= !mismatches;
+        if (o.terrainTurns) ok &= !travel.fine && !travel.paint;
+        for (int scale : {1024, 64}) {
+            auto view = o.terrainView;
+            view.auditHalfWidth = float(o.width) * 0.5f * float(scale);
+            if (scale == 64) view.auditCenter = {std::round(camera.position.x / 4096) * 4096,
+                                                std::round(camera.position.y / 4096) * 4096};
+            // Keep pixel centers off CELL edges on odd-sized targets.
+            if (o.width & 1) view.auditCenter.x += 0.5f * float(scale);
+            if (o.height & 1) view.auditCenter.y += 0.5f * float(scale);
+            pass->SetView(view);
+            renderer.RenderFrame(camera, settings);
+            std::vector<snan::world::TerrainCluster> cut;
+            pass->Readback(renderer.Context(), &cut);
+            const auto edges = pass->ReadEdges(renderer.Context());
+            const auto proof = CheckTerrainCoverage(data, view, cut, edges, depth(), o.width, o.height);
+            std::printf("SVT proof unitsPerPixel=%d cut=%zu mixedEdges=%llu matched=%llu nativeSamples=%llu "
+                        "seams=%llu badCoverage=%llu covered=%llu holes=%llu extras=%llu\n",
+                        scale, cut.size(), proof.mixed, proof.matched, proof.gridSamples, proof.seams,
+                        proof.badCoverage, proof.covered, proof.holes, proof.extras);
+            ok &= proof.passed();
+        }
+        return ok ? 0 : 4;
+    }
+
+    int RunTerrainBenchmark(const Options& o, D3D11NaniteRenderer& renderer) try
+    {
+        auto* pass = LoadTerrain(o, renderer, TerrainScene(o));
+        if (o.terrainPoses.empty()) return RunTerrainView(o, renderer, pass);
+
+        // Keep the device, cooked world and streaming pool alive across all
+        // views. Only the camera, grid and visibility history change.
+        Options view = o;
+        view.camPosSet = view.camTargetSet = true;
+        for (const auto& pose : o.terrainPoses) {
+            view.camPos = pose.eye;
+            view.camTarget = pose.target;
+            view.terrainView.grid = pose.grid;
+            const auto grid = pose.grid ? std::to_string(pose.grid->first) + "," + std::to_string(pose.grid->second) : "none";
+            view.screenshot = (o.terrainOutput / (pose.name + ".bmp")).string();
+            view.depthDump = (o.terrainOutput / (pose.name + ".f32")).string();
+            std::printf("SVT begin %s target=%.9g,%.9g,%.9g grid=%s frame=%llu\n", pose.name.c_str(),
+                pose.target.x, pose.target.y, pose.target.z, grid.c_str(), renderer.NextFrameIndex());
+            std::fflush(stdout);
+            const int result = RunTerrainView(view, renderer, pass, pose.capture);
+            std::printf("SVT end %s frame=%llu result=%d\n", pose.name.c_str(), renderer.NextFrameIndex(), result);
+            std::fflush(stdout);
+            if (result) return result;
+        }
+        return 0;
+    }
+    catch (const std::exception& e) {
+        std::fprintf(stderr, "Virtual terrain benchmark failed: %s\n", e.what());
+        return 3;
+    }
+
     int RunBenchmark(const Options& o)
     {
+        if (o.warp) standaloneWarpOnly = true;
         D3D11NaniteRenderer renderer;
         RendererConfig cfg;
         cfg.width = o.width;
         cfg.height = o.height;
         cfg.enableDebugLayer = o.d3dDebug;
+        cfg.profileRaster = o.profileRaster;
+        // A cold ultrawide view can exceed 32M triangles before there
+        // is an occlusion history. Mirror the runtime's two index windows.
+        if (o.doubleTriangleCapacity) {
+            cfg.compactWorkBuffers = true;
+            cfg.visibleTriangleCapacity *= 2u;
+        }
+        // Explicit single-backend captures must exercise their requested
+        // visibility path. Paired runs can also measure adaptive routing.
+        cfg.visibilityOnly = o.softwareRaster || o.visibilityOnly;
         cfg.geometryPoolMB = o.poolMB;
         cfg.streamBudgetMBPerFrame = o.streamMB;
+        const bool terrainOnly = !o.virtualTerrain.empty() && !o.RealTamriel();
+        if (terrainOnly) {
+            // Do not allocate the unrelated 32M-triangle object stream.
+            cfg.chunkCapacity = cfg.candidateCapacity = cfg.survivorCapacity = 1024;
+            cfg.visibleTriangleCapacity = 4096;
+        }
         std::string err;
         if (!renderer.Initialize(cfg, &err)) {
             std::fprintf(stderr, "Renderer init failed: %s\n", err.c_str());
@@ -492,6 +1034,11 @@ namespace
         std::printf("SkyrimNanite Stage 1 benchmark\n");
         std::printf("  adapter            : %s\n", renderer.AdapterName().c_str());
         std::printf("  resolution         : %u x %u\n", o.width, o.height);
+        if (!o.rasterBenchmark.empty()) {
+            std::printf("  triangle budget    : %u logical, %u per index window\n",
+                renderer.VisibleTriangleCapacity(), cfg.PhysicalTriangleCapacity());
+        }
+        if (terrainOnly) return RunTerrainBenchmark(o, renderer);
         const ProcessMemory memInit = QueryProcessMemory();
 
         const auto t0 = std::chrono::steady_clock::now();
@@ -604,6 +1151,23 @@ namespace
         }
         std::printf("  camera view        : %s  pos (%.0f, %.0f, %.0f) -> target (%.0f, %.0f, %.0f)\n", o.view.c_str(),
             scene.cameraPosition.x, scene.cameraPosition.y, scene.cameraPosition.z, scene.cameraTarget.x, scene.cameraTarget.y, scene.cameraTarget.z);
+        if (o.rasterMatrix) {
+            const char* name = o.RealTamriel() ? "tamriel" : o.sceneName == "micro" ? "micro" :
+                               o.sceneName == "wall" ? "wall" : o.sceneName == "hero" ? "hero" : "synthetic";
+            const int result = CompareRasterMatrix(o, renderer, settings, base, name);
+            if (result || !o.RealTamriel()) return result;
+            // Release the world before switching scenes. Keep the device,
+            // shader objects, work buffers and query slots alive.
+            ClearViewerWorld(renderer);
+            renderer.ReleaseSceneBuffers();
+            scene = BuildMicroTriangleScene();
+            if (!UploadScene(renderer, scene, &err)) {
+                std::fprintf(stderr, "Micro scene upload failed: %s\n", err.c_str());
+                return 3;
+            }
+            return CompareRasterMatrix(o, renderer, settings, CameraFromScene(scene), "micro");
+        }
+        if (!o.rasterBenchmark.empty()) return CompareRaster(o, renderer, settings, base);
         auto cameraAt = [&](std::uint32_t frame) {
             Camera c = base;
             c.forward = RotateYaw(base.forward, 0.0015f * static_cast<float>(frame));
@@ -959,21 +1523,12 @@ namespace
             }
         }
         std::printf("  front-face winding       : %s (projection-derived)\n", renderer.LastFrontCounterClockwise() ? "CCW" : "CW");
-        std::size_t debugMessages = 0;
-        if (o.d3dDebug) {
-            const auto msgs = renderer.DrainDebugMessages();
-            debugMessages = msgs.size();
-            std::printf("  D3D11 debug layer        : %zu warning/error messages\n", msgs.size());
-            for (std::size_t i = 0; i < msgs.size() && i < 20; ++i) {
-                std::printf("    %s\n", msgs[i].c_str());
-            }
-        }
-        std::printf("\nRESULT total_gpu_ms=%.3f cpu_submit_ms=%.3f draw_calls=%u visible_tris=%.0f drawn_clusters=%.0f hiz_cluster_reduction_pct=%.1f vram_mb=%.1f d3d_debug_messages=%zu"
+        std::printf("\nRESULT total_gpu_ms=%.3f cpu_submit_ms=%.3f draw_calls=%u visible_tris=%.0f drawn_clusters=%.0f hiz_cluster_reduction_pct=%.1f vram_mb=%.1f d3d_debug_layer=0"
                     " pool_mb=%u geometry_mb=%.1f scene_gpu_mb=%.1f resident_groups=%u total_groups=%u pool_used_mb=%.1f"
                     " disk_backed=%d load_ms=%.1f upload_ms=%.1f converged_frames=%u ram_private_mb=%.1f ram_ws_mb=%.1f ram_peak_private_mb=%.1f"
                     " grass_ms=%.3f grass_visible=%u gpu_valid_frames=%u gpu_rejected_frames=%u gpu_unavailable_frames=%u gpu_malformed_frames=%u"
                     " gpu_disjoint_frames=%u hiz_comparison_valid=%d hiz_comparison_frames=%u\n",
-            gpu.total.Mean(), cpu.Mean(), drawCalls, tris / n, drawn / n, hizPct, static_cast<double>(vram) / 1048576.0, debugMessages,
+            gpu.total.Mean(), cpu.Mean(), drawCalls, tris / n, drawn / n, hizPct, static_cast<double>(vram) / 1048576.0,
             o.poolMB, static_cast<double>(sum.geometryBytes) / 1048576.0, static_cast<double>(sum.gpuBytes) / 1048576.0,
             streamAfterMeasure.enabled ? streamAfterMeasure.residentGroups : sum.groupCount, sum.groupCount, streamAfterMeasure.poolUsedMB,
             streamAfterMeasure.diskBacked ? 1 : 0, std::chrono::duration<double, std::milli>(t1 - t0).count(),
@@ -1064,7 +1619,7 @@ namespace
         HeroFlyIn,
         Micro,
         SnanGallery,
-        RealTamriel
+        RealTamriel, VirtualTerrain
     };
 
     int RunViewer(const Options& o)
@@ -1119,7 +1674,8 @@ namespace
             LoadSnanAssets(o.snanPaths, loaded, loadedNames, &loadReport);
         }
 
-        Preset preset = o.RealTamriel() ? Preset::RealTamriel : o.sceneName == "micro" ? Preset::Micro :
+        Preset preset = o.RealTamriel() ? Preset::RealTamriel : !o.virtualTerrain.empty() ? Preset::VirtualTerrain :
+            o.sceneName == "micro" ? Preset::Micro :
             (loaded.empty() ? Preset::Tamriel100k : Preset::SnanGallery);
         Scene scene;
         Camera camera;
@@ -1135,6 +1691,7 @@ namespace
 
         auto loadPreset = [&](Preset p) {
             switch (p) {
+            case Preset::VirtualTerrain: scene = TerrainScene(o); renderer.ClearScene(); break;
             case Preset::Tamriel100k: scene = BuildTamrielScaleBenchmarkScene(100000, o.snanPaths); break;
             case Preset::Tamriel20k: scene = BuildTamrielScaleBenchmarkScene(20000, o.snanPaths); break;
             case Preset::OcclusionWall: scene = BuildOcclusionWallScene(); break;
@@ -1151,18 +1708,14 @@ namespace
                 break;
             }
             }
-            if (p != Preset::RealTamriel) {
-                renderer.SetDiffuseAtlas(nullptr);
-                renderer.SetNormalAtlas(nullptr);
-            }
+            if (p != Preset::RealTamriel) ClearViewerWorld(renderer);
             ApplyCameraOverrides(o, scene);
             std::string e;
-            const bool uploaded = p == Preset::RealTamriel ? UploadSceneMove(renderer, scene, &e) : UploadScene(renderer, scene, &e);
+            const bool uploaded = p == Preset::VirtualTerrain ? LoadViewerLand(o, renderer, scene) :
+                p == Preset::RealTamriel ? UploadSceneMove(renderer, scene, &e) : UploadScene(renderer, scene, &e);
             if (p == Preset::RealTamriel) {
                 renderer.ReleaseSceneSourceData();
                 if (uploaded && !LoadViewerLand(o, renderer, scene)) loadReport += " LAND unavailable.";
-            } else {
-                renderer.ClearGrass();
             }
             status = uploaded ? ("Loaded: " + scene.name) : ("Upload failed: " + e);
             camera = CameraFromScene(scene);
@@ -1240,10 +1793,12 @@ namespace
             ImGui::Text("%u x %u  |  %s", renderer.Width(), renderer.Height(), status.c_str());
 
             const char* presets[] = { "Tamriel 100k instances", "Tamriel 20k instances", "Occlusion wall (2-phase Hi-Z)", "Hero fly-in",
-                                      "Micro triangles", "Loaded .snan gallery", "Real Tamriel (cooked cache)" };
+                                      "Micro triangles", "Loaded .snan gallery", "Real Tamriel (cooked cache)", "Virtual terrain" };
             int presetIdx = static_cast<int>(preset);
-            if (ImGui::Combo("Scene", &presetIdx, presets, o.RealTamriel() ? 7 : (loaded.empty() ? 5 : 6)) &&
-                (presetIdx != static_cast<int>(Preset::SnanGallery) || !loaded.empty())) {
+            if (ImGui::Combo("Scene", &presetIdx, presets, !o.virtualTerrain.empty() && !o.RealTamriel() ? 8 :
+                    o.RealTamriel() ? 7 : (loaded.empty() ? 5 : 6)) &&
+                (presetIdx != static_cast<int>(Preset::SnanGallery) || !loaded.empty()) &&
+                (presetIdx != static_cast<int>(Preset::RealTamriel) || o.RealTamriel())) {
                 preset = static_cast<Preset>(presetIdx);
                 loadPreset(preset);
             }
@@ -1258,7 +1813,7 @@ namespace
             ImGui::Checkbox("Software micro-triangles", &settings.softwareRaster);
             if (settings.softwareRaster) {
                 ImGui::Checkbox("Force SM5 replay", &settings.forceSm5Raster);
-                ImGui::Text("NVAPI single pass: %s", renderer.UsingNvapiRaster() ? "active" : "inactive");
+                ImGui::Text("Raster backend: %s", renderer.ActiveRasterMode());
             }
             const char* modes[] = { "Lit", "ClusterID", "LodLevel", "Normals", "Overdraw", "Wireframe", "Raster (HW blue / SW orange)", "Triangles" };
             int mode = static_cast<int>(settings.debugMode);

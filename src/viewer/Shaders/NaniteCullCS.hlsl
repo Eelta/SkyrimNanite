@@ -67,6 +67,9 @@ groupshared uint gsAlloc[3];
 groupshared uint gsAllocBase[3];
 groupshared uint gsBucketTris[NANITE_MAX_BUCKETS];
 groupshared uint gsBucketBase[NANITE_MAX_BUCKETS];
+#ifdef NANITE_INDEX_COVERAGE
+groupshared uint gsTailBase[NANITE_MAX_BUCKETS];
+#endif
 
 void InitGroupShared(uint gi)
 {
@@ -146,7 +149,9 @@ void MarkGroupFeedback(uint wordBase, uint g)
 
 uint3 DispatchDims(uint groups)
 {
-    if (groups <= NANITE_DISPATCH_ROW_GROUPS)
+    // A single row needs no stride. Only the 2D case must agree with
+    // LinearGroupIndex, so avoid padding dispatches of 32769..65535 groups.
+    if (groups <= 65535u)
     {
         return uint3(groups, 1, 1);
     }
@@ -668,14 +673,43 @@ void RequestVisibleRefinement(uint groupIndex, NaniteInstance inst)
     }
 }
 
-#ifdef NANITE_HYBRID
+#if defined(NANITE_HYBRID) || defined(NANITE_INDEX_COVERAGE)
 // Project the untrimmed box. A sliver at the edge of the viewport must
-// never turn a screen-filling triangle into a compute workload.
+// never turn a screen-filling triangle into a compute workload. Bound
+// the worst dimension and the box area per triangle independently. This
+// keeps small but sparsely tessellated surfaces on hardware.
 bool SmallOpaque(SnanGpuCluster c, NaniteInstance inst, NaniteMaterial material)
 {
     if (MaterialFlags(material) & (MATERIAL_FLAG_ALPHA_TEST | MATERIAL_FLAG_ALPHA_BLEND | MATERIAL_FLAG_FOLIAGE))
         return false;
-    if (ClusterVertexCount(c) > 128u || ClusterTriangleCount(c) > 128u) return false;
+    if (ClusterVertexCount(c) > 64u || ClusterTriangleCount(c) > 128u) return false;
+#if defined(NANITE_INDEX_COVERAGE) && !defined(NANITE_HYBRID)
+    // The box is used only to select conservative indexed triangle filtering.
+    // Both routing choices end in identical hardware vertex and pixel shaders.
+    const float3 extent = 0.5f * (c.aabbMax - c.aabbMin);
+    const float3 localCenter = c.aabbMin + extent;
+    const float4 p = mul(float4(TransformPoint(inst, localCenter), 1.0f), ViewProj);
+    const float3 vx = float3(inst.world0.x, inst.world1.x, inst.world2.x) * extent.x;
+    const float3 vy = float3(inst.world0.y, inst.world1.y, inst.world2.y) * extent.y;
+    const float3 vz = float3(inst.world0.z, inst.world1.z, inst.world2.z) * extent.z;
+    const float4 a = mul(float4(vx, 0.0f), ViewProj);
+    const float4 b = mul(float4(vy, 0.0f), ViewProj);
+    const float4 d = mul(float4(vz, 0.0f), ViewProj);
+    const float4 halfClip = abs(a) + abs(b) + abs(d);
+    const float wMin = p.w - halfClip.w;
+    // All three clip tests are linear in the corner signs.
+    const float zMargin = abs(0.997f * a.w - a.z) + abs(0.997f * b.w - b.z) + abs(0.997f * d.w - d.z);
+    const bool inside = wMin > 1e-4f && p.z > halfClip.z && 0.997f * p.w - p.z > zMargin;
+    const float2 ndc = p.xy / max(p.w, 1e-4f);
+    // For each clip offset h, the projected displacement is
+    // (h.xy - ndc * h.w) / (p.w + h.w). Bound its numerator on the
+    // three box axes and its positive denominator on the full box.
+    const float2 delta = abs(a.xy - ndc * a.w) + abs(b.xy - ndc * b.w) + abs(d.xy - ndc * d.w);
+    const float2 radius = delta / max(wMin, 1e-4f);
+    const float2 span = radius * float2(ScreenWidth, ScreenHeight);
+    return inside && all(abs(ndc) + radius <= 4.0f) && all(span <= 20.0f) &&
+           span.x * span.y <= ClusterTriangleCount(c) * 4.0f;
+#else
     float2 lo = 1e30f, hi = -1e30f;
     bool inside = true;
     [unroll] for (uint i = 0; i < 8; ++i)
@@ -689,7 +723,12 @@ bool SmallOpaque(SnanGpuCluster c, NaniteInstance inst, NaniteMaterial material)
         lo = min(lo, xy);
         hi = max(hi, xy);
     }
-    return inside && all((hi - lo) * float2(ScreenWidth, ScreenHeight) <= 64.f);
+    const float2 span = (hi - lo) * float2(ScreenWidth, ScreenHeight) * .5f;
+    // Reject pathological off-axis inputs before converting to a
+    // signed subpixel grid. The ordinary hardware draw clips them.
+    return inside && all(abs(lo) <= 4.f) && all(abs(hi) <= 4.f) && all(span <= 20.0f) &&
+           span.x * span.y <= ClusterTriangleCount(c) * 4.0f;
+#endif
 }
 #endif
 
@@ -810,11 +849,14 @@ uint EvaluateCluster(uint instanceIndex, uint clusterIndex, bool deferredFromPha
         }
     }
 
-#ifdef NANITE_HYBRID
+#if defined(NANITE_HYBRID) || defined(NANITE_INDEX_COVERAGE)
     software = SmallOpaque(c, inst, material);
 #endif
     bucket = min(material.bucketAndNormal & 0xFFFFu, NANITE_MAX_BUCKETS - 1);
     triCount = ClusterTriangleCount(c);
+#if defined(NANITE_HYBRID) || defined(NANITE_INDEX_COVERAGE)
+    if (software && (MaterialFlags(material) & MATERIAL_FLAG_DOUBLE_SIDED)) coverage |= 0x80000000u;
+#endif
     lodLevel = ClusterLodLevel(c);
     return OUT_DRAW;
 }
@@ -866,12 +908,19 @@ void ClusterCullCS(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         }
     }
 
+    // Only per-pixel raster needs a separate queue. Indexed coverage
+    // preserves the unfiltered offsets for a multi-window fallback.
+#ifdef NANITE_HYBRID
+    const bool visibility = software;
+#else
+    const bool visibility = false;
+#endif
     // Round 1: survivor slots + phase-2 deferrals.
     uint localSurvivor = 0;
     uint localDefer = 0;
     if (outcome == OUT_DRAW)
     {
-        InterlockedAdd(gsAlloc[software ? 2 : 0], 1, localSurvivor);
+        InterlockedAdd(gsAlloc[visibility ? 2 : 0], 1, localSurvivor);
     }
     else if (outcome == OUT_DEFER)
     {
@@ -905,21 +954,23 @@ void ClusterCullCS(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     GroupMemoryBarrierWithGroupSync();
 
     // Round 2: bucket-local triangle ranges (only for survivors that actually own a slot).
-    const uint survivorSlot = gsAllocBase[software ? 2 : 0] + localSurvivor;
-    const bool emit = outcome == OUT_DRAW && survivorSlot < (software ? 2u : 1u) * SurvivorCapacity;
+    const uint survivorSlot = gsAllocBase[visibility ? 2 : 0] + localSurvivor;
+    const bool emit = outcome == OUT_DRAW && survivorSlot < (visibility ? 2u : 1u) * SurvivorCapacity;
     uint localTri = 0;
     if (emit)
     {
-#ifdef NANITE_HYBRID
         if (software)
         {
-            SwSurvivors[survivorSlot] = uint2(instanceIndex, clusterIndex);
+#ifdef NANITE_HYBRID
+            SwSurvivors[survivorSlot] = uint2(instanceIndex, clusterIndex | (coverage & 0x80000000u));
+#endif
             AddStat(STAT_SOFTWARE_CLUSTERS, 1);
             AddStat(STAT_SOFTWARE_TRIANGLES, triCount);
         }
-        else
-#endif
-            InterlockedAdd(gsBucketTris[bucket], triCount, localTri);
+        // A group reserves at most 64 * 128 triangles, so the low
+        // counter cannot carry into the high one.
+        if (!visibility)
+            InterlockedAdd(gsBucketTris[bucket], software ? triCount << 16u : triCount, localTri);
         AddStat(STAT_DRAWN_CLUSTERS, 1);
         AddStat(STAT_VISIBLE_TRIANGLES, triCount);
         AddStat(STAT_LOD_LEVEL_SUM, lodLevel);
@@ -948,7 +999,15 @@ void ClusterCullCS(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     GroupMemoryBarrierWithGroupSync();
 
     {
-        const uint total = gsBucketTris[gi];
+#ifdef NANITE_INDEX_COVERAGE
+        const uint tail = gsBucketTris[gi] >> 16u;
+        uint offset = 0;
+        // These prefix slots are zeroed at the beginning of the frame.
+        // BucketPrefixCS consumes the reservations before storing bases.
+        if (tail) WorkState.InterlockedAdd(WS_BUCKET_BASE + gi * 4u, tail, offset);
+        gsTailBase[gi] = offset;
+#endif
+        const uint total = gsBucketTris[gi] & 65535u;
         uint base = 0;
         if (total != 0)
         {
@@ -958,10 +1017,18 @@ void ClusterCullCS(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     }
     GroupMemoryBarrierWithGroupSync();
 
-    if (emit && !software)
+    if (emit && !visibility)
     {
-        ClusterScratch[survivorSlot] =
-            uint4(instanceIndex, clusterIndex, bucket | (triCount << 8) | (coverage << 16), gsBucketBase[bucket] + localTri);
+        uint flags = bucket | (triCount << 8) | (coverage << 16);
+        uint offset = gsBucketBase[bucket] + (localTri & 65535u);
+#ifdef NANITE_INDEX_COVERAGE
+        if (software)
+        {
+            flags |= SURVIVOR_MICRO | ((coverage & 0x80000000u) ? SURVIVOR_TWO_SIDED : 0u);
+            offset = gsTailBase[bucket] + (localTri >> 16u);
+        }
+#endif
+        ClusterScratch[survivorSlot] = uint4(instanceIndex, clusterIndex, flags, offset);
     }
 
     FlushStats(gi);
@@ -991,8 +1058,13 @@ void StoreIndexWindowArgs(uint table, uint bucket, uint first, uint n)
 void BucketPrefixCS(uint gi : SV_GroupIndex)
 {
     const uint phaseIdx = Phase - 1;
-    const uint count = WorkState.Load(WS_BUCKET_TRIS + (phaseIdx * NANITE_MAX_BUCKETS + gi) * 4);
-    gsPrefix[gi] = count;
+    const uint ordinary = WorkState.Load(WS_BUCKET_TRIS + (phaseIdx * NANITE_MAX_BUCKETS + gi) * 4);
+#if defined(NANITE_HYBRID) && NANITE_INDEXED
+    const uint tail = Param3 ? WorkState.Load(WS_BUCKET_BASE + gi * 4u) : 0u;
+#else
+    const uint tail = 0u;
+#endif
+    gsPrefix[gi] = ordinary + tail;
     GroupMemoryBarrierWithGroupSync();
 
     if (gi == 0)
@@ -1019,7 +1091,28 @@ void BucketPrefixCS(uint gi : SV_GroupIndex)
     GroupMemoryBarrierWithGroupSync();
 
     const uint phaseBase = phaseIdx == 0 ? 0 : WorkState.Load(WS_P1_TOTAL_TRIS);
+    // Compaction appends to the first window. A stale scheduling hint
+    // cannot make that buffer overflow. When the full stream does not
+    // fit, emit the original indices with the full set of window draws.
+#if defined(NANITE_HYBRID) && NANITE_INDEXED
+#ifdef NANITE_COMPACT_INDEX
+    const bool compact = Param3 != 0 && gsTotal <= IndexWindowSize();
+#else
+    const bool compact = Param3 != 0 && gsTotal <= VisibleTriCapacity;
+#endif
+#else
+    const bool compact = false;
+#endif
     const uint base = phaseBase + gsPrefix[gi];
+    // Only the filtered tail is appended at run time. Fall back to
+    // drawing both ranges in full when the stream spans windows.
+    const uint count = compact ? ordinary : ordinary + tail;
+#if defined(NANITE_HYBRID) && NANITE_INDEXED
+    // In a fallback, emit the reserved tail through the regular index
+    // windows. Phase one owns both tables until its final draw completes.
+    if (Param3 && !compact)
+        WorkState.Store(WS_BUCKET_BASE + (NANITE_MAX_BUCKETS + gi) * 4u, base + ordinary);
+#endif
     uint drawCount = 0;
     if (base < VisibleTriCapacity)
     {
@@ -1062,12 +1155,27 @@ void BucketPrefixCS(uint gi : SV_GroupIndex)
         }
 #ifdef NANITE_HYBRID
         const uint sw = min(WorkState.Load(WS_SW_TOTAL), SurvivorCapacity * 2u);
-        const uint start = phaseIdx ? WorkState.Load(WS_SW_FIRST) : 0u;
-        if (!phaseIdx) WorkState.Store(WS_SW_FIRST, sw);
-        IndirectArgs.Store3(ARGS_SW_DEPTH, DispatchDims(sw - start));
-        IndirectArgs.Store3(ARGS_SW_PAYLOAD, DispatchDims(sw));
+        IndirectArgs.Store3(ARGS_SW_DEPTH, DispatchDims(sw));
 #endif
         const uint survivors = min(WorkState.Load(phaseIdx == 0 ? WS_P1_SURVIVORS : WS_P2_SURVIVORS), SurvivorCapacity);
+#if defined(NANITE_HYBRID) && NANITE_INDEXED
+        if (Param3)
+        {
+#ifdef NANITE_COMPACT_INDEX
+            const uint limit = split;
+#else
+            const uint limit = VisibleTriCapacity;
+#endif
+            WorkState.Store4(WS_COVERAGE_ARGS, uint4(EmitDispatchDims(survivors), compact ? 0u : limit));
+            // A camera cut can invalidate the predicted window size.
+            // No software triangles ran in the full-window fallback.
+            if (!compact)
+            {
+                Stats.Store(STAT_SOFTWARE_CLUSTERS * 4u, 0u);
+                Stats.Store(STAT_SOFTWARE_TRIANGLES * 4u, 0u);
+            }
+        }
+#endif
         IndirectArgs.Store3(phaseIdx == 0 ? ARGS_P1_EMIT : ARGS_P2_EMIT, EmitDispatchDims(survivors));
 #ifdef NANITE_COMPACT_INDEX
         [unroll] for (uint i = 1; i < NANITE_COMPACT_INDEX; ++i)
@@ -1099,7 +1207,9 @@ void EmitTrianglesCS(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     const uint4 sv = ClusterScratch[s];
     const uint triCount = (sv.z >> 8) & 255u; // clusters contain at most 128 triangles
 #if NANITE_INDEXED
-    const uint bucket = sv.z & 0xFF;
+    // In the phase-one fallback the micro bit addresses the tail base.
+    // Phase two uses only ordinary buckets and overwrites these slots.
+    const uint bucket = sv.z & (SURVIVOR_BUCKET_MASK | SURVIVOR_MICRO);
     const uint first = WorkState.Load(WS_BUCKET_BASE + (phaseIdx * NANITE_MAX_BUCKETS + bucket) * 4) + sv.w;
     const uint stop = min(triCount, 128u);
     [loop] for (uint lane = gi; lane < stop; lane += 32u)
@@ -1123,7 +1233,9 @@ void EmitTrianglesCS(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     {
         return;
     }
-    const uint bucket = sv.z & 0xFF;
+    // In the phase-one fallback the micro bit addresses the tail base.
+    // Phase two uses only ordinary buckets and overwrites these slots.
+    const uint bucket = sv.z & (SURVIVOR_BUCKET_MASK | SURVIVOR_MICRO);
     uint dst = WorkState.Load(WS_BUCKET_BASE + (phaseIdx * NANITE_MAX_BUCKETS + bucket) * 4) + sv.w + gi;
 #ifdef NANITE_COMPACT_INDEX
     dst -= Param0; // uint underflow also rejects every triangle before this window

@@ -15,6 +15,7 @@
 #include <ShlObj.h>
 #include <SimpleIni.h>
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <cctype>
@@ -171,6 +172,7 @@ Settings Settings::Load(const fs::path& ini, const fs::path& own) {
         constexpr auto section = "Cache";
         s.automatic = in.GetBoolValue(section, "AutoBuild", s.automatic);
         s.seasons = in.GetBoolValue(section, "BakeSeasons", s.seasons);
+        s.virtualTerrain = in.GetBoolValue("SkyrimNanite", "VirtualTerrain", s.virtualTerrain);
         s.visited = in.GetBoolValue(section, "AutoCookVisitedWorlds", s.visited);
         if (const char* v = in.GetValue(section, "Detail")) s.detail = ParseDetail(v);
         if (const char* v = in.GetValue(section, "CachePath"); v && *trim(v).data()) {
@@ -339,6 +341,7 @@ Plan MakePlan(const Game& game, const Settings& settings) {
     plan.discover = settings.discover;
     plan.visited = settings.discover && settings.visited;
     plan.automatic = settings.automatic;
+    plan.virtualTerrain = settings.virtualTerrain;
     // Like Mo2Profile::selectFiles, the game loads these masters whenever present,
     // even when plugins.txt omits them. Filter before hashing and scheduling so
     // both the launcher and builder agree on exactly which worlds to expect.
@@ -483,6 +486,7 @@ std::uint64_t InputKey(const Game& game, const Plan& plan) {
     key.Text(kBuildFormat);
     key.Text(Name(plan.detail));
     key.Number(plan.snow);
+    if (plan.virtualTerrain) key.Text("virtual-terrain-3");
     if (plan.discover) {
         key.Text("auto-worlds-1");
         key.Number(plan.visited);
@@ -658,16 +662,36 @@ void SaveRecord(const fs::path& folder, const Record& r) {
                           r.build, r.key, Name(r.detail), oneLine(r.rebuiltFor), r.bytes, r.seconds, r.failedMeshes,
                           r.failedPlacements, r.finished));
 }
+std::uint64_t FailureFingerprint(const Game& game) {
+    // Hashes plugin/archive sizes and write times so fixing a broken .esp/.bsa in place
+    // clears a cached build failure without changing InputKey for valid caches.
+    std::set<std::string> entries;
+    list(game.data / L"*", [&](std::wstring_view name, std::uint64_t size, std::uint64_t written) {
+        const auto text = lower(Utf8(fs::path(name)));
+        if (text.ends_with(".bsa") || text.ends_with(".esp") || text.ends_with(".esm") || text.ends_with(".esl"))
+            entries.insert(std::format("{}|{}|{}", text, size, written));
+    });
+    Key key;
+    key.Text("failure-content-1");
+    key.Number(entries.size());
+    for (const auto& entry : entries) key.Text(entry);
+    const auto h = key.Value();
+    return h ? h : 1ull; // Reserve 0 as the legacy-unset sentinel.
+}
 std::optional<Failure> LoadFailure(const fs::path& folder) {
     const auto text = ReadText(folder / kFailure);
     const auto key = value(text, "Failed", "Key");
     // A fixed builder can retry even when its successful outputs use the same cache format.
     if (key.empty() || value(text, "Failed", "Version") != skse::diagnostics::Version()) return {};
-    return Failure{number(key, 16), std::string(value(text, "Failed", "Message"))};
+    const auto content = value(text, "Failed", "Content");
+    return Failure{number(key, 16), std::string(value(text, "Failed", "Message")),
+                   content.empty() ? 0ull : number(content, 16)};
 }
 void SaveFailure(const fs::path& folder, const Failure& f) {
-    writeText(folder / kFailure, std::format("[Failed]\r\nVersion={}\r\nKey={:016x}\r\nMessage={}\r\n",
-                                           skse::diagnostics::Version(), f.key, oneLine(f.message)));
+    auto text = std::format("[Failed]\r\nVersion={}\r\nKey={:016x}\r\n", skse::diagnostics::Version(), f.key);
+    if (f.contentHash) text += std::format("Content={:016x}\r\n", f.contentHash);
+    text += std::format("Message={}\r\n", oneLine(f.message));
+    writeText(folder / kFailure, text);
 }
 std::string RebuildReason(const fs::path& folder) { return oneLine(ReadText(folder / kRequest)); }
 void RequestRebuild(const fs::path& folder, std::string_view reason) { writeText(folder / kRequest, oneLine(reason)); }
@@ -696,18 +720,72 @@ std::vector<fs::path> WorldFolders(const fs::path& build) {
 }
 
 namespace {
+// A build can lose a terrain file without changing a single source.
+// Check only the prefixes at startup. The renderer still verifies the
+// full geometry, paints and both texture digests before replacing BTR.
+std::string terrainProblem(const fs::path& dir, const pipeline::ProfileSources& source) {
+    using Prefix = std::array<std::uint32_t, 6>;
+    const auto read = [&](const char* name, std::string_view magic) {
+        Prefix p{};
+        std::ifstream file(dir / name, std::ios::binary);
+        auto* bytes = reinterpret_cast<char*>(p.data());
+        if (!file.read(bytes, sizeof(p)) || std::string_view(bytes, 4) != magic || file.peek() == std::char_traits<char>::eof())
+            return Prefix{};
+        return p;
+    };
+    const auto order = [](const Prefix& p, size_t k) { return p[k] | (std::uint64_t(p[k + 1]) << 32); };
+    const auto bad = [&](const char* name) {
+        return "Missing or invalid virtual terrain file " + Utf8(dir.filename() / name);
+    };
+    const auto geometry = read("world.svt", "SVT1");
+    if (geometry[1] != 2 || source.world != 0x3c || geometry[2] != source.world ||
+        !geometry[3] || geometry[3] > 65536 || order(geometry, 4) != source.loadOrderHash)
+        return bad("world.svt");
+    const auto paint = read("world.svm", "SVM1");
+    if ((paint[1] != 1 && paint[1] != 2) || paint[2] != source.world || paint[3] != geometry[3] ||
+        order(paint, 4) != source.loadOrderHash)
+        return bad("world.svm");
+    const auto horizon = read("terrain.sthf", "STHF");
+    if (horizon[1] != 1 || horizon[4] != source.world || order(horizon, 2) != source.loadOrderHash)
+        return bad("terrain.sthf");
+    const auto diffuse = read("terrain-diffuse.satl", "SATL");
+    if (!diffuse[1] || !diffuse[2] || diffuse[3] != 0) return bad("terrain-diffuse.satl");
+    const auto normal = read("terrain-normal.satl", "SATL");
+    if (!normal[1] || !normal[2] || normal[3] != 1) return bad("terrain-normal.satl");
+    return {};
+}
+
 // The first input of a build that is not what it was. Empty if nothing changed.
-std::string firstChange(const Game& game, const fs::path& build) try {
+std::string firstChange(const Game& game, const fs::path& build, bool virtualTerrain) try {
     const auto worlds = WorldFolders(build);
     if (worlds.empty()) return "The build is incomplete";
+    if (virtualTerrain) {
+        const auto tamriel = build / L"0000003C";
+        if (!isFile(tamriel / L"world.ssrc")) return "Missing Tamriel terrain profile";
+        // SetSeason uses a seasonal directory only if it has placements.
+        // A season omitted by the cooker continues to use the base world.
+        for (const auto* name : {L"win", L"spr", L"sum", L"aut"}) {
+            const auto dir = tamriel / name;
+            if (isFile(dir / L"world.swld") && !isFile(dir / L"world.ssrc"))
+                return "Missing seasonal Tamriel terrain profile";
+        }
+    }
     std::vector<std::future<pipeline::ProfileSources>> loading;
     for (const auto& world : worlds)
         loading.push_back(std::async(std::launch::async, [&world] { return pipeline::LoadProfileSources(world / L"world.ssrc"); }));
     // The seasons share nearly all of their files with the usual world. Look each one up once.
     pipeline::ProfileSources all;
     std::unordered_set<std::uint64_t> seen;
-    for (auto& world : loading) {
-        auto sources = world.get();
+    for (size_t i = 0; i < loading.size(); ++i) {
+        auto sources = loading[i].get();
+        if (virtualTerrain) {
+            const auto& dir = worlds[i];
+            const auto root = dir.parent_path() == build ? dir : dir.parent_path();
+            if (lower(Utf8(root.filename())) == "0000003c") {
+                auto reason = terrainProblem(dir, sources);
+                if (!reason.empty()) return reason;
+            }
+        }
         for (const auto group : {&pipeline::ProfileSources::plugins, &pipeline::ProfileSources::archives, &pipeline::ProfileSources::assets})
             for (auto& e : sources.*group) {
                 const std::uint64_t identity[]{XXH64(e.path.data(), e.path.size(), 0), e.size, e.written};
@@ -727,9 +805,14 @@ Verdict Inspect(const Game& game, const Plan& plan, const fs::path& folder) {
     const auto request = RebuildReason(folder);
     const auto record = LoadRecord(folder);
     std::string changed;
-    if (record && request.empty()) changed = firstChange(game, folder / FromUtf8(record->build));
+    if (record && request.empty())
+        changed = firstChange(game, folder / FromUtf8(record->build),
+                              plan.virtualTerrain && std::ranges::contains(plan.worlds, "Tamriel"));
     v.key = key.get();
-    if (const auto failure = LoadFailure(folder); failure && failure->key == v.key && request.empty()) v.failed = failure->message;
+    if (const auto failure = LoadFailure(folder);
+        failure && failure->key == v.key && request.empty() &&
+        (!failure->contentHash || failure->contentHash == FailureFingerprint(game)))
+        v.failed = failure->message;
     if (!record) {
         v.reason = "There is no build for this profile yet";
         return v;

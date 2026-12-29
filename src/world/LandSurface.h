@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
@@ -30,9 +31,19 @@ struct LandTile {
     bool operator==(const LandTile&) const = default;
 };
 using LandCoord = std::pair<int32_t, int32_t>;
+// Additional inputs for the virtual terrain cooker. Legacy LAND and STHF
+// readers do not need to resolve these records or change their cache ABI.
+struct LandMaterialSources {
+    std::map<uint32_t, std::string> normal;
+    std::map<LandCoord, float> water;
+    // Original VHGT on the native side of a shared edge. Only disagreements
+    // touched by last-writer reconciliation need storage.
+    std::map<LandCoord, std::map<uint16_t, uint16_t>> nativeEdges;
+};
 struct LandSurface {
     std::map<LandCoord, LandTile> tiles;
     std::map<uint32_t, std::string> diffuse;
+    std::optional<LandMaterialSources> materials;
 };
 // Decode individual pages only on a change to the visible window. No disk
 // reads during traversal. The catalog is bound to the complete diffuse SATL.

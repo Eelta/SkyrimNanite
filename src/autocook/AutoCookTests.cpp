@@ -2,6 +2,8 @@
 #include "pipeline/ProfileSources.h"
 #include "skse/SessionDiagnostics.h"
 #include "skse/Startup.h"
+#include "pipeline/VirtualTerrainMaterials.h"
+#include "world/TerrainShadow.h"
 #include "world/EsmWorldScanner.h"
 #include <Windows.h>
 #include <catch2/catch_test_macros.hpp>
@@ -194,6 +196,10 @@ TEST_CASE("Auto accepts explicit additions and an exact override disables both d
     write(ini, "[Cache]\nWorlds=Extra, AUTO, Tamriel\n");
     const auto automatic = plan();
     CHECK(automatic.worlds == std::vector<std::string>{"Tamriel", "Extra"});
+    CHECK_FALSE(automatic.virtualTerrain);
+    write(own, "[SkyrimNanite]\nVirtualTerrain=true\n");
+    CHECK(plan().virtualTerrain);
+    CHECK(InputKey(game, plan()) != InputKey(game, automatic));
     write(own, "[Cache]\nAutoCookVisitedWorlds=false\n");
     CHECK(plan().discover);
     CHECK_FALSE(plan().visited);
@@ -396,6 +402,116 @@ TEST_CASE("The key changes with the mod list and not with noise around it", "[sy
     CHECK(InputKey(game, other) != key());
 }
 
+TEST_CASE("Only opted-in Tamriel and published seasons require complete terrain files",
+          "[synthetic][autocook][virtual-terrain]") {
+    Folder temp;
+    const auto game = makeGame(temp.path);
+    const auto folder = temp.path / "cache/terrain";
+    const auto master = folder / "build-1/0000003C";
+    auto plan = MakePlan(game, {});
+    const auto select = [&](bool enabled) {
+        plan.virtualTerrain = enabled;
+        Record record;
+        record.build = "build-1";
+        record.key = InputKey(game, plan);
+        SaveRecord(folder, record);
+    };
+    const auto inspect = [&] { return Inspect(game, plan, folder); };
+    constexpr std::uint64_t order = 0x123456789abcdef0;
+    const auto publish = [&](const fs::path& dir, std::uint32_t id = 60) {
+        write(dir / "world.swld", "placements");
+        write(dir / "world.sman", "geometry");
+        pipeline::ProfileSources sources;
+        sources.world = id;
+        sources.loadOrderHash = order;
+        sources.plugins = {pipeline::IdentifyProfileFile("skyrim.esm", game.data / "Skyrim.esm")};
+        sources.full = {"skyrim.esm"};
+        pipeline::SaveProfileSources(dir / "world.ssrc", sources);
+    };
+    publish(master);
+    publish(folder / "build-1/00012345", 0x12345);
+    select(false);
+    REQUIRE(inspect().Current());
+    select(true);
+    CHECK_FALSE(inspect().Current());
+
+    world::LandSurface land;
+    land.materials.emplace();
+    for (auto& s : land.tiles[{0,0}].samples) {
+        s.height = 32768;
+        s.normal = {0,0,127};
+    }
+    const auto atlas = [](pipeline::AtlasKind kind) {
+        pipeline::SnanTextureAtlas a;
+        a.kind = kind;
+        a.sliceSize = 8;
+        a.paths.emplace_back();
+        a.pixels.resize(a.TexelBytes(), 255);
+        return a;
+    };
+    const auto field = world::BuildVirtualTerrain(land, 60, order);
+    pipeline::TerrainMaterialStats stats;
+    const auto material = pipeline::BuildTerrainMaterials(land, field, atlas(pipeline::AtlasKind::Diffuse),
+                                                           atlas(pipeline::AtlasKind::Normal), stats);
+    const world::TerrainHeightfield heights{0,0,2,2,{32768,32768,32768,32768}};
+    const auto fill = [&](const fs::path& dir) {
+        world::SaveVirtualTerrain(dir / "world.svt", field);
+        pipeline::SaveTerrainMaterials(dir, field, material);
+        world::SaveTerrain(dir / "terrain.sthf", heights, 60, order);
+    };
+    fill(master);
+    REQUIRE(inspect().Current());
+    for (const auto* name : {"world.svt", "world.svm", "terrain.sthf", "terrain-diffuse.satl", "terrain-normal.satl"}) {
+        CAPTURE(name);
+        const auto path = master / name;
+        const auto original = ReadText(path);
+        REQUIRE(fs::remove(path));
+        CHECK(inspect().reason.find(name) != std::string::npos);
+        write(path, std::string_view(original).substr(0, 24));
+        CHECK(inspect().reason.find(name) != std::string::npos);
+        write(path, std::string(original.size(), '\0'));
+        CHECK(inspect().reason.find(name) != std::string::npos);
+        write(path, original);
+        REQUIRE(inspect().Current());
+    }
+    auto stale = field;
+    stale.order ^= (1ull << 48);
+    world::SaveVirtualTerrain(master / "world.svt", stale);
+    CHECK(inspect().reason.find("world.svt") != std::string::npos);
+    world::SaveVirtualTerrain(master / "world.svt", field);
+    pipeline::SaveTerrainMaterials(master, stale, material);
+    CHECK(inspect().reason.find("world.svm") != std::string::npos);
+    pipeline::SaveTerrainMaterials(master, field, material);
+    world::SaveTerrain(master / "terrain.sthf", heights, 60, stale.order);
+    CHECK_FALSE(inspect().Current());
+    world::SaveTerrain(master / "terrain.sthf", heights, 60, order);
+    write(master / "terrain-normal.satl", ReadText(master / "terrain-diffuse.satl"));
+    CHECK_FALSE(inspect().Current());
+    fill(master);
+
+    plan.seasons = {"win", "aut"};
+    select(true);
+    CHECK(inspect().Current()); // Omitted seasons fall back to ordinary Tamriel.
+    const auto winter = master / "win";
+    write(winter / "world.swld", "placements");
+    CHECK_FALSE(inspect().Current());
+    publish(winter);
+    CHECK_FALSE(inspect().Current());
+    fill(winter);
+    REQUIRE(inspect().Current());
+    REQUIRE(fs::remove(winter / "world.svm"));
+    CHECK_FALSE(inspect().Current());
+    select(false);
+    CHECK(inspect().Current());
+    // The other complete world must not mask a missing Tamriel record.
+    REQUIRE(fs::remove(master / "world.ssrc"));
+    select(true);
+    CHECK(inspect().reason.find("Tamriel") != std::string::npos);
+    plan.worlds = {"OtherWorld"};
+    select(true);
+    CHECK(inspect().Current());
+}
+
 TEST_CASE("A build is current until something it used changes", "[synthetic][autocook]") {
     Folder temp;
     const auto game = makeGame(temp.path);
@@ -482,6 +598,21 @@ TEST_CASE("Only this builder version remembers a failed build", "[synthetic][aut
     SaveFailure(folder, {key, "Missing master"});
     CHECK(ReadText(file).contains("Version=" + skse::diagnostics::Version() + "\r\n"));
     CHECK(Inspect(game, plan, folder).failed == "Missing master");
+
+    // Bug #1203574: replacing a broken plugin in place (same filename, changed size/mtime)
+    // must clear the remembered failure and re-trigger the builder without changing InputKey.
+    write(game.data / "Broken.esp", "TES4bad");
+    const auto espKey = InputKey(game, plan);
+    const auto badFp = FailureFingerprint(game);
+    SaveFailure(folder, {espKey, "Invalid compressed record", badFp});
+    CHECK(Inspect(game, plan, folder).failed == "Invalid compressed record");
+
+    write(game.data / "Broken.esp", "TES4fixed_normal_esp");
+    CHECK(InputKey(game, plan) == espKey);
+    CHECK(FailureFingerprint(game) != badFp);
+    const auto retried = Inspect(game, plan, folder);
+    CHECK_FALSE(retried.Current());
+    CHECK(retried.failed.empty());
 }
 
 TEST_CASE("Upgrading a 0.2.0 cache rebuilds even an explicit world list once", "[synthetic][autocook]") {
@@ -781,7 +912,10 @@ TEST_CASE("Arguments survive the command line", "[synthetic][autocook]") {
     CHECK(has(usual, L"--with-grass-lod"));
     CHECK_FALSE(has(usual, L"--reuse-cache"));
     CHECK(has(usual, L"--with-season"));
+    CHECK_FALSE(has(usual, L"--virtual-terrain"));
+    r.plan.virtualTerrain = true;
     const auto again = CookArguments(r, "Tamriel", "old", "out");
+    CHECK(has(again, L"--virtual-terrain"));
     CHECK(has(again, L"--reuse-cache"));
     CHECK(has(again, L"--link-reuse"));
     CHECK(has(again, L"--with-grass-lod"));
@@ -791,4 +925,5 @@ TEST_CASE("Arguments survive the command line", "[synthetic][autocook]") {
     for (const auto* arguments : {&usual, &again, &high}) CHECK(has(*arguments, L"--landscape-textures"));
     CHECK_FALSE(has(high, L"--with-season")); // Seasons only change Tamriel.
     CHECK_FALSE(has(high, L"--with-grass-lod"));
+    CHECK_FALSE(has(high, L"--virtual-terrain"));
 }

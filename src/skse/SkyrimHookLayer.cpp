@@ -1,4 +1,6 @@
 #include "PCH.h"
+#include "ActiveCellCensus.h"
+#include "ActiveCellExperiment.h"
 #include "ActiveStaticShadowRegistry.h"
 #include <RE/B/BSShadowDirectionalLight.h>
 #include <RE/B/BSShadowFrustumLight.h>
@@ -10,6 +12,7 @@
 #include "PhotoControls.h"
 #include "PhotoMenu.h"
 #include "GroundNoiseSwap.h"
+#include "TerrainHandoff.h"
 #include "SettingsPanel.h"
 #include "FrameBenchmark.h"
 #include "FrameHitch.h"
@@ -212,6 +215,7 @@ struct PerfWindow {
                              t.over100, t.inactive, t.interiors, t.transitions, t.fallback, t.distance,
                              t.audit.invalidPose, t.overflow, t.audit.peakLocal / 1048576., t.audit.budget / 1048576.,
                              t.disabled, t.audit.changes, view);
+                if (cfg.virtualTerrain) spdlog::default_logger()->flush();
             }
             t.Start(cfg.traversalRun, world, pose, active, interior, !cfg.benchmarkReferenceOnly && !cfg.enabled);
             if (t.id) {
@@ -308,6 +312,7 @@ struct PerfWindow {
                              cfg.grassMaxDistance, cfg.enableDistantNormals, cfg.enableDirectionalSnow,
                              cfg.syncMainCopies, cfg.enableHiZ, cfg.enableWaterReflections, cfg.trackEnableParents,
                              cfg.debugMode, cfg.nativeGrassLimit, camera);
+                if (terrain::Installed()) spdlog::default_logger()->flush();
             }
         }
         if (hasLastFrame) {
@@ -612,6 +617,7 @@ struct Runtime {
         return frame;
     }
     std::optional<bool> passive;
+    bool activeAtStart{};
     EnbLighting enb;
     Startup startup;
     autocook::Candidates visitCandidates;
@@ -646,6 +652,9 @@ struct Runtime {
     std::uint8_t liveNativeHandoffMode{};
     std::uint64_t liveNativeLastFrame{};
     std::size_t liveNativeLastCount{static_cast<std::size_t>(-1)};
+    viewer::SamePlace samePlace;
+    std::uint64_t samePlaceGeneration{};
+    std::uint32_t samePlaceWorld{};
     HandoffSuppression handoffSuppressed;
     std::atomic<bool> handoffSuppressActive{};
     std::atomic<std::uint64_t> handoffLoggedSuppressedModes{}, handoffLoggedPassthroughModes{};
@@ -662,6 +671,7 @@ struct Runtime {
     LightingFallback lighting;
     viewer::DeferredPassOwnership deferredPass;
     bool fallbackNotice{}; // Shown once, outdoors
+    double terrainCheckMs{};
     unsigned nullExteriorFrames{}, resumedHoldFrames{};
     std::atomic<std::uint64_t> lodLoggedModes{};
     std::optional<std::uint32_t> worldId; // dataset, including while the native grid is in a child
@@ -765,6 +775,7 @@ class CellEvents final : public RE::BSTEventSink<RE::TESCellFullyLoadedEvent>,
         if (event && event->menuName == RE::LoadingMenu::MENU_NAME) {
             loadingMenuOpen.store(event->opening);
             if (event->opening) {
+                if (runtime.activeAtStart) activecell::Invalidate();
                 ++loadingScreens;
                 diagnostics::Loading(true);
                 drawFilter.store(0);
@@ -791,13 +802,17 @@ class CellEvents final : public RE::BSTEventSink<RE::TESCellFullyLoadedEvent>,
     }
     RE::BSEventNotifyControl ProcessEvent(const RE::TESCellFullyLoadedEvent*,
                                           RE::BSTEventSource<RE::TESCellFullyLoadedEvent>*) override {
+        if (runtime.activeAtStart) activecell::Invalidate();
         cellsDirty.store(true);
         liveNativeRefsDirty.store(true, std::memory_order_relaxed);
         shadowRegistryDirty.store(true);
         return RE::BSEventNotifyControl::kContinue;
     }
-    RE::BSEventNotifyControl ProcessEvent(const RE::TESCellAttachDetachEvent*,
+    RE::BSEventNotifyControl ProcessEvent(const RE::TESCellAttachDetachEvent* ev,
                                           RE::BSTEventSource<RE::TESCellAttachDetachEvent>*) override {
+        // This event is per reference. A partial change breaks continuity
+        // without requiring a full discovery pass over the attached grid.
+        if (runtime.activeAtStart && ev && !ev->attached) activecell::Invalidate(false);
         cellsDirty.store(true);
         liveNativeRefsDirty.store(true, std::memory_order_relaxed);
         shadowRegistryDirty.store(true);
@@ -805,6 +820,7 @@ class CellEvents final : public RE::BSTEventSink<RE::TESCellFullyLoadedEvent>,
     }
     RE::BSEventNotifyControl ProcessEvent(const RE::TESObjectLoadedEvent* ev,
                                           RE::BSTEventSource<RE::TESObjectLoadedEvent>*) override {
+        if (runtime.activeAtStart && ev && !ev->loaded) activecell::Invalidate(false);
         if (ev && ev->formID)
             liveNativeRefsDirty.store(true, std::memory_order_relaxed);
         return RE::BSEventNotifyControl::kContinue;
@@ -813,7 +829,14 @@ class CellEvents final : public RE::BSTEventSink<RE::TESCellFullyLoadedEvent>,
 
 void ReadConfig() {
     if (auto config = Config::Load(runtime.startup.ini, runtime.startup.own, runtime.startup.environment)) {
-        if (!runtime.passive.has_value()) runtime.passive = config->benchmarkReferenceOnly;
+        if (!runtime.passive.has_value()) {
+            runtime.passive = config->benchmarkReferenceOnly;
+            runtime.activeAtStart = config->activeCellStaticNanite;
+        }
+        if (runtime.activeAtStart != config->activeCellStaticNanite) {
+            spdlog::warn("[ActiveSubmission] ActiveCellStaticNanite is fixed at startup. Restart to change it.");
+            config->activeCellStaticNanite = runtime.activeAtStart;
+        }
         if (*runtime.passive != config->benchmarkReferenceOnly)
             spdlog::warn("[Bench] BenchmarkReferenceOnly is fixed at startup. Restart to change it.");
         config->LockBenchmarkMode(*runtime.passive);
@@ -833,6 +856,11 @@ void ReadConfig() {
                                filteredLocalShadowDraws.load(std::memory_order_relaxed));
         }
         const bool wasEnabled = runtime.settings.enabled;
+        if (lateReady.load() && config->virtualTerrain && !terrain::Installed()) {
+            spdlog::warn("[VirtualTerrain] enable at startup to install the distant land callback");
+            config->virtualTerrain = false;
+        }
+        if (runtime.settings.virtualTerrain && !config->virtualTerrain) terrain::Reset();
         runtime.perf.benchmark.Interrupt();
         runtime.settings = *config;
         SettingsPanel::KeepKeys({config->menuKey, config->compactMenuKey, config->toggleKey});
@@ -952,12 +980,18 @@ bool PollHotkeys() {
     ::GetWindowThreadProcessId(::GetForegroundWindow(), &pid);
     const bool chord = down(VK_CONTROL) && down(VK_SHIFT);
     const bool foreground = pid == ::GetCurrentProcessId();
+    SettingsPanel::SyncModifiers(foreground, down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
     const auto pressedNow = [&](const Hotkey& key, bool& held) { return key.Pressed(down, held) && foreground; };
     const bool homeKey = pressedNow(runtime.settings.menuKey, runtime.menuKeyDown);
     const bool compactKey = pressedNow(runtime.settings.compactMenuKey, runtime.compactMenuKeyDown);
     const bool menuKey = runtime.inputInstalled && runtime.presentInstalled && (homeKey || compactKey);
+    if (homeKey) SettingsPanel::NoteKeyTriggered(0);
+    if (compactKey) SettingsPanel::NoteKeyTriggered(1);
     if (menuKey) SettingsPanel::Toggle();
-    if (pressedNow(runtime.settings.toggleKey, runtime.toggleKeyDown)) ToggleRenderer();
+    if (pressedNow(runtime.settings.toggleKey, runtime.toggleKeyDown)) {
+        SettingsPanel::NoteKeyTriggered(2);
+        ToggleRenderer();
+    }
     const bool accept = foreground && !menuKey && (!runtime.settings.hotkeysRequireCtrlShift || chord);
     for (unsigned i = 0; i < runtime.keysDown.size(); ++i) {
         const bool pressed = down(kHotkeyVks[i]);
@@ -986,6 +1020,7 @@ bool PollHotkeys() {
                                  runtime.settings.debugSplitSweep, runtime.settings.softwareRaster);
                 if (runtime.backend)
                     runtime.backend->RequestShaderReload();
+                if (terrain::Installed()) spdlog::default_logger()->flush();
             } else if (chord) {
                 static constexpr std::array actions{photo::Command::ToggleGeometry, photo::Command::Capture,
                                                      photo::Command::ToggleNeedles, photo::Command::ToggleSources,
@@ -1099,7 +1134,7 @@ void IndexChildren(RE::TESDataHandler& data) {
     }
 }
 
-void UpdateCull(RE::TESWorldSpace* world, bool loadingMenu = false) {
+bool UpdateCull(RE::TESWorldSpace* world, bool loadingMenu = false) {
     auto* mgr = Manager::GetActiveManager();
     // Refresh read-only pointers to Skyrim's terrain/LOD scene roots. We suppress
     // vanilla Object/Tree LOD exclusively at SetupAndDrawPass and never call
@@ -1163,6 +1198,9 @@ void UpdateCull(RE::TESWorldSpace* world, bool loadingMenu = false) {
                      runtime.backend->IsDatasetReady(), runtime.settings.enabled, world ? world->GetFormID() : 0,
                      filteredObjects.load(), filteredTrees.load(), objRoot != nullptr, treeRoot != nullptr,
                      landRoot != nullptr, landRoot ? landRoot->GetAppCulled() : false);
+    // Reuse the main-view safety decision independently of the object/tree
+    // switches. A forced comparison or a warm resume cannot authorize land.
+    return eligible && active && mgr && drewMain;
 }
 
 void ResetHandoffModeLogs() {
@@ -1311,7 +1349,14 @@ void UpdateLiveNativeRefs(RE::TESWorldSpace* world, RE::GridCellArray& grid, con
 
     const auto* backend = dynamic_cast<const NaniteRuntimeBackend*>(runtime.backend.get());
     const auto* spins = backend ? backend->Spins(worldId) : nullptr;
-    std::size_t skyHits{}, largeRefHits{}, persistentHits{}, fading{};
+    const auto candidates = runtime.backend->GetPersistentRefCandidates();
+    const auto sceneGen = runtime.backend->SceneGeneration();
+    if (runtime.samePlaceGeneration != sceneGen || runtime.samePlaceWorld != worldId) {
+        runtime.samePlace.Reset(candidates);
+        runtime.samePlaceGeneration = sceneGen;
+        runtime.samePlaceWorld = worldId;
+    }
+    std::size_t skyHits{}, largeRefHits{}, persistentHits{}, fading{}, copies{};
     auto record = [&](RE::TESObjectREFR& ref, std::size_t& bucket, bool fullLod = false) {
         if (!HasLiveVisible3D(ref))
             return;
@@ -1322,8 +1367,9 @@ void UpdateLiveNativeRefs(RE::TESWorldSpace* world, RE::GridCellArray& grid, con
         // then. Once handed over, a later fade with distance does not bring ours back.
         // Swaying FullLOD trees and independently rotating LargeRefs already
         // have a different pose during the first frame of that fade.
+        const bool isSpinning = spins && spins->Spinning(fid);
         if (RE::NiPointer<RE::NiAVObject> model(ref.Get3D()); !fullLod && model && StillFadingIn(*model) &&
-            !(spins && spins->Spinning(fid)) && !std::ranges::binary_search(runtime.liveNativeFormIds, fid)) {
+            !isSpinning && !std::ranges::binary_search(runtime.liveNativeFormIds, fid)) {
             ++fading;
             return;
         }
@@ -1332,6 +1378,16 @@ void UpdateLiveNativeRefs(RE::TESWorldSpace* world, RE::GridCellArray& grid, con
         // Only a successfully collected shape hands off ownership. Position
         // alone also matches uncooked, unsupported and detached references.
         if (handoff && !handoff->replaced.contains(fid)) handoffLive.push_back(fid);
+        if (fullLod || isSpinning) return;
+        const auto* base = ref.GetBaseObject();
+        if (!base || base->GetFormType() != RE::FormType::Static) return;
+        const auto at = ref.GetPosition(), rot = ref.GetAngle();
+        if (const auto ours = runtime.samePlace.FindUnique(fid, base->GetFormID(),
+                                                           {at.x, at.y, at.z}, {rot.x, rot.y, rot.z}, ref.GetScale())) {
+            allLive.push_back(*ours);
+            if (handoff && !handoff->replaced.contains(fid)) handoffLive.push_back(*ours);
+            ++copies;
+        }
     };
 
     // 1. world->skyCell: attached Large References and sky-cell FullLOD refs.
@@ -1380,7 +1436,6 @@ void UpdateLiveNativeRefs(RE::TESWorldSpace* world, RE::GridCellArray& grid, con
 
     // 3. Probe SWLD FullLOD references anywhere in the worldspace, including during cell handoff.
     // Ordinary persistent references only need probing just outside the attached grid.
-    const auto candidates = runtime.backend->GetPersistentRefCandidates();
     for (const auto& cand : candidates) {
         if (!cand.isFullLod) {
             if (!curCenter || !runtime.realCells.IsVisible(cand.cellX, cand.cellY)) continue;
@@ -1400,10 +1455,10 @@ void UpdateLiveNativeRefs(RE::TESWorldSpace* world, RE::GridCellArray& grid, con
     dedupe(handoffLive);
 
     if (runtime.liveNativeLastCount != allLive.size() || runtime.liveNativeWorldId != worldId) {
-        spdlog::info("[LiveRefs] world={:08X} center=({},{}) scanR={} unique={} (sky={} largeRef={} persistent={}) "
+        spdlog::info("[LiveRefs] world={:08X} center=({},{}) scanR={} unique={} (sky={} largeRef={} persistent={} copies={}) "
                      "handoffMode={} handoffKeep={} fading={}",
                      worldId, curCenter ? curCenter->first : 0, curCenter ? curCenter->second : 0, scanR,
-                     allLive.size(), skyHits, largeRefHits, persistentHits, effectiveHandoff, handoffLive.size(), fading);
+                     allLive.size(), skyHits, largeRefHits, persistentHits, copies, effectiveHandoff, handoffLive.size(), fading);
         runtime.liveNativeLastCount = allLive.size();
     }
 
@@ -1421,7 +1476,7 @@ void UpdateObjectHandoff(RE::TESWorldSpace* world, SkyrimFrameSnapshot& f) {
     using State = ObjectHandoff::State;
     if (f.parentLod || !f.settings.objectHandoff || !f.settings.UsesLitView() || f.fullGeometry ||
         runtime.photoMode.state.handoffMode || !runtime.exteriorFrame || runtime.privateFrame ||
-        !runtime.backend->IsDatasetReady() || drawFilter.load() != (objects | trees)) {
+        !runtime.backend->IsDatasetReady() || !f.settings.DrawFilterReady(drawFilter.load(), objects, trees)) {
         runtime.objectHandoff.Reset();
         runtime.lastEarly = runtime.lastHeld = 0;
         return;
@@ -1745,6 +1800,11 @@ void AcquireDevice() {
     auto* context = rd ? reinterpret_cast<ID3D11DeviceContext*>(rd->context) : nullptr;
     if (runtime.context.Get() == context)
         return;
+    if (runtime.activeAtStart) {
+        activecell::experiment::Cancel();
+        activecell::Reset();
+    }
+    if (runtime.settings.virtualTerrain) terrain::Reset();
     runtime.photoMode.ResetComparison();
     ClearHandoff();
     ClearLiveNativeRefs();
@@ -2368,13 +2428,22 @@ void TraceWalk(std::uint32_t world) {
 
 void PrepareFrame() {
     Progress(Phase::Prepare);
+    if (runtime.activeAtStart) {
+        census::End(); // Begin-only fallback.
+        activecell::Synchronize();
+    }
     EndRibbonTrace();
     if (!lateReady.load() || runtime.stopped)
         return;
     renderThread.store(::GetCurrentThreadId(), std::memory_order_relaxed);
     if (auto* main = RE::Main::GetSingleton(); main && main->GetRuntimeData().quitGame) {
+        if (runtime.activeAtStart) {
+            activecell::experiment::Cancel();
+            activecell::Reset();
+        }
         runtime.stopped = true;
         runtime.enb = {};
+        if (runtime.settings.virtualTerrain) terrain::Reset();
         diagnostics::Stop();
         runtime.photoMode.Reset();
         ClearHandoff();
@@ -2411,6 +2480,11 @@ void PrepareFrame() {
     const bool prevPrivateMain = runtime.privateMain;
     const bool prevExteriorWorldRendered = std::exchange(runtime.exteriorWorldRendered, false);
     if (resetPending.exchange(false)) {
+        if (runtime.activeAtStart) {
+            activecell::experiment::Cancel();
+            activecell::Reset();
+        }
+        if (runtime.settings.virtualTerrain) terrain::Reset();
         runtime.photoMode.Reset();
         requests = {};
         verifiedFog = {};
@@ -2429,6 +2503,19 @@ void PrepareFrame() {
         if (const auto* notice = staleNotice.exchange(nullptr))
             RE::SendHUDMessage::ShowHUDMessage(notice);
     auto* world = inactive ? nullptr : Exterior();
+    if (runtime.activeAtStart) {
+        const bool reference = runtime.settings.benchmarkReferenceOnly;
+        if (loading || Transitioning() || !world || !tes || !tes->gridCells || (!reference && !runtime.settings.enabled)) {
+            activecell::experiment::Cancel();
+            activecell::Reset();
+        } else if (ui && !ui->GameIsPaused()) {
+            const bool confirm = activecell::Confirm(runtime.frameNumber);
+            const bool trial = !reference && !confirm && runtime.beginInstalled && runtime.endInstalled &&
+                activecell::experiment::Begin(*world, *tes->gridCells, runtime.context.Get(), runtime.frameNumber);
+            if (!trial && (confirm || runtime.frameNumber % (reference ? 90 : 15) == 0))
+                census::Begin(*world, *tes->gridCells, runtime.frameNumber, runtime.context.Get(), reference);
+        } else activecell::experiment::Cancel();
+    }
     auto* interiorCell = (!inactive && !loading && tes) ? tes->interiorCell : nullptr;
     const auto gridId = world ? world->GetFormID() : 0;
     const auto it = runtime.children.find(gridId);
@@ -2457,6 +2544,7 @@ void PrepareFrame() {
         const auto season = runtime.settings.seasons ? current : 0u;
         if (season != runtime.season || runtime.worldId != id)
             seasonChanged = runtime.backend->SetSeason(id, SeasonTracker::Folder(season));
+        if (runtime.activeAtStart && season != runtime.season) activecell::Invalidate();
         runtime.season = season;
     }
     UpdateLighting(id && !loading);
@@ -2579,14 +2667,15 @@ void PrepareFrame() {
                              prevMainPassReady, prevPrivateMain, drawFilter.load(std::memory_order_relaxed), id,
                              prevExteriorWorldRendered);
     Progress(Phase::Cull);
-    UpdateCull(world, loading);
+    const bool publicMain = UpdateCull(world, loading);
     if (runtime.haveDevice && runtime.exteriorFrame && runtime.frameNumber % 30 == 0) {
         const auto root = Manager::GetLODLandRoot();
         runtime.groundNoise.Update(runtime.device.Get(), root.get(), runtime.settings.enabled && runtime.settings.evenGroundNoise);
     }
     TraceWalk(id);
     const bool active = runtime.haveDevice && runtime.exteriorFrame && !runtime.privateFrame &&
-                        drawFilter.load() == (objects | trees) && runtime.backend->IsDatasetReady();
+                        runtime.settings.DrawFilterReady(drawFilter.load(), objects, trees) &&
+                        runtime.backend->IsDatasetReady();
     const auto batches = active ? runtime.backend->FullGeometryBatches() : 0u;
     auto& session = runtime.photoMode;
     const bool wasFull = session.state.full;
@@ -2614,6 +2703,17 @@ void PrepareFrame() {
     session.nativeDetail.Apply(session.state.nativeDetailBoost, FindNativeSetting);
     if (inExterior && !runtime.child)
         UpdateNativeGrass(grid ? grid->length : 0u);
+    if (runtime.settings.virtualTerrain) {
+        const bool allow = publicMain && !runtime.privateFrame && !runtime.child && !loading && !runtime.inInterior &&
+            !session.state.full && !session.state.handoffMode && !Transitioning() && runtime.backend->IsDatasetReady() &&
+            !runtime.settings.debugMode && runtime.settings.distantRenderScale == 1.f &&
+            runtime.settings.ImageTrace() != ImageTraceMode::Reference && runtime.settings.ribbonProbe == RibbonProbe::Off;
+        using Clock = std::chrono::steady_clock;
+        const auto start = runtime.settings.benchmarkRun ? Clock::now() : Clock::time_point{};
+        terrain::Begin(runtime.frameNumber, world, grid, runtime.lodLandRoot.load(), *runtime.backend, allow);
+        if (runtime.settings.benchmarkRun)
+            runtime.terrainCheckMs = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    }
     // Dispatch follows native traversal. Rebuild the pinned handoff geometry only
     // when the mode, active cells, grid size or center, or 60-frame async-3D refresh requires it.
     if (!runtime.exteriorFrame || Transitioning()) {
@@ -2679,6 +2779,11 @@ bool CloseFrame() {
             if (guard) runtime.backend->OnInspect(target, runtime.frameNumber);
         }
     }
+    if (runtime.activeAtStart) {
+        activecell::experiment::End();
+        census::End();
+    }
+    if (runtime.settings.virtualTerrain) terrain::Close();
     ++runtime.frameNumber;
     if (!runtime.beginInstalled)
         PrepareFrame();
@@ -3467,6 +3572,45 @@ void Draw(RE::BSRenderPass* pass, std::uint32_t technique, bool alphaTest, std::
             observingWorld = nullptr;
     }
 }
+__declspec(noinline) void DrawCandidate(RE::BSRenderPass* pass, std::uint32_t technique, bool alphaTest,
+                                        std::uint32_t flags) {
+    // A recursive pass must never borrow the enclosing shape's permit.
+    if (activecell::Scope::Active()) {
+        activecell::Scope nested(nullptr, {}, 0);
+        return Draw(pass, technique, alphaTest, flags);
+    }
+    auto* acc = dispatching ? dispatching : Accumulator::GetCurrentAccumulator();
+    if (!acc || acc->GetRuntimeFlags().firstPerson || unsigned(acc->GetRuntimeData().renderMode) || Transitioning())
+        return Draw(pass, technique, alphaTest, flags);
+    activecell::Scope scope(pass, {}, technique);
+    Draw(pass, technique, alphaTest, flags);
+}
+
+__declspec(noinline) void DrawCensus(RE::BSRenderPass* pass, std::uint32_t technique, bool alphaTest,
+                                     std::uint32_t flags) {
+    activecell::Owner owner{};
+    if (!Transitioning() && pass && pass->geometry) {
+        auto* acc = dispatching ? dispatching : Accumulator::GetCurrentAccumulator();
+        if (acc && !acc->GetRuntimeFlags().firstPerson) {
+            const auto mode = static_cast<unsigned>(acc->GetRuntimeData().renderMode);
+            owner = census::Observe(*pass, alphaTest, mode);
+        }
+    }
+    activecell::Scope scope(pass, owner, technique);
+    Draw(pass, technique, alphaTest, flags);
+}
+
+// Selected only at startup. The ordinary entry has no extra lookup or
+// static submission detour when ActiveCellStaticNanite is disabled.
+void DrawActive(RE::BSRenderPass* pass, std::uint32_t technique, bool alphaTest, std::uint32_t flags) {
+    if (auto* filter = activecell::experiment::evaluating) {
+        if (activecell::Scope::Active() ||
+            (!alphaTest && pass && filter->Candidate(reinterpret_cast<std::uintptr_t>(pass->geometry), technique)
+             && pass->shaderProperty))
+            return DrawCandidate(pass, technique, alphaTest, flags);
+    } else if (census::sampling) return DrawCensus(pass, technique, alphaTest, flags);
+    Draw(pass, technique, alphaTest, flags);
+}
 DirectX::XMFLOAT3 Vector(const RE::NiPoint3& p) {
     return {p.x, p.y, p.z};
 }
@@ -3832,7 +3976,8 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
     if (reflection && (!runtime.settings.enabled || !runtime.settings.enableWaterReflections || !runtime.lighting.AllowsReflection()))
         return;
     const bool observeTraversal = !reflection && (runtime.settings.traversalRun || runtime.perf.traversal.id);
-    if (!runtime.settings.enabled && !observeTraversal)
+    const bool activeCapture = runtime.activeAtStart && !reflection && census::CaptureRequested();
+    if (!runtime.settings.enabled && !observeTraversal && !activeCapture)
         return;
     Progress(reflection ? Phase::Reflection : Phase::Render);
     const HitchScope dispatch(reflection ? FrameHitch::Part::Reflection : FrameHitch::Part::Main);
@@ -4107,6 +4252,23 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
         // Skyrim rendered a real main-target exterior WorldRootCamera pass this frame.
         runtime.exteriorWorldRendered = true;
     }
+    if (activeCapture) {
+        // Resolve the depth range from actual opaque bindings. Finish can leave
+        // the narrower decal viewport bound or no viewport at all. Never let
+        // the replay mask or its depth override escape into the main renderer.
+        auto capture = f;
+        if (observed.main && (!viewportCount || capture.viewport.Width < 1 || capture.viewport.Height < 1))
+            capture.viewport = observed.viewport;
+        capture.viewport.MinDepth = 0.f;
+        capture.viewport.MaxDepth = 1.f;
+        if (observed.Apply(capture, nullptr) ||
+            ((viewportCount || observed.main) && capture.viewport.Width >= 1 && capture.viewport.Height >= 1)) {
+            CaptureLighting(capture);
+            if (auto* imageSpace = RE::ImageSpaceManager::GetSingleton())
+                capture.ApplyImageSpaceSunlight(imageSpace->GetImageSpaceData().baseData.hdr.sunlightScale);
+            census::Capture(capture);
+        }
+    }
     if (!runtime.settings.enabled)
         return;
     if (Transitioning()) return;
@@ -4193,6 +4355,11 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
             f.windowGlowScale = exterior->windowLightIntensity <= 0.f
                 ? 0.f
                 : std::clamp(std::sqrt(exterior->windowLightIntensity / 1.7f), 0.50f, 1.5f);
+    }
+    if (f.settings.virtualTerrain && !reflection && stage != MainStage::Overlays) {
+        f.virtualTerrainGrid = terrain::Selected(f.frameNumber, self);
+        f.virtualTerrainEnb = exterior.has_value();
+        if (f.settings.benchmarkRun) f.terrainCheckMs = runtime.terrainCheckMs;
     }
     if (!reflection && (viewportCount == 0 || f.viewport.Width < 1 || f.viewport.Height < 1) && f.rtWidth &&
         f.rtHeight) {
@@ -4317,6 +4484,7 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
             return;
         }
         runtime.mainPassReady = !observing && runtime.backend->IsDatasetReady();
+        if (runtime.settings.virtualTerrain) terrain::End(self, runtime.mainPassReady);
         if (runtime.firstGridDraw && runtime.mainPassReady) {
             const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - runtime.gridStart);
             spdlog::info("[ParentLOD] drawn frame={} grid={:08X} dataset={:08X} excluded={} filter={} firstDrawMs={:.2f}",
@@ -4384,6 +4552,8 @@ void ShadeNativeSun(const ShadowCamera& camera, bool ground = false);
 // The game's coarse ground is only known to ignore the shadow mask without Community Shaders.
 bool shadeCoarseGround{};
 void BlendedDecals(Accumulator* self, std::uint32_t flags) {
+    const bool probe = runtime.activeAtStart && census::sampling && self == dispatching;
+    if (probe) activecell::Boundary(true);
     if (auto* pass = earlyPass; pass && pass->owner == self && !Transitioning() && shadeCoarseGround &&
         renderThread.load(std::memory_order_relaxed) == ::GetCurrentThreadId()) ShadeNativeSun(*pass->camera, true);
     // Before the original call: decals then also land on the new surfaces, and the
@@ -4398,6 +4568,7 @@ void BlendedDecals(Accumulator* self, std::uint32_t flags) {
             Dispatch(self, false, *pass->targets, *pass->camera, MainStage::Surfaces);
     }
     origBlendedDecals.load()(self, flags);
+    if (probe) activecell::Boundary(false);
 }
 
 // Community Shaders replaces these two calls of Main::RenderWorld, one right after the other.
@@ -4638,7 +4809,8 @@ void Finish(Accumulator* self, std::uint32_t flags) {
             auto& d = shadow->GetRuntimeData();
             preFinishShadow = {d.cameraData.getEye(0), d.posAdjust.getEye(0), d.previousPosAdjust.getEye(0), true};
             if (isMainWorld && renderThread.load(std::memory_order_relaxed) == ::GetCurrentThreadId() &&
-                runtime.settings.enabled && runtime.haveDevice && runtime.context && !runtime.stopped &&
+                (runtime.settings.enabled || (runtime.activeAtStart && census::CaptureRequested())) &&
+                runtime.haveDevice && runtime.context && !runtime.stopped &&
                 !runtime.inInterior && runtime.worldId.value_or(0) && !resetPending.load()) {
                 observation.renderer = Renderer::GetSingleton();
                 observation.shadow = shadow;
@@ -4651,12 +4823,13 @@ void Finish(Accumulator* self, std::uint32_t flags) {
                     (slots[2] == RT::kNORMAL_TAAMASK_SSRMASK || slots[2] == RT::kNORMAL_TAAMASK_SSRMASK_SWAP))
                     observation.forwardNormal = reinterpret_cast<ID3D11RenderTargetView*>(
                         observation.renderer->GetRuntimeData().renderTargets[slots[2]].RTV);
-                if (observation.renderer && slots[0] == RT::kMAIN) ShadeNativeSun(preFinishShadow);
+                if (runtime.settings.enabled && observation.renderer && slots[0] == RT::kMAIN)
+                    ShadeNativeSun(preFinishShadow);
             }
         }
     }
     EarlyPass early{self, &observation.targets, &preFinishShadow};
-    const bool canDrawEarly = isMainWorld && observation.renderer && origBlendedDecals.load();
+    const bool canDrawEarly = runtime.settings.enabled && isMainWorld && observation.renderer && origBlendedDecals.load();
     auto* outerEarly = canDrawEarly ? std::exchange(earlyPass, &early) : nullptr;
     auto* previous = std::exchange(dispatching, self);
     auto* outer = std::exchange(currentCascade, nullptr);
@@ -5034,8 +5207,11 @@ void InstallEarlyHooks(Startup startup, std::unique_ptr<IRuntimeNaniteBackend> b
         endMode = runtime.endInstalled ? "call+9" : "Begin fallback";
     }
     runtime.presentInstalled = runtime.endInstalled;
-    const bool drawInstalled = safe_hook::InstallSafeEntryDetour(draw.address(), &Draw, origDraw, chained);
+    const bool drawInstalled = safe_hook::InstallSafeEntryDetour(draw.address(),
+        runtime.activeAtStart ? &DrawActive : &Draw, origDraw, chained);
     spdlog::info("Renderer Begin={} End={} SetupAndDrawPass={}", runtime.beginInstalled, endMode, drawInstalled);
+    if (runtime.activeAtStart)
+        spdlog::info("[ActiveSubmission] Static submission hook installed={}", drawInstalled && activecell::Install());
     if (runtime.settings.guardNullObjectLodBlocks) {
         const REL::Relocation<std::uintptr_t> objAttach{REL::RelocationID{30741, 31581}};
         const REL::Relocation<std::uintptr_t> objPrepare{REL::RelocationID{30746, 31587}};
@@ -5289,6 +5465,7 @@ void InstallLateHooks() {
     spdlog::info("[Panel] {} opens the settings, input={} drawing={}", menuKeys.empty() ? "No key" : menuKeys, runtime.inputInstalled,
                  runtime.presentInstalled);
     InstallNativeLightingHook();
+    if (runtime.settings.virtualTerrain) terrain::Install();
     InstallShadowMaskHook();
     diagnostics::Start();
     lateReady.store(true);

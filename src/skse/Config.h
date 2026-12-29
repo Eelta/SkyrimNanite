@@ -29,6 +29,46 @@ struct Hotkey {
     }
     bool operator==(const Hotkey&) const = default;
 };
+
+// Synchronized DirectInput modifier tracker for SettingsPanel::IsOwnKey.
+// Clears on focus loss (e.g. Alt-Tab where Alt-up never reaches DirectInput) and bounds any
+// stale DirectInput bit to a short window unless GetAsyncKeyState agrees.
+struct HotkeyModifierTracker {
+    static constexpr std::uint64_t kMaxStaleMs = 350;
+    bool lCtrl{}, rCtrl{}, lShift{}, rShift{}, lAlt{}, rAlt{};
+    std::uint64_t ctrlSeenMs{}, shiftSeenMs{}, altSeenMs{};
+
+    void Clear() noexcept {
+        lCtrl = rCtrl = lShift = rShift = lAlt = rAlt = false;
+        ctrlSeenMs = shiftSeenMs = altSeenMs = 0;
+    }
+    void Observe(std::uint32_t idCode, bool down, std::uint64_t nowMs) noexcept {
+        switch (idCode) {
+        case 0x1D: if (down && !lCtrl) ctrlSeenMs = nowMs; lCtrl = down; break;
+        case 0x9D: if (down && !rCtrl) ctrlSeenMs = nowMs; rCtrl = down; break;
+        case 0x2A: if (down && !lShift) shiftSeenMs = nowMs; lShift = down; break;
+        case 0x36: if (down && !rShift) shiftSeenMs = nowMs; rShift = down; break;
+        case 0x38: if (down && !lAlt) altSeenMs = nowMs; lAlt = down; break;
+        case 0xB8: if (down && !rAlt) altSeenMs = nowMs; rAlt = down; break;
+        default: break;
+        }
+    }
+    void Sync(bool foreground, bool asyncCtrl, bool asyncShift, bool asyncAlt, std::uint64_t nowMs) noexcept {
+        if (!foreground) {
+            Clear();
+            return;
+        }
+        if (asyncCtrl) ctrlSeenMs = nowMs;
+        if (asyncShift) shiftSeenMs = nowMs;
+        if (asyncAlt) altSeenMs = nowMs;
+    }
+    static bool Active(bool diDown, bool asyncDown, std::uint64_t seenMs, std::uint64_t nowMs) noexcept {
+        return asyncDown || (diDown && seenMs != 0 && nowMs >= seenMs && (nowMs - seenMs) <= kMaxStaleMs);
+    }
+    bool Ctrl(bool asyncDown, std::uint64_t nowMs) const noexcept { return Active(lCtrl || rCtrl, asyncDown, ctrlSeenMs, nowMs); }
+    bool Shift(bool asyncDown, std::uint64_t nowMs) const noexcept { return Active(lShift || rShift, asyncDown, shiftSeenMs, nowMs); }
+    bool Alt(bool asyncDown, std::uint64_t nowMs) const noexcept { return Active(lAlt || rAlt, asyncDown, altSeenMs, nowMs); }
+};
 // The user's own file next to the mod's INI, SkyrimNanite_Custom.ini. No release contains it, so updates leave it
 // alone. Every reader of the INI has to read it right after the INI.
 inline std::filesystem::path CustomIni(const std::filesystem::path& ini) {
@@ -85,6 +125,7 @@ struct Config {
     std::uint32_t benchmarkRun = 0;
     std::uint32_t traversalRun = 0;
     bool benchmarkReferenceOnly = false;
+    bool activeCellStaticNanite = false; // Startup-only, experimental static draws and reference probes.
     std::uint32_t captureFrame = 0;
     bool captureSceneColor = false;
     ImageTraceMode captureImageStages = ImageTraceMode::Off;
@@ -134,6 +175,7 @@ struct Config {
     bool wideDetail = false;
     bool predictiveStreaming = false;
     bool landSurface = false;
+    bool virtualTerrain = false;
     bool distantSunShadows = false;
     bool groundShadows = false; // Distant trees and buildings also shade what the game draws.
     void ApplyEnbAvailability(bool active) noexcept {
@@ -163,6 +205,9 @@ struct Config {
     bool enableDistantFx = true;
     // Settings are copied for every frame. Share the immutable load-time filters.
     std::shared_ptr<const viewer::ExclusionRules> exclusions;
+    // True when the active LOD draw filter suppresses every category Nanite is configured to own.
+    // With ExcludeTrees=true, users pair SuppressVanillaTreeLOD=false so only the objects bit is required.
+    bool DrawFilterReady(std::uint32_t filter, std::uint32_t objectsBit, std::uint32_t treesBit) const noexcept;
     std::uint32_t opaqueDetail = 0;
     enum class HalfTextures : std::uint32_t { SmallCards, Always, Never } halfTextures = HalfTextures::SmallCards;
     bool enableDirectionalSnow = true;
