@@ -41,6 +41,12 @@ namespace snan::world
 
 namespace snan::viewer
 {
+    class ExclusionRules;
+
+    // Runtime-only bit in the low 16 material flags, mirrored in NaniteDraw
+    // and DistantSun. Procedural scenes intentionally use untextured slice 0.
+    inline constexpr std::uint32_t kMissingDiffuse = 1u << 10;
+
     enum class ProceduralShape : std::uint32_t
     {
         Rock = 0,
@@ -167,7 +173,7 @@ namespace snan::viewer
     // * Surviving placements use Skyrim's REFR transform (see MakeSkyrimRefTransform).
     // * cellIndex = CellGridIndex(cellX, cellY), identical to the live ActiveCellMask bit layout.
     // * Separate SWLD v4 houses use kInvalidCell after source and ownership checks.
-    // * Each material's diffusePath is resolved to its atlas slice (0 = white fallback).
+    // * Each material's diffusePath is resolved to its atlas slice (0 = fallback).
     // * The camera defaults to a vista over Whiterun / Dragonsreach (derived from the placements).
     // atlasPath may be empty. outAtlas (optional) receives the loaded atlas for GPU upload.
     struct RealTamrielLoadOptions
@@ -184,6 +190,7 @@ namespace snan::viewer
         // Archived offline replays can opt into the old unconditional fallback.
         bool requireParentCoverage = true;
         bool replayLegacyParentFlags = false;
+        std::shared_ptr<const ExclusionRules> exclusions;
     };
     bool BuildRealTamrielScene(const std::filesystem::path& swldPath, const std::filesystem::path& manifestPath,
         const std::filesystem::path& atlasPath, Scene& outScene, pipeline::SnanTextureAtlas* outAtlas, std::string* outError = nullptr,

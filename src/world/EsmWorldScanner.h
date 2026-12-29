@@ -210,8 +210,10 @@ std::vector<WorldspaceSummary> EnumerateWorldspaces(const std::vector<std::files
                                                     std::span<const std::string> omittedRecords = {},
                                                     std::vector<std::string>* warnings = nullptr);
 // Resolve an EditorID without counting every world's cells and references.
+// With warnings, skip malformed individual WRLD records just like EnumerateWorldspaces.
 uint32_t FindWorldspaceId(const std::vector<std::filesystem::path>& plugins, std::string_view spec,
-                          std::span<const std::string> omittedRecords = {});
+                          std::span<const std::string> omittedRecords = {},
+                          std::vector<std::string>* warnings = nullptr);
 // Resolve a worldspace specifier ("0x0000003C", "04000800", "60", "Tamriel", "DLC2SolstheimWorld").
 // Returns 0 for "all", or throws std::runtime_error if unrecognized or ambiguous.
 uint32_t ResolveWorldspaceSpec(const std::vector<WorldspaceSummary>& worlds, std::string_view spec,
@@ -246,6 +248,7 @@ struct ScanOutputs {
 struct WorldScanOptions : ScanOutputs { // Here a pointer only asks for that part.
     bool landscapeTextures{}, collectTerrainStatics{}, collectStaticLights{};
     bool seasons{}; // Keep the names that season rules refer to.
+    bool lenient{}; // Skip malformed non-target WRLD records/groups with warnings.
     std::span<const SwapFile> swapFiles; // Must outlive the scan.
 };
 class WorldScan {

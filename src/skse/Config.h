@@ -2,11 +2,14 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <utility>
+
+namespace snan::viewer { class ExclusionRules; }
 
 namespace snan::skse {
 enum class RibbonProbe : std::uint8_t { Off, Trace, DepthOnly, MainOnly, PostZOnly, HideNamed };
@@ -40,6 +43,17 @@ struct Environment {
     bool enb{};      // ENBSeries runs the picture
     bool balanced{}; // The distance was built for a card below 10 GB
     bool communityShaders{};
+};
+
+// Snapshot of the game's live settings. The two fades are independent.
+// A missing distance must never turn into permission to draw over native grass.
+struct NativeGrassSettings {
+    float start{-1.f}, range{-1.f};
+    int enableFade{-1}, cellRadius{-1};
+    float fadeInTime{};
+
+    float Limit(float maxDistance, unsigned gridLength) const noexcept;
+    double FadeInSeconds() const noexcept;
 };
 
 // ENB SDK 1.002. The DLL stays loaded when the player turns effects off.
@@ -109,7 +123,7 @@ struct Config {
     bool diskBackedStreaming = true;
     // Allow device-only resource creation during the next background cache load.
     bool backgroundUpload = true;
-    // Distant grass stays outside loaded cells unless a native endpoint was measured for this profile.
+    // Distant grass can also cover the parts of loaded cells beyond the native fade.
     bool enableDistantGrass = true;
     bool enableGrassLod = false;
     bool enbLighting = false;
@@ -131,6 +145,7 @@ struct Config {
     bool nativeLighting = false;
     bool walkTrace = false;
     bool objectHandoff = true;
+    bool shadowRangeHandoff = false; // Keep drawing distant copies over loaded cells beyond fShadowDistance (off by default to preserve ENB Terrain Blending).
     bool evenGroundNoise = true; // Use noise.dds of the build, which exists if the mods' own darkens distant ground.
     // Large lists use most F keys, and those mods rarely look at Shift.
     Hotkey menuKey{0x24, false, true, false};   // Shift+Home
@@ -146,6 +161,8 @@ struct Config {
     bool doubleTriangleCapacity = false;
     bool enableDistantNormals = true;
     bool enableDistantFx = true;
+    // Settings are copied for every frame. Share the immutable load-time filters.
+    std::shared_ptr<const viewer::ExclusionRules> exclusions;
     std::uint32_t opaqueDetail = 0;
     enum class HalfTextures : std::uint32_t { SmallCards, Always, Never } halfTextures = HalfTextures::SmallCards;
     bool enableDirectionalSnow = true;
@@ -153,7 +170,11 @@ struct Config {
     float treeCanopyFadeDistance = 0.f;
     float grassMaxDistance = 36000.0f;
     float grassBrightness = 1.0f;
-    float nativeGrassLimit = 0.0f;
+    bool autoNativeGrassLimit = true;
+    float nativeGrassLimit = 0.0f; // Explicit limit or the live upper bound in auto mode. Zero excludes loaded cells.
+    float nativeGrassFadeRange = 0.0f; // Only auto mode adjusts the upper bound for each mesh's alpha test.
+    void ResolveNativeGrass(const NativeGrassSettings& live, unsigned gridLength) noexcept;
+    bool UsesGrassHandoff() const noexcept { return objectHandoff && (autoNativeGrassLimit || nativeGrassLimit == 0.f); }
     float grassFullDistance = 0.0f; // Beyond it, thin gradually to a third. 0 keeps the baked density.
     bool enableShadowCascadeBatching = false;
     bool enablePointSpotShadowBatching = false;

@@ -1,8 +1,11 @@
 #include "Mo2Profile.h"
+#include "Inflate.h"
 #include "core/Parallel.h"
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <fstream>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #ifndef NOMINMAX
@@ -154,6 +157,53 @@ bool master(const fs::path& file, const std::string& name) {
     std::ifstream in(file, std::ios::binary);
     return in.read(reinterpret_cast<char*>(header.data()), sizeof(header)) && header[0] == 0x34534554 && (header[2] & 1);
 }
+std::vector<std::string> readPluginMasters(const fs::path& file) {
+    std::vector<std::string> masters;
+    std::ifstream in(file, std::ios::binary);
+    std::array<uint32_t, 6> hdr{};
+    if (!in.read(reinterpret_cast<char*>(hdr.data()), sizeof(hdr)) || hdr[0] != 0x34534554) return masters;
+    const uint32_t size = hdr[1], flags = hdr[2];
+    if (!size || size > (16u << 20)) return masters;
+    std::vector<uint8_t> raw(size);
+    if (!in.read(reinterpret_cast<char*>(raw.data()), size)) return masters;
+    std::vector<uint8_t> unpacked;
+    std::span<const uint8_t> bytes(raw);
+    if (flags & 0x40000u) {
+        if (bytes.size() < 4) return masters;
+        uint32_t outSize{};
+        std::memcpy(&outSize, bytes.data(), sizeof(outSize));
+        if (!outSize || outSize > (16u << 20)) return masters;
+        unpacked.resize(outSize);
+        if (!Inflate(bytes.subspan(4), unpacked.data(), outSize)) return masters;
+        bytes = unpacked;
+    }
+    std::optional<uint32_t> extended;
+    while (bytes.size() >= 6) {
+        uint32_t id{};
+        uint16_t len16{};
+        std::memcpy(&id, bytes.data(), 4);
+        std::memcpy(&len16, bytes.data() + 4, 2);
+        bytes = bytes.subspan(6);
+        if (id == 0x58585858u) { // XXXX
+            if (len16 != 4 || bytes.size() < 4 || extended) break;
+            uint32_t len32{};
+            std::memcpy(&len32, bytes.data(), 4);
+            extended = len32;
+            bytes = bytes.subspan(4);
+            continue;
+        }
+        const uint32_t len = extended.value_or(uint32_t(len16));
+        extended.reset();
+        if (len > bytes.size()) break;
+        if (id == 0x5453414du) { // MAST
+            const auto sub = bytes.first(len);
+            const auto end = std::find(sub.begin(), sub.end(), 0);
+            if (end != sub.begin()) masters.emplace_back(sub.begin(), end);
+        }
+        bytes = bytes.subspan(len);
+    }
+    return masters;
+}
 bool baseArchive(const std::string& name) {
     return name.starts_with("skyrim - ") || name == "_resourcepack.bsa";
 }
@@ -161,54 +211,145 @@ std::vector<std::string> selectFiles(Mo2Profile& result, const Mo2Options& o, co
                                      const std::vector<fs::path>& roots,
                                      const std::unordered_map<std::string, fs::path>& files) {
     const bool plain = !o.gameData.empty();
+    auto trimEnd = [](std::string_view s) {
+        while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.remove_suffix(1);
+        return s;
+    };
+    auto isPluginName = [](std::string_view name) {
+        return !name.empty() && !name.contains('\\') &&
+               (name.ends_with(".esm") || name.ends_with(".esp") || name.ends_with(".esl"));
+    };
+    // In --game-data mode (MO2 USVFS / Vortex), directory_iterator can miss an overwritten
+    // plugin backed by a non-ASCII/fullwidth mod folder. Probe Data\<name> directly,
+    // matching Skyrim's own file open when reading Skyrim.ccc, plugins.txt and MASTs.
+    std::unordered_map<std::string, fs::path> directFiles;
+    auto resolvePlugin = [&](const std::string& key, std::string_view raw = {}) -> const fs::path* {
+        if (const auto it = files.find(key); it != files.end()) return &it->second;
+        if (!plain || !isPluginName(key)) return nullptr;
+        if (const auto it = directFiles.find(key); it != directFiles.end()) return &it->second;
+        auto probe = [&](const fs::path& candidate) -> const fs::path* {
+            const DWORD attrs = GetFileAttributesW(candidate.c_str());
+            if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) return nullptr;
+            return &directFiles.emplace(key, candidate).first->second;
+        };
+        if (!raw.empty() && !raw.contains('\\') && !raw.contains('/') && raw != "." && raw != "..") {
+            if (const auto wide = decode(raw, CP_UTF8); !wide.empty())
+                if (const auto* found = probe(o.gameData / wide)) return found;
+        }
+        return probe(o.gameData / utf8Path(key));
+    };
     PluginNames pluginNames;
     for (const auto& [key, path] : files)
         if (!key.contains('\\') && (key.ends_with(".esm") || key.ends_with(".esp") || key.ends_with(".esl")))
             pluginNames.Add(key);
     std::unordered_set<std::string> active;
     std::vector<std::string> fallback;
+    std::unordered_map<std::string, std::string> rawNames;
     for (auto name : {"skyrim.esm", "update.esm", "dawnguard.esm", "hearthfires.esm", "dragonborn.esm"}) {
-        if (files.contains(name)) { active.insert(name); fallback.emplace_back(name); }
+        if (resolvePlugin(name)) { active.insert(name); fallback.emplace_back(name); }
     }
     // MO2 keeps loadorder.txt in step with the game. Elsewhere it may be left over from another tool,
     // so the Creation Club list and plugins.txt decide, as they do in the game.
     const auto orderFile = plain ? o.gameData.parent_path() / "Skyrim.ccc" : profile / "loadorder.txt";
     auto order = fs::exists(orderFile) ? lines(orderFile) : std::vector<std::string>{};
+    std::unordered_set<std::string> cccPlugins;
+    if (!plain && !roots.empty()) {
+        const auto cccFile = roots.back().parent_path() / "Skyrim.ccc";
+        if (fs::exists(cccFile)) {
+            for (const auto& rawLine : lines(cccFile)) {
+                const auto raw = trimEnd(rawLine);
+                auto name = pluginNames.Match(raw);
+                if (!isPluginName(name)) continue;
+                rawNames.try_emplace(name, std::string(raw));
+                if (resolvePlugin(name, raw)) {
+                    cccPlugins.insert(name);
+                    active.insert(name);
+                    fallback.push_back(name);
+                }
+            }
+        }
+    }
     if (plain) order.insert(order.begin(), fallback.begin(), fallback.end());
     for (auto& line : order) {
-        line = pluginNames.Match(line);
-        if (plain && !files.contains(line)) continue;
-        if ((line.starts_with("cc") && (line.ends_with(".esm") || line.ends_with(".esl"))) ||
-            line == "_resourcepack.esl") active.insert(line);
+        const auto raw = std::string(trimEnd(line));
+        line = pluginNames.Match(raw);
+        if (!raw.empty() && isPluginName(line)) rawNames.try_emplace(line, raw);
+        if (plain) {
+            if (!isPluginName(line) || !resolvePlugin(line, raw)) continue;
+            // Skyrim loads every existing plugin listed in Skyrim.ccc unconditionally,
+            // regardless of filename prefix, and MO2 omits those entries from plugins.txt.
+            active.insert(line);
+        } else if (cccPlugins.contains(line) ||
+                   (line.starts_with("cc") && (line.ends_with(".esm") || line.ends_with(".esl"))) ||
+                   line == "_resourcepack.esl") {
+            active.insert(line);
+        }
     }
     for (const auto& line : lines(profile / "plugins.txt")) {
-        if (!line.starts_with('*')) continue;
-        auto name = pluginNames.Match(std::string_view(line).substr(1));
-        if (name.contains('\\') || !(name.ends_with(".esm") || name.ends_with(".esp") || name.ends_with(".esl"))) {
+        const bool enabled = line.starts_with('*');
+        const auto raw = trimEnd(enabled ? std::string_view(line).substr(1) : std::string_view(line));
+        auto name = pluginNames.Match(raw);
+        if (!isPluginName(name)) {
+            if (!enabled) continue;
             if (o.lenient) { result.skipped.push_back("Invalid active plugin: " + line); continue; }
             throw std::runtime_error("Invalid active plugin: " + line);
         }
-        active.insert(name);
+        if (!raw.empty()) rawNames.try_emplace(name, raw);
+        if (enabled) active.insert(name);
+        // Preserve relative order of non-'*' lines in case an active plugin implicitly activates one as a master.
         fallback.push_back(name);
     }
     order.append_range(fallback);
+    // Skyrim's TESDataHandler automatically activates any existing MAST master required
+    // by an active plugin, even if plugins.txt omits '*' (or omits the line completely).
+    std::unordered_set<std::string> inOrder(order.begin(), order.end());
+    std::vector<std::string> queue;
+    std::unordered_set<std::string> queued;
+    for (const auto& name : order) {
+        if (active.contains(name) && queued.insert(name).second) queue.push_back(name);
+    }
+    for (size_t qi = 0; qi < queue.size(); ++qi) {
+        const auto& plugin = queue[qi];
+        const auto rawIt = rawNames.find(plugin);
+        const auto* path = resolvePlugin(plugin, rawIt != rawNames.end() ? std::string_view(rawIt->second) : std::string_view{});
+        if (!path) continue;
+        for (const auto& mastEntry : readPluginMasters(*path)) {
+            const auto mastRaw = trimEnd(mastEntry);
+            const auto mast = pluginNames.Match(mastRaw);
+            if (!isPluginName(mast) || mast == plugin) continue;
+            if (!resolvePlugin(mast, mastRaw)) continue; // Keep truly absent masters absent so scanner logs them.
+            rawNames.try_emplace(mast, std::string(mastRaw));
+            if (active.insert(mast).second) {
+                if (inOrder.insert(mast).second) {
+                    const auto pos = std::ranges::find(order, plugin);
+                    order.insert(pos, mast);
+                }
+                if (queued.insert(mast).second) queue.push_back(mast);
+            }
+        }
+    }
     if (plain) std::ranges::stable_partition(order, [&](const auto& name) {
-        const auto it = files.find(name);
-        return it != files.end() && master(it->second, name);
+        const auto rawIt = rawNames.find(name);
+        const auto* path = resolvePlugin(name, rawIt != rawNames.end() ? std::string_view(rawIt->second) : std::string_view{});
+        return path != nullptr && master(*path, name);
     });
     std::vector<std::string> stems;
     std::unordered_set<std::string> included;
     for (const auto& name : order) {
         if (included.contains(name)) continue;
-        auto it = files.find(name);
         const bool listed = active.erase(name) != 0;
+        const auto rawIt = rawNames.find(name);
+        const auto* path = resolvePlugin(name, rawIt != rawNames.end() ? std::string_view(rawIt->second) : std::string_view{});
         // MO2/the engine loads master-flagged .esp files as masters even when
         // plugins.txt omits them (USSEP is the common example). loadorder.txt
         // still names them; a non-flagged .esp or a disabled plugin in the
-        // load order must keep the old behaviour and stay inactive.
-        const bool autoMasterEsp = name.ends_with(".esp") && it != files.end() && master(it->second, name);
+        // load order must keep the old behaviour and stay inactive. Upstream
+        // 0.2.7's MAST closure already activates the masters required by an
+        // active plugin; this fallback keeps the broader fork behaviour for a
+        // master-flagged .esp that loadorder.txt names without an active child.
+        const bool autoMasterEsp = !listed && name.ends_with(".esp") && path != nullptr && master(*path, name);
         if (!listed && !autoMasterEsp) continue;
-        if (it == files.end()) {
+        if (!path) {
             // No file means no runtime slot. A present file with a missing master
             // is different: the scanner keeps its slot and omits only its records.
             included.insert(name);
@@ -216,7 +357,7 @@ std::vector<std::string> selectFiles(Mo2Profile& result, const Mo2Options& o, co
             throw std::runtime_error("Missing active plugin: " + name);
         }
         included.insert(name);
-        result.plugins.push_back(it->second);
+        result.plugins.push_back(*path);
         if (!o.includeDynDolod && (name == "dyndolod.esm" || name == "dyndolod.esp" || name == "occlusion.esp"))
             result.omittedRecords.push_back(name);
         else stems.push_back(name.substr(0, name.size() - 4));

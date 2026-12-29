@@ -348,8 +348,10 @@ namespace snan::viewer
         DirectX::XMFLOAT4 screenSun;    // towards the sun, pixels per unit at view depth 1
         DirectX::XMFLOAT4 privateDepth; // private depth a and b, z = 1 with the sun map
         DistantSun::Projection shadeSun; // camera-relative
+        DirectX::XMFLOAT4 cellWaterEye;   // world-space eye, depth tolerance in w or 0 without a table
+        DirectX::XMFLOAT4 cellWaterDepth; // native depth is 1 + x + y / view depth
     };
-    static_assert(sizeof(NaniteCompositeConstants) == 496);
+    static_assert(sizeof(NaniteCompositeConstants) == 528);
 
     // Grass mesh descriptor (48 bytes, mirrors GrassMesh in NaniteGrass.hlsl).
     struct GrassMeshGpu
@@ -449,7 +451,7 @@ namespace snan::viewer
         bool indexedGrass = true;     // hardware vertex reuse across faces of the same grass tuft
         bool collectGrassStats = true; // enable the optional counters and blocking readback for tools
         // Split each phase across a reusable indexed stream. The external renderer
-        // also selects smaller windows on cards with up to 8 GiB of dedicated VRAM.
+        // also selects smaller windows on cards with up to 12 GiB of dedicated VRAM.
         bool compactWorkBuffers = false;
         std::uint32_t compactIndexWindows = 2;
         bool reuseGrass = false; // Compile the culling that ExternalRenderParams::reuseGrass needs.
@@ -458,11 +460,17 @@ namespace snan::viewer
         [[nodiscard]] constexpr bool CanRecord(bool pending) const noexcept {
             return !pending || !nonblockingReadback;
         }
-        void ApplyIndexBudget(std::uint64_t dedicatedBytes) noexcept {
-            if (!indexedObjects || !dedicatedBytes || dedicatedBytes > (8ull << 30) ||
-                visibleTriangleCapacity <= (16u << 20)) return;
+        // Fewer indices at a time never lower the triangle limit. They only cost another emission pass
+        // over the survivors for every further window that is actually filled. budgetBytes is what the
+        // system lets this process use, which other programs can push far below the card's size. Without it
+        // (0) only cards with up to 8 GiB change.
+        void ApplyIndexBudget(std::uint64_t dedicatedBytes, std::uint64_t budgetBytes = 0) noexcept {
+            const bool upTo8Gib = dedicatedBytes <= (8ull << 30);
+            const bool upTo12Gib = budgetBytes && (dedicatedBytes <= (12ull << 30) || budgetBytes < (11ull << 30));
+            if (!indexedObjects || !dedicatedBytes || !(upTo8Gib || upTo12Gib) || visibleTriangleCapacity <= (16u << 20)) return;
+            const std::uint32_t windows = upTo8Gib && visibleTriangleCapacity > (32u << 20) ? 8u : 4u;
+            compactIndexWindows = compactWorkBuffers ? std::max(compactIndexWindows, windows) : windows;
             compactWorkBuffers = true;
-            compactIndexWindows = visibleTriangleCapacity > (32u << 20) ? 8u : 4u;
         }
         [[nodiscard]] constexpr std::uint32_t PhysicalTriangleCapacity() const noexcept {
             return indexedObjects && compactWorkBuffers && compactIndexWindows > 1 && visibleTriangleCapacity ?
@@ -867,6 +875,32 @@ namespace snan::viewer
         bool streaming = false;
     };
 
+    // Allocated size of one buffer or texture from its description, with all mips and slices. Without the
+    // driver's alignment. Zero for staging resources, which live in system memory.
+    [[nodiscard]] std::uint64_t VideoMemoryBytes(ID3D11Resource* resource);
+
+    // What the plugin keeps on the graphics card, in bytes. Every resource counts once.
+    struct VideoMemoryUse
+    {
+        std::uint64_t geometry = 0; // vertices and triangles: pinned roots and the streaming pool
+        std::uint64_t scene = 0;    // clusters, groups, instances, materials, visibility
+        std::uint64_t diffuse = 0, normals = 0, glow = 0; // atlases
+        std::uint64_t grass = 0;
+        std::uint64_t work = 0;     // culling queues and the visible triangle indices
+        std::uint64_t targets = 0;  // private render targets, depth and Hi-Z
+        std::uint64_t other = 0;    // effects, sun map, terrain shadows, masks, lamps, batched shadows
+        [[nodiscard]] constexpr std::uint64_t Total() const noexcept
+        {
+            return geometry + scene + diffuse + normals + glow + grass + work + targets + other;
+        }
+    };
+
+    // Of the whole process, game included. Both are 0 if the system does not say.
+    struct VideoMemoryBudget
+    {
+        std::uint64_t usage = 0, budget = 0;
+    };
+
     // ------------------------------------------------------------------------------------------
     // Renderer
     // ------------------------------------------------------------------------------------------
@@ -969,6 +1003,10 @@ namespace snan::viewer
         [[nodiscard]] bool StaticLightsActive() const noexcept { return (m_frame.geometryOptions & 8u) != 0; }
         [[nodiscard]] bool SurfaceMasksActive() const noexcept { return (m_frame.geometryOptions & 16u) != 0; }
         void SetLandSurface(std::unique_ptr<LandPass> land) noexcept { m_land = std::move(land); }
+        // World-space Z of the native water in each exterior cell, by CellGridIndex. An empty span clears it,
+        // and then only ExternalRenderParams::lodWaterHeight is known.
+        bool SetCellWater(std::span<const float> heights) noexcept;
+        [[nodiscard]] bool CellWaterReady() const noexcept { return bool(m_cellWater); }
         bool SetTerrain(world::TerrainHeightfield field, bool synchronous = false,
                         world::TerrainHeightfield casters = {}) noexcept;
         [[nodiscard]] bool TerrainShadowReady() const noexcept { return m_terrainBinding.current != nullptr; }
@@ -999,8 +1037,9 @@ namespace snan::viewer
         [[nodiscard]] float UpscalerMipBias() const noexcept { return m_upscalerMipBias; }
         void SetDiffuseAtlas(ID3D11ShaderResourceView* atlasSrv, ID3D11ShaderResourceView* overflowSrv = nullptr);
         void SetGlowAtlas(ID3D11ShaderResourceView* glowSrv);
-        // Decodes raw DDS glow maps into a 256x256 mipmapped Texture2DArray (slice 0 = black, slices 1..N = maps).
+        // Decodes raw DDS glow maps into a 512x512 mipmapped BC1 Texture2DArray (slice 0 = black, slices 1..N = maps).
         bool UploadGlowAtlas(std::span<const std::vector<std::uint8_t>> ddsBlobs, std::string* outError = nullptr);
+        [[nodiscard]] ID3D11ShaderResourceView* GlowAtlas() const noexcept { return m_glowAtlasSrv.Get(); }
         // Distant FX sidecar (world.sfx). External windows require the matching XEMI catalog.
         bool UploadFxCatalog(const world::FxCatalog* catalog, const world::ParentCatalog* parents = nullptr,
                              std::string* outError = nullptr, const world::EmittanceCatalog* emittance = nullptr);
@@ -1136,8 +1175,12 @@ namespace snan::viewer
         [[nodiscard]] bool HasScene() const noexcept { return m_sceneCommitted; }
         // Front-face winding used by the last pass (true: counter-clockwise).
         [[nodiscard]] bool LastFrontCounterClockwise() const noexcept { return m_lastFrontCCW; }
-        // Process-local video memory in use (IDXGIAdapter3::QueryVideoMemoryInfo); 0 if unavailable.
-        [[nodiscard]] std::uint64_t QueryProcessVideoMemoryBytes() const;
+        // Process-local video memory (IDXGIAdapter3::QueryVideoMemoryInfo).
+        [[nodiscard]] VideoMemoryBudget QueryVideoMemory() const;
+        [[nodiscard]] std::uint64_t QueryProcessVideoMemoryBytes() const { return QueryVideoMemory().usage; }
+        // Reads the resources that exist right now. Call it after a draw: grass and targets are created there.
+        // Leaves out LandSurface, ReuseDistantGrass and photo mode textures, which are off by default.
+        [[nodiscard]] VideoMemoryUse MeasureVideoMemory() const;
         // Debug layer only: returns (and clears) D3D11 warning/error messages emitted so far.
         [[nodiscard]] std::vector<std::string> DrainDebugMessages();
 
@@ -1595,6 +1638,7 @@ namespace snan::viewer
         ComPtr<ID3D11Texture2D> m_ownedGlowTex;
         ComPtr<ID3D11ShaderResourceView> m_glowAtlasSrv;
         ComPtr<ID3D11PixelShader> m_psGlowBlit;
+        ComPtr<ID3D11ComputeShader> m_csGlowEncode;
         ComPtr<ID3D11ShaderResourceView> m_diffuseAtlasSrv, m_overflowAtlasSrv;
         ComPtr<ID3D11ShaderResourceView> m_normalAtlasSrv, m_normalOverflowSrv;
         ComPtr<ID3D11ShaderResourceView> m_rmaosAtlasSrv, m_rmaosOverflowSrv;
@@ -1602,6 +1646,7 @@ namespace snan::viewer
         std::unique_ptr<TerrainLighting> m_terrain;
         TerrainLighting::Binding m_terrainBinding{};
         ComPtr<ID3D11ShaderResourceView> m_lampGrid, m_specular, m_specularOverflow;
+        ComPtr<ID3D11ShaderResourceView> m_cellWater; // R32_FLOAT, kCellGridSide squared
         DistantSun m_distantSun;
         GpuBuffer m_sunCasterCells;
         ComPtr<ID3D11ComputeShader> m_csSunCount, m_csSunCull, m_csSunArgs;

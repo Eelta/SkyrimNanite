@@ -29,6 +29,7 @@ struct Settings {
     Detail detail = Detail::Auto;
     fs::path location; // Empty chooses a drive.
     std::vector<std::string> worlds{"Tamriel", "DLC2SolstheimWorld", "DLC01FalmerValley"};
+    std::vector<std::string> excludeWorlds;
     static Settings Load(const fs::path& ini, const fs::path& own);
 };
 
@@ -58,6 +59,7 @@ struct Plan {
     bool snow{};                      // The game's simple snow, which the bake can repeat exactly.
     std::vector<std::string> seasons; // win and aut, for a calendar. One for a fixed season.
     std::vector<std::string> worlds;
+    std::vector<std::string> excludeWorlds;
     bool discover{}, visited{}, automatic{true};
     std::uint32_t AtlasSize() const { return detail == Detail::High ? 512 : 256; }
     std::uint32_t GrassStride() const { return detail == Detail::High ? 1 : 3; }
@@ -77,6 +79,7 @@ using Candidates = std::vector<Candidate>;
 struct Selection {
     Candidates cook, remaining, visited;
 };
+std::vector<std::string> FilterExplicitWorlds(const Plan& plan, const std::vector<world::WorldspaceSummary>& worlds);
 Selection SelectWorlds(const Plan& plan, const std::vector<world::WorldspaceSummary>& worlds,
                        std::span<const Candidate> visits);
 Candidates LoadCandidates(const fs::path& build);

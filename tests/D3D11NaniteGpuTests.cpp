@@ -2398,6 +2398,208 @@ TEST_CASE("Reused grass matches a full draw of a still view and follows visible 
     if (flags) CHECK(r.DrainDebugMessages().empty());
 }
 
+TEST_CASE("Rocks below an elevated creek stay out of the pre-water depth copy", "[stage1][gpu][external][water]")
+{
+    ComPtr<ID3D11Device> dev;
+    ComPtr<ID3D11DeviceContext> ctx;
+    test::MakeDevice(dev, ctx);
+    constexpr UINT W = 640, H = 360;
+    constexpr UINT kClear = 0x00ffffffu;
+    const auto color = MakeColorTarget(dev.Get(), W, H, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    const auto normal = MakeColorTarget(dev.Get(), W, H, DXGI_FORMAT_R10G10B10A2_UNORM);
+    const auto motion = MakeColorTarget(dev.Get(), W, H, DXGI_FORMAT_R16G16_FLOAT);
+    const auto copyColor = MakeColorTarget(dev.Get(), W, H, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    const auto depth = MakeDepthTarget(dev.Get(), W, H);
+    const auto copyZ = MakeDepthTarget(dev.Get(), W, H);
+    const auto postZ = MakeDepthTarget(dev.Get(), W, H);
+
+    // The game's own surfaces: camera-relative quads with its depth range.
+    struct Quad { XMFLOAT4X4 viewProj; XMFLOAT4 corners[4]; };
+    const char* source = R"(
+        cbuffer Quad : register(b0) { row_major float4x4 ViewProj; float4 Corners[4]; };
+        float4 VS(uint id : SV_VertexID) : SV_Position { return mul(float4(Corners[id].xyz, 1), ViewProj); }
+        float4 PS() : SV_Target { return float4(0.1, 0.3, 0.6, 1); })";
+    ComPtr<ID3DBlob> vsCode, psCode;
+    REQUIRE(SUCCEEDED(D3DCompile(source, std::strlen(source), nullptr, nullptr, nullptr, "VS", "vs_5_0", 0, 0, &vsCode, nullptr)));
+    REQUIRE(SUCCEEDED(D3DCompile(source, std::strlen(source), nullptr, nullptr, nullptr, "PS", "ps_5_0", 0, 0, &psCode, nullptr)));
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    REQUIRE(SUCCEEDED(dev->CreateVertexShader(vsCode->GetBufferPointer(), vsCode->GetBufferSize(), nullptr, &vs)));
+    REQUIRE(SUCCEEDED(dev->CreatePixelShader(psCode->GetBufferPointer(), psCode->GetBufferSize(), nullptr, &ps)));
+    const CD3D11_BUFFER_DESC quadDesc(sizeof(Quad), D3D11_BIND_CONSTANT_BUFFER);
+    ComPtr<ID3D11Buffer> quadBuffer;
+    REQUIRE(SUCCEEDED(dev->CreateBuffer(&quadDesc, nullptr, &quadBuffer)));
+    CD3D11_RASTERIZER_DESC rasterDesc{D3D11_DEFAULT};
+    rasterDesc.CullMode = D3D11_CULL_NONE;
+    ComPtr<ID3D11RasterizerState> raster;
+    REQUIRE(SUCCEEDED(dev->CreateRasterizerState(&rasterDesc, &raster)));
+
+    D3D11NaniteRenderer r;
+    RendererConfig cfg;
+    cfg.width = W;
+    cfg.height = H;
+    std::string err;
+    REQUIRE(r.InitializeExternal(dev.Get(), ctx.Get(), cfg, StandaloneShaders(SNAN_SHADER_DIR), &err));
+
+    // Whiterun's creek is at -4700 around cell (6,-4) and at -4500 behind a step at x = 8. The sea is far below.
+    constexpr float kSea = -14000.f, kDry = std::numeric_limits<float>::lowest();
+    constexpr int kFirstX = 4, kLastX = 10, kFirstY = -4, kLastY = 2;
+    const auto creek = [](int x) { return x < 8 ? -4700.f : -4500.f; };
+    std::vector<float> table(std::size_t(kCellGridSide) * kCellGridSide, kDry);
+    // In every second cell the rock stays below the surface. In the others its top sticks out.
+    const auto& rock = GetCachedProceduralAsset(ProceduralShape::HeroRock, 1u);
+    r.ClearScene();
+    r.AddAsset(rock);
+    for (int y = kFirstY; y <= kLastY; ++y)
+        for (int x = kFirstX; x <= kLastX; ++x) {
+            const float scale = y == kFirstY ? 1.5f : 4.f;
+            const float top = (x + y) % 2 ? .4f * rock.aabbMax[2] * scale : -45.f;
+            r.AddInstance(0, MakeInstanceTransform(x * 4096.f + 2048, y * 4096.f + 2048, creek(x) + top - rock.aabbMax[2] * scale,
+                                                   float(x * 3 + y), scale), CellGridIndex(x, y));
+            table[CellGridIndex(x, y)] = creek(x);
+        }
+    // A wall on the bank with a glow window just in front of it.
+    const XMFLOAT3 wall{5 * 4096.f + 3300, -4 * 4096.f + 1500, -3900.f};
+    r.AddInstance(0, MakeInstanceTransform(wall.x, wall.y, wall.z, 0.f, 1.5f), CellGridIndex(5, -4));
+    REQUIRE(r.CommitScene(&err));
+
+    CHECK_FALSE(r.SetCellWater(std::span(table).first(100)));
+    CHECK_FALSE(r.CellWaterReady());
+
+    struct Images { std::vector<std::uint32_t> main, copy, post, color, copyColor; };
+    const auto read = [&](const SimTarget& target, UINT mask) {
+        auto pixels = ReadTexels32(dev.Get(), ctx.Get(), target.tex.Get());
+        for (auto& p : pixels) p &= mask;
+        return pixels;
+    };
+    const auto proj = XMMatrixPerspectiveFovRH(.9f, float(W) / H, 15.f, 353840.f);
+    std::size_t blue = 0, visible = 0, window = 0;
+    struct View { XMFLOAT3 eye, target; float jitter, scale; bool ties; };
+    for (const auto& v : {View{{26000, -24500, -2900}, {27500, -13000, -4700}, 0.f, 1.f, true},
+                          View{{22000, -26000, -1200}, {27000, -10000, -4700}, .62f, 1.f, false},
+                          View{{35000, -25500, -3300}, {27000, -11000, -4650}, -.41f, .73f, true}}) {
+        const auto view = XMMatrixLookToRH(XMVectorZero(), XMVector3Normalize(XMLoadFloat3(&v.target) - XMLoadFloat3(&v.eye)),
+                                           XMVectorSet(0, 0, 1, 0));
+        auto jittered = Store(proj);
+        jittered._31 += v.jitter / W;
+        jittered._32 += v.jitter / H;
+        ExternalRenderParams p;
+        p.view = Store(view);
+        p.viewProj = Store(view * XMLoadFloat4x4(&jittered));
+        p.viewProjUnjittered = p.prevViewProj = p.prevViewProjUnjittered = Store(view * proj);
+        p.cameraWorldPos = p.posAdjust = p.prevPosAdjust = v.eye;
+        p.projY = XMVectorGetY(proj.r[1]);
+        p.zNear = 15.f;
+        p.zFar = 1000000.f;
+        p.errorThresholdPx = 1.f;
+        p.viewport = {0, 0, float(W), float(H), 0, 1};
+        p.rtWidth = W;
+        p.rtHeight = H;
+        p.distantRenderScale = v.scale;
+        p.mainRTV = color.rtv.Get();
+        p.normalRTV = normal.rtv.Get();
+        p.motionRTV = motion.rtv.Get();
+        p.skyrimDSV = depth.dsv.Get();
+        p.skyrimDepthSRV = depth.srv.Get();
+        p.mainColorSRV = color.srv.Get();
+        p.mainCopyRTV = copyColor.rtv.Get();
+        p.mainCopyDSV = copyZ.dsv.Get();
+        p.postZCopyDSV = postZ.dsv.Get();
+        p.repairWaterHorizon = true;
+        p.preserveNativeDepthTies = v.ties;
+        p.lodWaterHeight = kSea;
+
+        // Both copies predate the game's water. It wins the main depth buffer before we draw.
+        const auto native = [&](bool withWindow) {
+            ctx->ClearState();
+            const float sky[4]{.5f, .6f, .7f, 1.f};
+            for (const auto* target : {&color, &copyColor, &normal, &motion}) ctx->ClearRenderTargetView(target->rtv.Get(), sky);
+            for (const auto* target : {&depth, &copyZ, &postZ})
+                ctx->ClearDepthStencilView(target->dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.f, 39);
+            ctx->OMSetRenderTargets(1, color.rtv.GetAddressOf(), depth.dsv.Get());
+            ctx->RSSetViewports(1, &p.viewport);
+            ctx->RSSetState(raster.Get());
+            ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            ctx->VSSetShader(vs.Get(), nullptr, 0);
+            ctx->PSSetShader(ps.Get(), nullptr, 0);
+            ctx->VSSetConstantBuffers(0, 1, quadBuffer.GetAddressOf());
+            const auto draw = [&](XMFLOAT3 a, XMFLOAT3 b, XMFLOAT3 c, XMFLOAT3 d) {
+                Quad quad{p.viewProj, {}};
+                int i = 0;
+                for (const auto& corner : {a, b, c, d})
+                    quad.corners[i++] = {corner.x - v.eye.x, corner.y - v.eye.y, corner.z - v.eye.z, 1};
+                ctx->UpdateSubresource(quadBuffer.Get(), 0, nullptr, &quad, 0, 0);
+                ctx->Draw(4, 0);
+            };
+            for (int y = kFirstY; y <= kLastY; ++y)
+                for (int x = kFirstX; x <= kLastX; ++x) {
+                    const float x0 = x * 4096.f, y0 = y * 4096.f, z = creek(x);
+                    draw({x0, y0, z}, {x0 + 4096, y0, z}, {x0, y0 + 4096, z}, {x0 + 4096, y0 + 4096, z});
+                }
+            if (withWindow) {
+                const float front = wall.y - 330;
+                draw({wall.x - 120, front, wall.z - 90}, {wall.x + 120, front, wall.z - 90},
+                     {wall.x - 120, front, wall.z + 90}, {wall.x + 120, front, wall.z + 90});
+            }
+            ctx->ClearState();
+        };
+        native(false);
+        const auto water = read(depth, kClear);
+        native(true);
+        const auto game = read(depth, kClear);
+        const auto render = [&](std::span<const float> heights) {
+            REQUIRE(r.SetCellWater(heights));
+            CHECK(r.CellWaterReady() == !heights.empty());
+            native(true);
+            REQUIRE(r.RenderIntoExternalTargets(p));
+            ctx->ClearState();
+            return Images{read(depth, kClear), read(copyZ, kClear), read(postZ, kClear), read(color, ~0u), read(copyColor, ~0u)};
+        };
+        const auto before = render({});
+        const auto after = render(table);
+
+        // Only the pre-water depth copy may change.
+        CHECK(after.main == before.main);
+        CHECK(after.copy == before.copy);
+        CHECK(after.color == before.color);
+        CHECK(after.copyColor == before.copyColor);
+        std::size_t left = 0, lost = 0;
+        for (std::size_t i = 0; i < game.size(); ++i) {
+            if (after.main[i] < game[i]) { // our surface is in front, above the water
+                ++visible;
+                lost += after.post[i] != after.main[i];
+            } else if (game[i] < water[i]) { // the window
+                window += after.post[i] != kClear;
+                lost += after.post[i] != before.post[i];
+            } else if (water[i] != kClear) {
+                blue += before.post[i] != kClear;
+                left += after.post[i] != kClear && after.post[i] != game[i]; // equal is the rock's own waterline
+            } else {
+                lost += after.post[i] != before.post[i];
+            }
+        }
+        CAPTURE(v.eye.x, v.jitter, v.scale, blue, visible, window);
+        CHECK(left == 0);
+        CHECK(lost == 0);
+
+        // Heights that do not match the visible water change nothing: dry cells, another level, or above the eye.
+        for (const float other : {kDry, -5000.f, v.eye.z + 200.f}) {
+            CAPTURE(other);
+            CHECK(render(std::vector<float>(table.size(), other)).post == before.post);
+        }
+        // Without the option the water copies are not repaired at all, so the table has no effect either.
+        p.repairWaterHorizon = false;
+        CHECK(render(table).post == render({}).post);
+    }
+    std::printf("[water] %zu submerged, %zu visible, %zu window pixels\n", blue, visible, window);
+    CHECK(blue > 3000);
+    CHECK(visible > 3000);
+    CHECK(window > 100);
+    REQUIRE(r.SetCellWater(table));
+    r.ClearScene();
+    CHECK_FALSE(r.CellWaterReady());
+}
+
 TEST_CASE("Grand: InitializeExternal + RenderIntoExternalTargets composite into simulated Skyrim targets", "[stage2][gpu][external]")
 {
     ComPtr<ID3D11Device> dev;
@@ -3061,6 +3263,29 @@ TEST_CASE("Grand: InitializeExternal + RenderIntoExternalTargets composite into 
                     CHECK(HalfAt(read(color), i, 2) == lit[2]);
                 }
             }
+            // The same water in a river far above the sea. Its height comes from the cell under the visible surface.
+            const auto surfacePoint = XMVector3TransformCoord(clip, inv);
+            const auto waterCell = CellGridIndex(int(std::floor((XMVectorGetX(surfacePoint) + river.posAdjust.x) / 4096.f)),
+                                                 int(std::floor((XMVectorGetY(surfacePoint) + river.posAdjust.y) / 4096.f)));
+            REQUIRE(waterCell != kInvalidCell);
+            struct Level { float sea, here, elsewhere; bool excluded; };
+            constexpr float dry = std::numeric_limits<float>::lowest();
+            for (const auto& c : {Level{waterZ - 9000.f, waterZ, dry, true}, Level{waterZ - 9000.f, dry, waterZ, false},
+                                  Level{waterZ - 9000.f, waterZ - 500.f, waterZ, false}, Level{waterZ, dry, dry, true}}) {
+                CAPTURE(c.sea, c.here, c.elsewhere, waterZ, surface, bed);
+                std::vector<float> heights(std::size_t(kCellGridSide) * kCellGridSide, c.elsewhere);
+                heights[waterCell] = c.here;
+                REQUIRE(r.SetCellWater(heights));
+                river.lodWaterHeight = c.sea;
+                seed(surface, lit);
+                for (auto* target : {&copyZ, &postZ})
+                    ctx->ClearDepthStencilView(target->dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.f, 39);
+                REQUIRE(r.RenderIntoExternalTargets(river));
+                CHECK(read(postZ)[i] == ((39u << 24) | (c.excluded ? maxD24 : bed)));
+                CHECK(read(depth)[i] == ((39u << 24) | surface));
+                CHECK(read(copyZ)[i] == ((39u << 24) | maxD24));
+            }
+            REQUIRE(r.SetCellWater({}));
             // Reuse packed storage for deferred fog. A native pixel never acquires ownership.
             level.repairWaterHorizon = true;
             checkTie(level, 1, lit, true, true);
@@ -5692,6 +5917,536 @@ TEST_CASE("Stage1: opaque external-glow windows emit warm radiance at night and 
     const auto maskedBlackNight = renderImage(glowing, nightSettings);
     CHECK(ImageMismatch(maskedBlackNight, glowDay, 0) == 0.0);
     r->SetGlowAtlas(nullptr);
+}
+
+namespace
+{
+    // An uncompressed DDS file with one level. Pixels are 0xAABBGGRR.
+    std::vector<std::uint8_t> MakeRgbaDds(UINT w, UINT h, const std::vector<std::uint32_t>& pixels)
+    {
+        REQUIRE(pixels.size() == std::size_t(w) * h);
+        std::array<std::uint32_t, 32> head{};
+        head[0] = 0x20534444; // "DDS "
+        head[1] = 124;
+        head[2] = 0x100f; // size, pitch and pixel format are given
+        head[3] = h;
+        head[4] = w;
+        head[5] = w * 4;
+        head[19] = 32;
+        head[20] = 0x41; // RGB with alpha
+        head[22] = 32;
+        head[23] = 0xff;
+        head[24] = 0xff00;
+        head[25] = 0xff0000;
+        head[26] = 0xff000000;
+        head[27] = 0x1000;
+        std::vector<std::uint8_t> file(sizeof(head) + pixels.size() * 4);
+        std::memcpy(file.data(), head.data(), sizeof(head));
+        std::memcpy(file.data() + sizeof(head), pixels.data(), pixels.size() * 4);
+        return file;
+    }
+
+    constexpr int kDarkWood = 8; // of 255. The shader takes everything up to 0.04 as unlit.
+
+    // Warm panes with a gradient behind dark mullions that do not line up with 4x4 blocks.
+    std::vector<std::uint32_t> WindowPattern(UINT w, UINT h)
+    {
+        std::vector<std::uint32_t> pixels(std::size_t(w) * h);
+        for (UINT y = 0; y < h; ++y)
+            for (UINT x = 0; x < w; ++x) {
+                const float u = (x + 0.5f) / w, v = (y + 0.5f) / h;
+                const bool frame = std::fmod(u * 7.f + 0.13f, 1.f) < 0.14f || std::fmod(v * 5.f + 0.29f, 1.f) < 0.11f;
+                const float glow = 0.35f + 0.6f * (1.f - v) * (0.7f + 0.3f * std::sin(u * 21.f));
+                const auto level = [&](float c, int dark) { return frame ? std::uint32_t(dark) : std::uint32_t(255.f * c * glow + 0.5f); };
+                pixels[std::size_t(y) * w + x] = level(1.f, kDarkWood) | level(0.68f, 6) << 8 | level(0.27f, 3) << 16 | 0xff000000u;
+            }
+        return pixels;
+    }
+
+    using Rgb = std::array<float, 3>; // 0..255
+
+    // What the glow atlas samples for its largest level: linear and repeating.
+    std::vector<Rgb> SampleTo512(UINT w, UINT h, const std::vector<std::uint32_t>& pixels)
+    {
+        std::vector<Rgb> out(512u * 512u);
+        const auto wrap = [](int i, UINT n) { return UINT((i + int(n)) % int(n)); };
+        for (UINT y = 0; y < 512; ++y)
+            for (UINT x = 0; x < 512; ++x) {
+                const float fx = (x + 0.5f) * w / 512.f - 0.5f, fy = (y + 0.5f) * h / 512.f - 0.5f;
+                const int ix = int(std::floor(fx)), iy = int(std::floor(fy));
+                for (int c = 0; c < 3; ++c) {
+                    const auto at = [&](int dx, int dy) {
+                        return float((pixels[std::size_t(wrap(iy + dy, h)) * w + wrap(ix + dx, w)] >> (8 * c)) & 255u);
+                    };
+                    out[y * 512u + x][c] = std::lerp(std::lerp(at(0, 0), at(1, 0), fx - ix), std::lerp(at(0, 1), at(1, 1), fx - ix), fy - iy);
+                }
+            }
+        return out;
+    }
+
+    std::vector<Rgb> HalfSize(const std::vector<Rgb>& in, UINT size)
+    {
+        const UINT n = size / 2;
+        std::vector<Rgb> out(std::size_t(n) * n);
+        for (UINT y = 0; y < n; ++y)
+            for (UINT x = 0; x < n; ++x)
+                for (int c = 0; c < 3; ++c)
+                    out[y * n + x][c] = (in[2 * y * size + 2 * x][c] + in[2 * y * size + 2 * x + 1][c] +
+                                         in[(2 * y + 1) * size + 2 * x][c] + in[(2 * y + 1) * size + 2 * x + 1][c]) / 4.f;
+        return out;
+    }
+
+    // One level of a BC1 array, decoded by the rules of the format.
+    std::vector<Rgb> DecodeBc1(const D3D11_MAPPED_SUBRESOURCE& map, UINT size)
+    {
+        std::vector<Rgb> out(std::size_t(size) * size);
+        for (UINT by = 0; by < std::max(1u, size / 4); ++by)
+            for (UINT bx = 0; bx < std::max(1u, size / 4); ++bx) {
+                std::uint16_t ends[2];
+                std::uint32_t picks;
+                const auto* block = static_cast<const std::uint8_t*>(map.pData) + by * map.RowPitch + bx * 8;
+                std::memcpy(ends, block, 4);
+                std::memcpy(&picks, block + 4, 4);
+                std::array<Rgb, 4> palette{};
+                for (int e = 0; e < 2; ++e)
+                    palette[e] = { (ends[e] >> 11) * 255.f / 31.f, ((ends[e] >> 5) & 63) * 255.f / 63.f, (ends[e] & 31) * 255.f / 31.f };
+                for (int c = 0; c < 3; ++c) {
+                    const float a = palette[0][c], b = palette[1][c];
+                    palette[2][c] = ends[0] > ends[1] ? (2 * a + b) / 3.f : (a + b) / 2.f;
+                    palette[3][c] = ends[0] > ends[1] ? (a + 2 * b) / 3.f : 0.f;
+                }
+                for (UINT i = 0; i < 16; ++i) {
+                    const UINT x = bx * 4 + (i & 3), y = by * 4 + (i >> 2);
+                    if (x < size && y < size) out[std::size_t(y) * size + x] = palette[(picks >> (2 * i)) & 3];
+                }
+            }
+        return out;
+    }
+
+    std::uint64_t TextureBytes(ID3D11ShaderResourceView* view)
+    {
+        ComPtr<ID3D11Resource> resource;
+        view->GetResource(&resource);
+        return VideoMemoryBytes(resource.Get());
+    }
+}
+
+TEST_CASE("Glow maps become a full size BC1 atlas that keeps panes sharp and frames dark", "[stage1][gpu][glow][vram]")
+{
+    auto r = MakeRenderer(64, 64);
+    struct Source
+    {
+        UINT w, h;
+    };
+    // The usual size, smaller, larger, and one that is neither square nor a multiple of four.
+    constexpr Source sources[]{ { 512, 512 }, { 128, 128 }, { 1024, 1024 }, { 301, 170 } };
+    std::vector<std::vector<std::uint8_t>> files;
+    std::vector<std::vector<Rgb>> expected;
+    for (const auto& s : sources) {
+        const auto pixels = WindowPattern(s.w, s.h);
+        files.push_back(MakeRgbaDds(s.w, s.h, pixels));
+        expected.push_back(SampleTo512(s.w, s.h, pixels));
+    }
+    files.push_back({});                              // a map that was not found
+    files.push_back(std::vector<std::uint8_t>(200, 7)); // and one that is no texture
+    std::string error;
+    const auto start = std::chrono::steady_clock::now();
+    REQUIRE(r->UploadGlowAtlas(files, &error));
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    REQUIRE(r->GlowAtlas());
+
+    ComPtr<ID3D11Resource> resource;
+    r->GlowAtlas()->GetResource(&resource);
+    ComPtr<ID3D11Texture2D> atlas;
+    REQUIRE(SUCCEEDED(resource.As(&atlas)));
+    D3D11_TEXTURE2D_DESC d{};
+    atlas->GetDesc(&d);
+    CHECK(d.Format == DXGI_FORMAT_BC1_UNORM);
+    CHECK(d.Width == 512u);
+    CHECK(d.Height == 512u);
+    CHECK(d.MipLevels == 10u);
+    REQUIRE(d.ArraySize == files.size() + 1);
+    D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+    r->GlowAtlas()->GetDesc(&view);
+    CHECK(view.Texture2DArray.MipLevels == 10u);
+    CHECK(view.Texture2DArray.ArraySize == d.ArraySize);
+
+    // An eighth of what the same levels take as RGBA8. At the limit of 255 maps that is 341 -> 43 MiB.
+    std::uint64_t plain = 0;
+    for (UINT size = 512; size; size /= 2) plain += 4ull * size * size;
+    const auto bytes = r->MeasureVideoMemory().glow;
+    CHECK(bytes == VideoMemoryBytes(atlas.Get()));
+    CHECK(bytes == d.ArraySize * 174776ull);
+    CHECK(bytes * 7 < plain * d.ArraySize);
+    CHECK((plain * 256) >> 20 == 341u);
+    CHECK((bytes / d.ArraySize * 256) >> 20 == 42u);
+
+    d.Usage = D3D11_USAGE_STAGING;
+    d.BindFlags = 0;
+    d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ComPtr<ID3D11Texture2D> copy;
+    REQUIRE(SUCCEEDED(r->Device()->CreateTexture2D(&d, nullptr, &copy)));
+    r->Context()->CopyResource(copy.Get(), atlas.Get());
+    const auto level = [&](UINT slice, UINT mip) {
+        D3D11_MAPPED_SUBRESOURCE map{};
+        const auto index = D3D11CalcSubresource(mip, slice, d.MipLevels);
+        REQUIRE(SUCCEEDED(r->Context()->Map(copy.Get(), index, D3D11_MAP_READ, 0, &map)));
+        auto texels = DecodeBc1(map, 512u >> mip);
+        r->Context()->Unmap(copy.Get(), index);
+        return texels;
+    };
+    for (UINT slice : { 0u, 5u, 6u })
+        for (UINT mip = 0; mip < d.MipLevels; ++mip)
+            for (const auto& texel : level(slice, mip)) REQUIRE(texel == Rgb{});
+
+    for (UINT i = 0; i < std::size(sources); ++i) {
+        CAPTURE(sources[i].w, sources[i].h);
+        auto reference = expected[i];
+        double worst = 0;
+        for (UINT mip = 0; mip < d.MipLevels; ++mip) {
+            CAPTURE(mip);
+            const auto texels = level(i + 1, mip);
+            REQUIRE(texels.size() == reference.size());
+            double square = 0, brightest = 0;
+            std::size_t dark = 0;
+            Rgb mean{};
+            for (std::size_t t = 0; t < texels.size(); ++t) {
+                const bool off = std::ranges::all_of(reference[t], [](float c) { return c <= kDarkWood + 0.5f; });
+                dark += off;
+                for (int c = 0; c < 3; ++c) {
+                    const double e = double(texels[t][c]) - reference[t][c];
+                    square += e * e;
+                    mean[c] += float(e / double(texels.size()));
+                    if (off) brightest = std::max(brightest, double(texels[t][c]));
+                }
+            }
+            const double rms = std::sqrt(square / double(3 * texels.size()));
+            worst = std::max(worst, rms);
+            // The best possible blocks for this pattern are off by up to 5.8, at the fifth level.
+            CHECK(rms < 6.5);
+            for (float c : mean) CHECK(std::abs(c) < 4.f);
+            // Whatever is off in the map stays under the shader's threshold, also right beside a pane.
+            if (mip == 0) CHECK(dark > texels.size() / 8);
+            // What rounding adds there is less than one step of 255 once the threshold is subtracted.
+            CHECK(brightest / 255.0 < 0.04 + 0.96 / 255.0);
+            if (mip + 1 < d.MipLevels) reference = HalfSize(reference, 512u >> mip);
+        }
+        std::printf("[glow] %ux%u -> BC1 512x512, worst level rms %.2f/255\n", sources[i].w, sources[i].h, worst);
+    }
+    std::printf("[glow] %zu maps in %.1f ms, %.2f MiB instead of %.2f\n", files.size(), ms, bytes / 1048576., plain * d.ArraySize / 1048576.);
+
+    // No maps at all, and an atlas from outside, replace it.
+    REQUIRE(r->UploadGlowAtlas({}, &error));
+    CHECK_FALSE(r->GlowAtlas());
+    CHECK(r->MeasureVideoMemory().glow == 0u);
+    CHECK(r->DrainDebugMessages().empty());
+}
+
+TEST_CASE("Compressed window glow renders like the uncompressed map", "[stage1][gpu][glow]")
+{
+    auto r = MakeRenderer(384, 256);
+    Scene scene = BuildSingleHeroFlyInScene();
+    for (auto& c : scene.assets.at(0).materials.at(0).baseColor) c = 0.25f;
+    scene.assets[0].materials[0].flags |= kMaterialFlagExternalGlow;
+    scene.assets[0].materials[0].emissiveMultiple = 1.f;
+    scene.assetGlowSlices = { { 1u } };
+    const auto pixels = WindowPattern(512, 512);
+
+    // The same levels without compression, as the atlas was stored before.
+    ComPtr<ID3D11Texture2D> plain;
+    ComPtr<ID3D11ShaderResourceView> plainSrv;
+    const CD3D11_TEXTURE2D_DESC desc(DXGI_FORMAT_R8G8B8A8_UNORM, 512, 512, 2, 10, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET,
+        D3D11_USAGE_DEFAULT, 0, 1, 0, D3D11_RESOURCE_MISC_GENERATE_MIPS);
+    REQUIRE(SUCCEEDED(r->Device()->CreateTexture2D(&desc, nullptr, &plain)));
+    REQUIRE(SUCCEEDED(r->Device()->CreateShaderResourceView(plain.Get(), nullptr, &plainSrv)));
+    const std::vector<std::uint32_t> black(512 * 512);
+    r->Context()->UpdateSubresource(plain.Get(), D3D11CalcSubresource(0, 0, 10), nullptr, black.data(), 2048, 0);
+    r->Context()->UpdateSubresource(plain.Get(), D3D11CalcSubresource(0, 1, 10), nullptr, pixels.data(), 2048, 0);
+    r->Context()->GenerateMips(plainSrv.Get());
+
+    std::string error;
+    RenderSettings night;
+    night.enableHiZ = false;
+    night.windowGlowColor = { 0.6f, 0.6f, 0.6f };
+    auto day = night;
+    day.windowGlowColor = {};
+    const auto draw = [&](const Camera& camera, const RenderSettings& settings) {
+        REQUIRE(RenderAndRead(*r, camera, settings).VisibleTriangles() > 0u);
+        std::vector<std::uint32_t> image;
+        REQUIRE(r->ReadbackColorRgba8(image));
+        return image;
+    };
+    // Close, and so far away that a small level is read.
+    const auto& s = scene.assets[0].boundingSphere;
+    scene.instances.at(0) = PlaceInstance(0, -s[0], -s[1], -s[2], 0, 1.f);
+    REQUIRE(UploadScene(*r, scene, &error));
+    const auto from = [&](float radii) { return MakeCamera({ 0, -radii * s[3], 0 }, { 0, 1, 0 }); };
+    const auto camera = from(2.f);
+    for (const float away : { 2.f, 10.f }) {
+        CAPTURE(away);
+        const auto at = from(away);
+        r->SetGlowAtlas(plainSrv.Get());
+        const auto dark = draw(at, day), reference = draw(at, night);
+        const std::vector<std::vector<std::uint8_t>> files{ MakeRgbaDds(512, 512, pixels) };
+        REQUIRE(r->UploadGlowAtlas(files, &error));
+        const auto compressed = draw(at, night);
+        const double lit = ImageMismatch(reference, dark, 12);
+        std::printf("[glow] %.0f radii away: %.2f%% lit, %.3f%% off by more than 6, %.3f%% by more than 12\n", away, lit * 100.,
+                    ImageMismatch(compressed, reference, 6) * 100., ImageMismatch(compressed, reference, 12) * 100.);
+        CHECK(lit > (away < 5.f ? 0.15 : 0.005));
+        CHECK(ImageMismatch(compressed, reference, 6) < 0.05 * lit);
+        CHECK(ImageMismatch(compressed, reference, 12) < 0.001 * lit);
+        CHECK(ImageMismatch(draw(at, day), dark, 0) == 0.);
+    }
+    // An unreadable map leaves its surface unlit instead of glowing all over.
+    REQUIRE(r->UploadGlowAtlas(std::vector<std::vector<std::uint8_t>>(1), &error));
+    CHECK(ImageMismatch(draw(camera, night), draw(camera, day), 0) == 0.);
+    CHECK(r->DrainDebugMessages().empty());
+}
+
+TEST_CASE("Cards with up to 12 GiB draw through smaller index windows at the same triangle limit", "[stage1][cpu][vram]")
+{
+    constexpr std::uint64_t gib = 1ull << 30;
+    struct Card
+    {
+        std::uint64_t memory, budget;
+        std::uint32_t capacity; // in Mi triangles
+        std::uint32_t windows;
+        std::uint64_t mib;
+    };
+    // The shipped settings use the doubled limit in two windows: 384 MiB.
+    constexpr Card doubled[]{
+        { 4 * gib, 0, 64, 8, 96 },        { 8 * gib, 7 * gib, 64, 8, 96 },   { 8 * gib + 1, 7 * gib, 64, 4, 192 },
+        { 10 * gib, 9 * gib, 64, 4, 192 }, { 12 * gib, 11 * gib, 64, 4, 192 }, { 12 * gib + 1, 11 * gib, 64, 2, 384 },
+        { 16 * gib, 15 * gib, 64, 2, 384 }, { 16 * gib, 11 * gib, 64, 2, 384 }, { 16 * gib, 11 * gib - 1, 64, 4, 192 },
+        { 24 * gib, 23 * gib, 64, 2, 384 },
+        { 12 * gib, 0, 64, 2, 384 },      { 0, 6 * gib, 64, 2, 384 }, // no budget known, and the software device
+    };
+    for (const auto& c : doubled) {
+        CAPTURE(c.memory, c.budget);
+        RendererConfig cfg;
+        cfg.compactWorkBuffers = true;
+        cfg.visibleTriangleCapacity = c.capacity << 20;
+        cfg.ApplyIndexBudget(c.memory, c.budget);
+        CHECK(cfg.compactIndexWindows == c.windows);
+        CHECK((12ull * cfg.PhysicalTriangleCapacity()) >> 20 == c.mib);
+        CHECK(cfg.visibleTriangleCapacity == c.capacity << 20);
+    }
+    // DoubleTriangleCapacity and CompactWorkBuffers off: one window of 32 Mi triangles.
+    for (const auto& c : { Card{ 8 * gib, 0, 32, 4, 96 }, Card{ 12 * gib, 11 * gib, 32, 4, 96 }, Card{ 16 * gib, 15 * gib, 32, 1, 384 } }) {
+        CAPTURE(c.memory);
+        RendererConfig cfg;
+        cfg.ApplyIndexBudget(c.memory, c.budget);
+        CHECK(cfg.compactWorkBuffers == (c.windows > 1));
+        CHECK((cfg.compactWorkBuffers ? cfg.compactIndexWindows : 1u) == c.windows);
+        CHECK((12ull * cfg.PhysicalTriangleCapacity()) >> 20 == c.mib);
+    }
+    // A choice for even smaller windows stays, small buffers and vertex pulling have nothing to gain.
+    RendererConfig eight;
+    eight.compactWorkBuffers = true;
+    eight.compactIndexWindows = 8;
+    eight.ApplyIndexBudget(12 * gib, 11 * gib);
+    CHECK(eight.compactIndexWindows == 8u);
+    RendererConfig little;
+    little.visibleTriangleCapacity = 16u << 20;
+    little.ApplyIndexBudget(8 * gib);
+    CHECK_FALSE(little.compactWorkBuffers);
+    RendererConfig pulled;
+    pulled.indexedObjects = false;
+    pulled.ApplyIndexBudget(8 * gib);
+    CHECK_FALSE(pulled.compactWorkBuffers);
+}
+
+TEST_CASE("Any number of index windows draws the same picture without losing a triangle", "[stage1][gpu][compact-work][vram]")
+{
+    // Leaves come first in the bucket order and must still be drawn after the rocks, across every window.
+    Scene scene;
+    scene.assets.push_back(GenerateProceduralAsset(ProceduralShape::PineTree, 4, 32));
+    scene.assets.push_back(BuildSingleHeroFlyInScene().assets.at(0));
+    for (std::uint32_t i = 0; i < 12; ++i) {
+        const auto& s = scene.assets[i % 2].boundingSphere;
+        const float scale = 100.f / s[3];
+        const float x = -330.f + 60.f * i, y = (i % 3) * 90.f;
+        scene.instances.push_back(PlaceInstance(i % 2, x - scale * s[0], y - scale * s[1], -scale * s[2], 0, scale));
+    }
+    const auto camera = MakeCamera({ 0, -700, 40 }, { 0, 1, 0 });
+    RenderSettings settings;
+    struct Result
+    {
+        std::vector<std::uint32_t> color, dispatches, draws;
+        std::vector<float> depth;
+        std::uint32_t triangles{}, most{}, overflow{};
+        std::uint64_t indexBytes{}, work{};
+    };
+    const auto run = [&](std::uint32_t windows, std::uint32_t capacity) {
+        D3D11NaniteRenderer r;
+        RendererConfig cfg;
+        cfg.width = 640;
+        cfg.height = 240;
+        cfg.visibleTriangleCapacity = capacity;
+        cfg.compactWorkBuffers = windows > 1;
+        cfg.compactIndexWindows = std::max(windows, 2u);
+        std::string error;
+        test::CheckInitialized(r.Initialize(cfg, &error), error);
+        REQUIRE(UploadScene(r, scene, &error));
+        CHECK(r.IndexWindowCount() == windows);
+        Result result;
+        // The first frame has no occlusion history, later ones draw in two phases.
+        for (int frame = 0; frame < 3; ++frame) {
+            const auto stats = RenderAndRead(r, camera, settings);
+            REQUIRE(stats.valid);
+            result.triangles = stats.VisibleTriangles();
+            result.most = std::max(result.most, stats.VisibleTriangles());
+            result.overflow |= stats.OverflowFlags();
+            result.dispatches.push_back(r.ComputeDispatchesLastFrame());
+            result.draws.push_back(r.IndirectDrawCallsLastFrame());
+        }
+        REQUIRE(r.ReadbackColorRgba8(result.color));
+        REQUIRE(r.ReadbackDepth(result.depth));
+        result.indexBytes = r.Summary().visibleTriangleBytes;
+        result.work = r.MeasureVideoMemory().work;
+        CHECK(r.DrainDebugMessages().empty());
+        return result;
+    };
+    const auto whole = run(1, 4u << 20);
+    REQUIRE(whole.overflow == 0);
+    REQUIRE(whole.most > 4000);
+    // Exactly enough room, so every window gets filled.
+    const auto capacity = whole.most;
+    const auto single = run(1, capacity);
+    REQUIRE(single.overflow == 0);
+    CHECK(single.color == whole.color);
+    for (const std::uint32_t windows : { 2u, 4u, 8u }) {
+        CAPTURE(windows, capacity);
+        const auto split = run(windows, capacity);
+        CHECK(split.overflow == 0);
+        CHECK(split.triangles == single.triangles);
+        CHECK(split.color == single.color);
+        CHECK(split.depth == single.depth);
+        CHECK(split.indexBytes == 12ull * ((capacity + windows - 1) / windows));
+        // Raw buffers are a multiple of 16 bytes.
+        const auto stored = [](std::uint64_t bytes) { return (bytes + 15u) & ~15ull; };
+        CHECK(single.work - split.work == stored(single.indexBytes) - stored(split.indexBytes));
+        for (std::size_t i = 0; i < split.dispatches.size(); ++i) {
+            // One more emission per phase and further window. Each window has its own draws.
+            const auto phases = i ? 2u : split.dispatches[0] - single.dispatches[0] == windows - 1 ? 1u : 2u;
+            CHECK(split.dispatches[i] == single.dispatches[i] + phases * (windows - 1));
+            CHECK(split.draws[i] == single.draws[i] * windows);
+        }
+        std::printf("[windows] %u: %.1f KiB of indices, %u dispatches, %u draws, %u triangles\n", windows, split.indexBytes / 1024.,
+                    split.dispatches.back(), split.draws.back(), split.triangles);
+    }
+    // The limit itself is still enforced.
+    CHECK((run(4, capacity / 2).overflow & 0x10u) != 0);
+}
+
+TEST_CASE("Video memory telemetry adds up every resource once", "[stage1][gpu][external][vram]")
+{
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    test::MakeDevice(device, context);
+    const auto texture = [&](DXGI_FORMAT format, UINT w, UINT h, UINT slices, UINT mips) {
+        const CD3D11_TEXTURE2D_DESC desc(format, w, h, slices, mips);
+        ComPtr<ID3D11Texture2D> t;
+        REQUIRE(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, &t)));
+        return VideoMemoryBytes(t.Get());
+    };
+    CHECK(texture(DXGI_FORMAT_R8G8B8A8_UNORM, 64, 32, 3, 1) == 64u * 32 * 4 * 3);
+    CHECK(texture(DXGI_FORMAT_R8G8B8A8_UNORM, 4, 4, 1, 3) == (16u + 4 + 1) * 4);
+    CHECK(texture(DXGI_FORMAT_R16G16B16A16_FLOAT, 10, 10, 1, 1) == 800u);
+    CHECK(texture(DXGI_FORMAT_R11G11B10_FLOAT, 10, 10, 1, 1) == 400u);
+    CHECK(texture(DXGI_FORMAT_R16_UNORM, 10, 10, 1, 1) == 200u);
+    CHECK(texture(DXGI_FORMAT_R8_UINT, 10, 10, 1, 1) == 100u);
+    CHECK(texture(DXGI_FORMAT_R32G32B32A32_FLOAT, 10, 10, 1, 1) == 1600u);
+    CHECK(texture(DXGI_FORMAT_BC1_UNORM, 8, 8, 2, 4) == (4u + 1 + 1 + 1) * 8 * 2); // blocks, also below 4x4
+    CHECK(texture(DXGI_FORMAT_BC3_UNORM, 8, 8, 2, 4) == (4u + 1 + 1 + 1) * 16 * 2);
+    CHECK(texture(DXGI_FORMAT_BC7_UNORM, 16, 8, 1, 1) == 128u);
+    CHECK(VideoMemoryBytes(nullptr) == 0u);
+    const CD3D11_BUFFER_DESC staging(4096, 0, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_READ);
+    ComPtr<ID3D11Buffer> buffer;
+    REQUIRE(SUCCEEDED(device->CreateBuffer(&staging, nullptr, &buffer)));
+    CHECK(VideoMemoryBytes(buffer.Get()) == 0u); // system memory
+
+    constexpr UINT w = 320, h = 192;
+    RendererConfig cfg;
+    cfg.width = w;
+    cfg.height = h;
+    cfg.visibleTriangleCapacity = 1u << 20;
+    cfg.compactWorkBuffers = true;
+    cfg.compactIndexWindows = 4;
+    D3D11NaniteRenderer r;
+    std::string error;
+    REQUIRE(r.InitializeExternal(device.Get(), context.Get(), cfg, StandaloneShaders(SNAN_SHADER_DIR), &error));
+    const auto before = r.MeasureVideoMemory();
+    CHECK(before.geometry == 0u);
+    CHECK(before.diffuse + before.normals + before.glow + before.grass == 0u);
+    // Two 8 and 4 byte targets, 4 bytes of depth and the Hi-Z levels from half size down.
+    std::uint64_t targets = w * h * (8ull + 4 + 4);
+    D3D11_TEXTURE2D_DESC pyramid{};
+    r.HiZTexture()->GetDesc(&pyramid);
+    for (UINT m = 0; m < pyramid.MipLevels; ++m)
+        targets += 4ull * std::max(1u, (w / 2) >> m) * std::max(1u, (h / 2) >> m);
+    CHECK(before.targets == targets);
+
+    AddGrassAndRocks(r);
+    const auto atlas = MakeColorTarget(device.Get(), 256, 256, DXGI_FORMAT_R8G8B8A8_UNORM);
+    const auto normals = MakeColorTarget(device.Get(), 128, 128, DXGI_FORMAT_R8G8B8A8_UNORM);
+    r.SetDiffuseAtlas(atlas.srv.Get(), atlas.srv.Get()); // the same texture twice counts once
+    r.SetNormalAtlas(normals.srv.Get());
+    const std::vector<std::vector<std::uint8_t>> glow{ MakeRgbaDds(16, 16, WindowPattern(16, 16)) };
+    REQUIRE(r.UploadGlowAtlas(glow, &error));
+    const auto color = MakeColorTarget(device.Get(), w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    const auto depth = MakeDepthTarget(device.Get(), w, h);
+    ExternalRenderParams p;
+    p.rtWidth = w;
+    p.rtHeight = h;
+    p.viewport = { 0, 0, float(w), float(h), 0, 1 };
+    const auto view = XMMatrixLookToRH(XMVectorZero(), XMVectorSet(0, 1, 0, 0), XMVectorSet(0, 0, 1, 0));
+    const auto proj = XMMatrixPerspectiveFovRH(.5f, float(w) / h, 15.f, 353840.f);
+    p.view = Store(view);
+    p.viewProj = p.viewProjUnjittered = p.prevViewProj = p.prevViewProjUnjittered = Store(view * proj);
+    p.projY = XMVectorGetY(proj.r[1]);
+    p.zNear = 15;
+    p.errorThresholdPx = 2;
+    p.mainRTV = color.rtv.Get();
+    p.skyrimDSV = depth.dsv.Get();
+    p.skyrimDepthSRV = depth.srv.Get();
+    context->ClearDepthStencilView(depth.dsv.Get(), D3D11_CLEAR_DEPTH, 1.f, 0);
+    REQUIRE(r.RenderIntoExternalTargets(p));
+    REQUIRE(r.ReadbackLastFrameStats().OverflowFlags() == 0);
+
+    const auto use = r.MeasureVideoMemory();
+    const auto& s = r.Summary();
+    CHECK(use.geometry == s.geometryBytes);
+    CHECK(use.scene > s.clusterCount * sizeof(SnanGpuCluster) + s.groupCount * sizeof(SnanGpuGroup));
+    CHECK(use.diffuse == 256u * 256 * 4);
+    CHECK(use.normals == 128u * 128 * 4);
+    CHECK(use.glow == TextureBytes(r.GlowAtlas()));
+    CHECK(use.grass >= r.GrassInfo().gpuBytes);
+    CHECK(use.grass < r.GrassInfo().gpuBytes + (256u << 10));
+    const auto queues = s.visibleTriangleBytes + s.candidateBytes + s.clusterScratchBytes;
+    CHECK(s.visibleTriangleBytes == 3u << 20); // a quarter of 1 Mi triangles
+    CHECK(use.work >= queues);
+    CHECK(use.work < queues + (256u << 10));
+    CHECK(use.targets >= targets);
+    CHECK(use.other > 0u);
+    CHECK(use.Total() == use.geometry + use.scene + use.diffuse + use.normals + use.glow + use.grass + use.work + use.targets + use.other);
+    const auto process = r.QueryVideoMemory();
+    CHECK(process.usage == r.QueryProcessVideoMemoryBytes());
+
+    // Indoors under memory pressure: everything of the exterior goes, the shared buffers stay.
+    r.SetDiffuseAtlas(nullptr);
+    r.SetNormalAtlas(nullptr);
+    r.SetGlowAtlas(nullptr);
+    r.ClearGrass();
+    r.ReleaseSceneBuffers();
+    const auto after = r.MeasureVideoMemory();
+    CHECK(after.geometry + after.scene + after.diffuse + after.normals + after.glow + after.grass == 0u);
+    CHECK(after.work >= queues);
+    CHECK(after.targets == use.targets);
+    CHECK(after.Total() < use.Total());
+    r.Shutdown();
+    CHECK(r.MeasureVideoMemory().Total() == 0u);
 }
 
 TEST_CASE("Stage1: coplanar alpha-tested decals render over opaque geometry in Reverse-Z", "[stage1][gpu]")

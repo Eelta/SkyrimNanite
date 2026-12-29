@@ -665,6 +665,8 @@ struct Scanner : LoadOrder {
     std::unordered_set<uint32_t> deletedWorlds;
     std::vector<CityBuilding>* cityBuildings{};
     bool landscapeTextures{}, collectTerrainStatics{}, collectStaticLights{};
+    bool lenient{};
+    std::string currentPlugin;
     static constexpr uint32_t snowLodHd = 0x0006ae38;
     bool defaultSnowHd{}, plainSnowHd{};
     std::unordered_set<uint32_t> sharedCities;
@@ -1200,14 +1202,27 @@ struct Scanner : LoadOrder {
                 if (flags & 0x20) swapPlaces.erase(key);
                 else swapPlaces.insert(key);
             }
-            if ((collectSeasons || swapWorld) && !(flags & 0x20)) subrecords(payload(bytes, flags), [&](uint32_t sub, Bytes v) {
-                if (sub == tag("EDID")) {
-                    worldNames[key] = str(v);
-                    if (swapWorld) places[lowerText(worldNames[key])] = key;
+            if ((collectSeasons || swapWorld) && !(flags & 0x20)) {
+                auto parseMeta = [&] {
+                    subrecords(payload(bytes, flags), [&](uint32_t sub, Bytes v) {
+                        if (sub == tag("EDID")) {
+                            worldNames[key] = str(v);
+                            if (swapWorld) places[lowerText(worldNames[key])] = key;
+                        }
+                        if (swapWorld && sub == tag("WNAM") && v.size() == 4)
+                            swapWorldParents[key] = resolve(field<uint32_t>(v));
+                    });
+                };
+                if (lenient && result.worldspaceFormId && key != result.worldspaceFormId && !trackCity(key)) {
+                    try { parseMeta(); }
+                    catch (const std::runtime_error& e) {
+                        std::cerr << "[Warning] Skipped " << currentPlugin
+                                  << std::format(" WRLD {:08X}: {}\n", key, e.what());
+                    }
+                } else {
+                    parseMeta();
                 }
-                if (swapWorld && sub == tag("WNAM") && v.size() == 4)
-                    swapWorldParents[key] = resolve(field<uint32_t>(v));
-            });
+            }
             if (!(flags & 0x20) && result.worldspaceFormId && key == result.worldspaceFormId) {
                 subrecords(payload(bytes, flags), [&](uint32_t sub, Bytes v) {
                     if (sub == tag("EDID")) {
@@ -1518,7 +1533,16 @@ struct Scanner : LoadOrder {
             }
             if (form == 1) child.world = resolve(label);
             if (form == 6 || form == 8 || form == 9 || form == 10) child.cell = resolve(label);
-            walk(data, child, depth + 1);
+            if (form == 1 && lenient && result.worldspaceFormId && child.world != result.worldspaceFormId &&
+                !trackCity(child.world)) {
+                try { walk(data, child, depth + 1); }
+                catch (const std::runtime_error& e) {
+                    std::cerr << "[Warning] Skipped " << currentPlugin
+                              << std::format(" WRLD {:08X}: {}\n", child.world, e.what());
+                }
+            } else {
+                walk(data, child, depth + 1);
+            }
         }
     }
 
@@ -2720,11 +2744,13 @@ WorldScan::WorldScan(const std::vector<fs::path>& plugins, uint32_t worldspaceFo
     scanner.emittance = options.emittance;
     scanner.swapFiles = options.swapFiles;
     scanner.collectSeasons = options.seasons;
+    scanner.lenient = options.lenient;
     scanner.result.worldspaceFormId = worldspaceFormId;
     scanner.registerSlots(plugins);
     PluginBytes files(plugins, omittedRecords);
     for (size_t i = 0; i < plugins.size(); ++i) {
         scanner.pluginNumber = uint32_t(i);
+        scanner.currentPlugin = utf8(plugins[i].filename());
         try {
             const auto [bytes, unpacked] = files.Take(i);
             scanner.unpacked = unpacked;
@@ -3014,8 +3040,9 @@ std::vector<WorldspaceSummary> EnumerateWorldspaces(const std::vector<fs::path>&
 }
 
 uint32_t FindWorldspaceId(const std::vector<fs::path>& plugins, std::string_view spec,
-                          std::span<const std::string> omittedRecords) {
-    return ResolveWorldspaceSpec(readWorlds(plugins, omittedRecords, true), spec);
+                          std::span<const std::string> omittedRecords,
+                          std::vector<std::string>* warnings) {
+    return ResolveWorldspaceSpec(readWorlds(plugins, omittedRecords, true, warnings), spec);
 }
 
 uint32_t ResolveWorldspaceSpec(const std::vector<WorldspaceSummary>& worlds, std::string_view spec, bool allowAll) {

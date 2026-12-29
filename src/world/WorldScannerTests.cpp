@@ -3203,6 +3203,75 @@ TEST_CASE("The Data folder alone gives the same profile, and a damaged one still
     CHECK_THROWS(MountMo2Profile(strict, options));
 }
 
+TEST_CASE("Skyrim.ccc non-cc plugins and implicit MAST masters activate like TESDataHandler", "[synthetic][masters]") {
+    TempDir tmp;
+    const auto game = tmp.path / "Skyrim", data = game / "Data", lists = tmp.path / "lists";
+    fs::create_directories(data);
+    fs::create_directories(lists);
+
+    // 1. Custom non-'cc' plugin in Skyrim.ccc (e.g. USSEP or pack entry) activates without '*' in plugins.txt.
+    save(data / "Skyrim.esm", tes4(0x1, {}));
+    save(data / "Unofficial Skyrim Special Edition Patch.esp", tes4(0x1, {"Skyrim.esm"}));
+    save(data / "RSkyrimChildren.esm", tes4(0x1, {"Skyrim.esm"}));
+    save(data / "ChildMod.esp", tes4(0x0, {"Skyrim.esm", "Unofficial Skyrim Special Edition Patch.esp"}));
+    save(data / "Disabled.esp", tes4(0x0, {"Skyrim.esm"}));
+
+    std::ofstream(game / "Skyrim.ccc") << "Unofficial Skyrim Special Edition Patch.esp\n";
+    std::ofstream(lists / "plugins.txt") << "*RSkyrimChildren.esm\n*ChildMod.esp\nDisabled.esp\n";
+
+    Mo2Options options;
+    options.gameData = data;
+    options.pluginLists = lists;
+    {
+        VirtualFileSystem vfs;
+        const auto profile = MountMo2Profile(vfs, options);
+        REQUIRE(profile.plugins == std::vector<fs::path>{
+            data / "Skyrim.esm",
+            data / "Unofficial Skyrim Special Edition Patch.esp",
+            data / "RSkyrimChildren.esm",
+            data / "ChildMod.esp"
+        });
+    }
+
+    // 2. Even without Skyrim.ccc, an active plugin's existing MAST master activates implicitly
+    //    and preserves its relative plugins.txt slot when listed without '*'. Unreferenced Disabled.esp stays off.
+    fs::remove(game / "Skyrim.ccc");
+    std::ofstream(lists / "plugins.txt")
+        << "Unofficial Skyrim Special Edition Patch.esp\n"
+        << "*RSkyrimChildren.esm\n"
+        << "*ChildMod.esp\n"
+        << "Disabled.esp\n";
+    {
+        VirtualFileSystem vfs;
+        const auto profile = MountMo2Profile(vfs, options);
+        REQUIRE(profile.plugins == std::vector<fs::path>{
+            data / "Skyrim.esm",
+            data / "Unofficial Skyrim Special Edition Patch.esp",
+            data / "RSkyrimChildren.esm",
+            data / "ChildMod.esp"
+        });
+    }
+
+    // 3. Even when completely absent from plugins.txt, transitive MAST masters still activate in master order.
+    save(data / "BaseMaster.esm", tes4(0x1, {"Skyrim.esm"}));
+    save(data / "Unofficial Skyrim Special Edition Patch.esp", tes4(0x1, {"Skyrim.esm", "BaseMaster.esm"}));
+    std::ofstream(lists / "plugins.txt") << "*RSkyrimChildren.esm\n*ChildMod.esp\nDisabled.esp\n";
+    {
+        VirtualFileSystem vfs;
+        const auto profile = MountMo2Profile(vfs, options);
+        REQUIRE(profile.plugins.size() == 5);
+        CHECK(profile.plugins[0] == data / "Skyrim.esm");
+        CHECK(profile.plugins[4] == data / "ChildMod.esp");
+        const auto has = [&](const char* name) {
+            return std::ranges::find(profile.plugins, data / name) != profile.plugins.end();
+        };
+        CHECK(has("Unofficial Skyrim Special Edition Patch.esp"));
+        CHECK(has("BaseMaster.esm"));
+        CHECK(has("RSkyrimChildren.esm"));
+        CHECK_FALSE(has("Disabled.esp"));
+    }
+}
+
 TEST_CASE("CGID packed transforms, filenames and exact-length validation", "[synthetic][cgid]") {
     TempDir tmp;
     const auto file = tmp.path / "MyxWorldx-013y0024.WIN.cgid";
@@ -3904,6 +3973,21 @@ TEST_CASE("EnumerateWorldspaces and ResolveWorldspaceSpec discover exterior, DLC
     CHECK(warnings.back().contains("Patch.esp WRLD 02000ABD"));
     CHECK_THROWS(ResolveWorldspaceSpec(recovered, "BadCells"));
     CHECK(ResolveWorldspaceSpec(recovered, "StillHere") == 0x02000abe);
+
+    // FindWorldspaceId and WorldScan must also honor lenient mode when an unrelated WRLD is malformed.
+    CHECK_THROWS(FindWorldspaceId(plugins, "DLC2SolstheimWorld"));
+    std::vector<std::string> idWarnings;
+    CHECK(FindWorldspaceId(plugins, "StillHere", {}, &idWarnings) == 0x02000abe);
+    REQUIRE(idWarnings.size() == 1);
+    CHECK(idWarnings.front().contains("Patch.esp WRLD 02000ABC"));
+
+    WorldScanOptions strictScan;
+    strictScan.seasons = true;
+    CHECK_THROWS(WorldScan(plugins, 0x3cu, {}, strictScan));
+    WorldScanOptions lenientScan;
+    lenientScan.seasons = true;
+    lenientScan.lenient = true;
+    CHECK_NOTHROW(WorldScan(plugins, 0x3cu, {}, lenientScan).Finish(lenientScan, nullptr, true));
     const auto city = std::ranges::find(recovered, 0x1a26fu, &WorldspaceSummary::formId);
     REQUIRE(city != recovered.end());
     CHECK(city->parentWorld == 0);

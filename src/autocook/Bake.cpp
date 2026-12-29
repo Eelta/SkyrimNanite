@@ -201,7 +201,7 @@ public:
     }
 };
 
-Selection discover(const BakeRequest& request, Worker& worker) {
+std::vector<world::WorldspaceSummary> enumerate(const BakeRequest& request, Worker& worker) {
     // Use exactly the cooker's plugin order, including Creation Club, ESL and
     // the omitted DynDOLOD slots. Stop at the profile callback before indexing
     // the texture/mesh trees or opening archives a second time.
@@ -221,7 +221,7 @@ Selection discover(const BakeRequest& request, Worker& worker) {
         });
     } catch (const Enumerated&) {}
     for (const auto& warning : warnings) worker.Log("[Warning] Skipped " + warning);
-    return SelectWorlds(request.plan, worlds, LoadVisits(request.previous));
+    return worlds;
 }
 } // namespace
 
@@ -332,11 +332,16 @@ BakeResult Bake(const BakeRequest& request, const std::function<void(const BakeP
             worker.Log("Keeping " + previous->build + " and adding newly visited worlds");
             worlds.clear();
             selection.cook = request.additions;
-        } else if (request.plan.discover) {
-            worker.Report("Finding new lands", 0);
+        } else if (request.plan.discover || (!request.plan.excludeWorlds.empty() && !worlds.empty())) {
+            worker.Report(request.plan.discover ? "Finding new lands" : "Resolving worlds", 0);
             try {
-                selection = discover(request, worker);
-                surveyed = true;
+                const auto enumerated = enumerate(request, worker);
+                if (!request.plan.excludeWorlds.empty())
+                    worlds = FilterExplicitWorlds(request.plan, enumerated);
+                if (request.plan.discover) {
+                    selection = SelectWorlds(request.plan, enumerated, LoadVisits(request.previous));
+                    surveyed = true;
+                }
             } catch (const std::exception& e) {
                 worker.Log(std::string("Warning: could not discover worlds. ") + e.what());
             }
@@ -463,7 +468,9 @@ BakeResult Bake(const BakeRequest& request, const std::function<void(const BakeP
         } else
             for (size_t i = 0; i < count; ++i) problems[i] = attempt(worker, i, double(i) / double(count), 1 / double(count));
         const auto missing = std::ranges::count_if(problems, [](const auto& p) { return !p.empty(); });
-        if (!extend && size_t(missing) == count) throw std::runtime_error(count ? problems.back() : "Nothing to build");
+        if (!extend && size_t(missing) == count)
+            throw std::runtime_error(count ? problems.back()
+                                           : (request.plan.excludeWorlds.empty() ? "Nothing to build" : "All selected worlds were excluded"));
 
         worker.Range(0, 1);
         worker.Report("Finishing", 1);

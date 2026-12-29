@@ -591,7 +591,7 @@ namespace snan::viewer
             DXGI_ADAPTER_DESC desc{};
             if (SUCCEEDED(adapter->GetDesc(&desc))) {
                 m_adapterName = WideToUtf8(desc.Description);
-                m_config.ApplyIndexBudget(desc.DedicatedVideoMemory);
+                m_config.ApplyIndexBudget(desc.DedicatedVideoMemory, QueryVideoMemory().budget);
             }
         }
         if (!InitializeCommon(outError)) {
@@ -672,6 +672,7 @@ namespace snan::viewer
         SetGlowAtlas(nullptr);
         ClearFxCatalog();
         SetTerrain({});
+        SetCellWater({});
         m_land.reset();
         m_vsFx.Reset();
         m_psFx.Reset();
@@ -680,6 +681,7 @@ namespace snan::viewer
         m_csFxCull.Reset();
         m_hiddenFormIdSet.clear();
         m_psGlowBlit.Reset();
+        m_csGlowEncode.Reset();
         m_fallbackGlowSrv.Reset();
         m_fallbackGlowTex.Reset();
         m_fallbackAtlasSrv.Reset();
@@ -868,6 +870,160 @@ namespace snan::viewer
         return true;
     }
 
+    namespace
+    {
+        constexpr UINT kGlowSize = 512u, kGlowMips = 10u;
+        // Blocks of one level. The 4x4, 2x2 and 1x1 levels take a whole block each.
+        constexpr UINT GlowBlocks(UINT mip) { return std::max(1u, (kGlowSize >> mip) / 4u); }
+        static_assert(kGlowSize >> (kGlowMips - 1u) == 1u && GlowBlocks(kGlowMips - 1u) == 1u);
+        constexpr char kGlowSizeText[] = "512u", kGlowMipsText[] = "10u";
+
+        // One texel per 4x4 block. The largest level is on the left and the others are stacked beside it.
+        constexpr char kGlowEncodeCs[] = R"hlsl(
+Texture2D<float4> Src : register(t0);
+RWTexture2D<uint2> Blocks : register(u0);
+static float3 Texel[16];
+static float Weight[16];
+static float LeastError;
+static uint2 Block;
+
+uint Pack565(float3 c)
+{
+    const uint3 q = uint3(saturate(c) * float3(31.0f, 63.0f, 31.0f) + 0.5f);
+    return (q.r << 11) | (q.g << 5) | q.b;
+}
+float3 Unpack565(uint c)
+{
+    return float3((c >> 11) & 31u, (c >> 5) & 63u, c & 31u) / float3(31.0f, 63.0f, 31.0f);
+}
+void Try(float3 a, float3 b)
+{
+    const uint x = Pack565(a), y = Pack565(b);
+    const uint c0 = max(x, y), c1 = min(x, y); // The larger one first selects four colors.
+    const float3 hi = Unpack565(c0), lo = Unpack565(c1);
+    const float3 palette[4] = { hi, lo, lerp(hi, lo, 1.0f / 3.0f), lerp(hi, lo, 2.0f / 3.0f) };
+    float error = 0.0f;
+    uint picks = 0;
+    [loop] for (uint i = 0; i < 16; ++i)
+    {
+        float least = 1e9f;
+        uint pick = 0;
+        [unroll] for (uint k = 0; k < 4; ++k)
+        {
+            // Equal colors select three and a transparent black, so stay on the first.
+            const float3 d = Texel[i] - palette[k];
+            const float e = dot(d, d);
+            if (e < least && (k == 0 || c0 != c1)) { least = e; pick = k; }
+        }
+        error += Weight[i] * least;
+        picks |= pick << (2 * i);
+    }
+    if (error < LeastError)
+    {
+        LeastError = error;
+        Block = uint2(c0 | (c1 << 16), picks);
+    }
+}
+
+[numthreads(8, 8, 1)]
+void main(uint2 id : SV_DispatchThreadID)
+{
+    uint mip = 0, width = SIZE / 4u;
+    uint2 at = id;
+    if (id.x >= width)
+    {
+        at.x -= width;
+        [loop] for (mip = 1; mip < MIPS; ++mip)
+        {
+            width = max(1u, (SIZE >> mip) / 4u);
+            if (at.y < width) break;
+            at.y -= width;
+        }
+    }
+    if (mip == MIPS || any(at >= width)) return;
+
+    float3 mean = 0.0f, dark = 1.0f;
+    uint i;
+    [loop] for (i = 0; i < 16; ++i)
+    {
+        // Levels below 4x4 repeat their last texels.
+        Texel[i] = Src.Load(int3(min(at * 4 + uint2(i & 3, i >> 2), (SIZE >> mip) - 1u), mip)).rgb;
+        // Texels this dark are off, see the noise floor in NaniteDraw.hlsl. Do not let a lit pane beside them lift them.
+        Weight[i] = 1.0f;
+        if (all(Texel[i] <= 0.04f))
+        {
+            Weight[i] = 32.0f;
+            dark = min(dark, Texel[i]);
+        }
+        mean += Texel[i] / 16.0f;
+    }
+    float3x3 spread = 0.0f;
+    [loop] for (i = 0; i < 16; ++i)
+    {
+        const float3 d = Texel[i] - mean;
+        spread += float3x3(d.x * d, d.y * d, d.z * d);
+    }
+    // The line through the colors along which they differ most.
+    float3 axis = spread[0];
+    if (spread[1][1] > spread[0][0]) axis = spread[1];
+    if (spread[2][2] > max(spread[0][0], spread[1][1])) axis = spread[2];
+    [loop] for (i = 0; i < 8; ++i)
+    {
+        axis = mul(spread, axis);
+        axis /= max(max(abs(axis.x), max(abs(axis.y), abs(axis.z))), 1e-20f);
+    }
+    axis /= max(length(axis), 1e-10f);
+    float low = 1e9f, high = -1e9f;
+    [loop] for (i = 0; i < 16; ++i)
+    {
+        const float t = dot(Texel[i] - mean, axis);
+        low = min(low, t);
+        high = max(high, t);
+    }
+    // The ends of the line, slightly inside of them, the dark color itself, then twice the least squares for the best so far.
+    LeastError = 1e9f;
+    const float inset = (high - low) / 16.0f;
+    float3 from = mean + axis * high, to = mean + axis * low;
+    [loop] for (uint attempt = 0; attempt < 5; ++attempt)
+    {
+        if (attempt == 1)
+        {
+            from = mean + axis * (high - inset);
+            to = mean + axis * (low + inset);
+        }
+        else if (attempt == 2)
+        {
+            if (any(dark > 0.04f)) continue;
+            from = mean + axis * high;
+            to = dark;
+        }
+        else if (attempt > 2)
+        {
+            float aa = 0.0f, ab = 0.0f, bb = 0.0f;
+            float3 ax = 0.0f, bx = 0.0f;
+            [loop] for (i = 0; i < 16; ++i)
+            {
+                const uint pick = (Block.y >> (2 * i)) & 3;
+                const float a = pick == 0 ? 1.0f : pick == 1 ? 0.0f : pick == 2 ? 2.0f / 3.0f : 1.0f / 3.0f;
+                const float b = 1.0f - a, w = Weight[i];
+                aa += w * a * a;
+                ab += w * a * b;
+                bb += w * b * b;
+                ax += w * a * Texel[i];
+                bx += w * b * Texel[i];
+            }
+            const float det = aa * bb - ab * ab;
+            if (det <= 1e-4f) break;
+            from = (ax * bb - bx * ab) / det;
+            to = (bx * aa - ax * ab) / det;
+        }
+        Try(from, to);
+    }
+    Blocks[id] = Block;
+}
+)hlsl";
+    }
+
     bool D3D11NaniteRenderer::ReloadShaders(std::string* outError)
     {
         if (!m_device || m_shaderDir.empty()) {
@@ -930,6 +1086,7 @@ namespace snan::viewer
         struct ShaderJob {
             ShaderKind kind{};
             const wchar_t* file{};
+            std::string_view source; // Instead of the file.
             const char* entry{};
             const char* target{};
             std::vector<std::pair<const char*, const char*>> macros;
@@ -956,7 +1113,7 @@ namespace snan::viewer
 
         auto addCs = [&](const wchar_t* file, const char* entry, ComPtr<ID3D11ComputeShader>& dst, const char* feature = nullptr) {
             if (!shouldCompile(file)) return;
-            ShaderJob j{ShaderKind::CS, file, entry, "cs_5_0", {{"NANITE_INDEXED", indexedVal}, {"GRASS_STATS", grassStatsVal}}, std::addressof(dst), nullptr, nullptr};
+            ShaderJob j{ShaderKind::CS, file, {}, entry, "cs_5_0", {{"NANITE_INDEXED", indexedVal}, {"GRASS_STATS", grassStatsVal}}, std::addressof(dst), nullptr, nullptr};
             if (m_config.compactWorkBuffers) j.macros.emplace_back("NANITE_COMPACT_INDEX", indexWindows.c_str());
             if (m_config.reuseGrass) j.macros.emplace_back("NANITE_REUSE", "1");
             if (feature) j.macros.emplace_back(feature, "1");
@@ -965,7 +1122,7 @@ namespace snan::viewer
         auto addVs = [&](const wchar_t* file, const char* entry, ComPtr<ID3D11VertexShader>& dst, bool lit = false, bool alpha = false,
                          const char* feature = nullptr) {
             if (!shouldCompile(file)) return;
-            ShaderJob j{ShaderKind::VS, file, entry, "vs_5_0",
+            ShaderJob j{ShaderKind::VS, file, {}, entry, "vs_5_0",
                         {{"NANITE_INDEXED", indexedVal}, {"NANITE_LIT_MAIN", lit ? "1" : "0"}, {"NANITE_ALPHA_TEST", alpha ? "1" : "0"}},
                         nullptr, std::addressof(dst), nullptr};
             if (feature) j.macros.emplace_back(feature, "1");
@@ -975,12 +1132,15 @@ namespace snan::viewer
         auto addPs = [&](const wchar_t* file, const char* entry, const char* defA, bool a, const char* defB, bool b,
                          ComPtr<ID3D11PixelShader>& dst, const char* feature = nullptr, const char* second = nullptr) {
             if (!shouldCompile(file) && !(drawChanged && std::wstring_view(file) == L"NaniteVisResolve.hlsl")) return;
-            ShaderJob j{ShaderKind::PS, file, entry, "ps_5_0", {{defA, a ? "1" : "0"}, {defB, b ? "1" : "0"}}, nullptr, nullptr, std::addressof(dst)};
+            ShaderJob j{ShaderKind::PS, file, {}, entry, "ps_5_0", {{defA, a ? "1" : "0"}, {defB, b ? "1" : "0"}}, nullptr, nullptr, std::addressof(dst)};
             if (feature) j.macros.emplace_back(feature, "1");
             if (second) j.macros.emplace_back(second, "1");
             jobs.push_back(std::move(j));
         };
 
+        if (!m_csGlowEncode)
+            jobs.push_back({ShaderKind::CS, L"GlowEncodeCS", kGlowEncodeCs, "main", "cs_5_0", {{"SIZE", kGlowSizeText}, {"MIPS", kGlowMipsText}},
+                            std::addressof(m_csGlowEncode), nullptr, nullptr});
         addCs(L"NaniteCullCS.hlsl", "InstanceCullCS", m_csInstanceCull);
         addCs(L"NaniteCullCS.hlsl", "PredictGroupsCS", m_csPredict);
         addCs(L"NaniteCullCS.hlsl", "OriginalCullCS", m_csOriginals);
@@ -1090,9 +1250,11 @@ namespace snan::viewer
                 for (const auto& [k, v] : j.macros) d3dMacros.push_back({k, v});
                 d3dMacros.push_back({nullptr, nullptr});
                 ComPtr<ID3DBlob> errors;
-                const HRESULT hr = D3DCompileFromFile(path.c_str(), d3dMacros.data(), D3D_COMPILE_STANDARD_FILE_INCLUDE,
-                                                      j.entry, j.target, flags, 0,
-                                                      j.blob.ReleaseAndGetAddressOf(), errors.GetAddressOf());
+                const HRESULT hr = j.source.empty() ?
+                    D3DCompileFromFile(path.c_str(), d3dMacros.data(), D3D_COMPILE_STANDARD_FILE_INCLUDE, j.entry, j.target, flags, 0,
+                                       j.blob.ReleaseAndGetAddressOf(), errors.GetAddressOf()) :
+                    D3DCompile(j.source.data(), j.source.size(), nullptr, d3dMacros.data(), nullptr, j.entry, j.target, flags, 0,
+                               j.blob.ReleaseAndGetAddressOf(), errors.GetAddressOf());
                 if (FAILED(hr)) {
                     j.error = "Shader compilation failed: " + WideToUtf8(path.c_str()) + " [" + j.entry + " / " + j.target + "] " + HrToString(hr);
                     if (errors) {
@@ -1787,6 +1949,7 @@ namespace snan::viewer
     {
         m_cellHistory = {};
         SetSurfaceLighting(nullptr, nullptr, nullptr);
+        SetCellWater({});
         m_land.reset();
         m_snowColor = 0;
         ResetStreamingState();
@@ -2688,6 +2851,23 @@ namespace snan::viewer
         }
     }
 
+    bool D3D11NaniteRenderer::SetCellWater(std::span<const float> heights) noexcept
+    {
+        m_cellWater.Reset();
+        if (heights.empty()) return true;
+        if (!m_device || heights.size() != std::size_t(kCellGridSide) * kCellGridSide) return false;
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = desc.Height = kCellGridSide;
+        desc.Format = DXGI_FORMAT_R32_FLOAT;
+        desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_IMMUTABLE;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        const D3D11_SUBRESOURCE_DATA data{heights.data(), kCellGridSide * sizeof(float), 0};
+        ComPtr<ID3D11Texture2D> texture;
+        return SUCCEEDED(m_device->CreateTexture2D(&desc, &data, &texture)) &&
+               SUCCEEDED(m_device->CreateShaderResourceView(texture.Get(), nullptr, &m_cellWater));
+    }
+
     void D3D11NaniteRenderer::SetNormalAtlas(ID3D11ShaderResourceView* primary, ID3D11ShaderResourceView* overflow)
     {
         m_normalAtlasSrv = primary;
@@ -2720,17 +2900,17 @@ namespace snan::viewer
         if (!m_device || !m_context || !m_vsFullscreen || ddsBlobs.empty()) {
             return true;
         }
-        constexpr UINT kGlowSize = 512u;
         const UINT slices = static_cast<UINT>(std::min<std::size_t>(ddsBlobs.size(), 255u));
         if (!m_psGlowBlit) {
+            const D3D_SHADER_MACRO macros[] = { { "SIZE", kGlowSizeText }, {} };
             static constexpr char kBlitPs[] =
                 "Texture2D<float4> Src : register(t0);\n"
                 "SamplerState Smp : register(s0);\n"
                 "float4 main(float4 p : SV_Position) : SV_Target {\n"
-                "    return Src.Sample(Smp, p.xy * (1.0f / 512.0f));\n"
+                "    return Src.Sample(Smp, p.xy * (1.0f / SIZE));\n"
                 "}\n";
             ComPtr<ID3DBlob> code, errs;
-            const HRESULT hr = D3DCompile(kBlitPs, sizeof(kBlitPs) - 1, "GlowBlitPS", nullptr, nullptr,
+            const HRESULT hr = D3DCompile(kBlitPs, sizeof(kBlitPs) - 1, "GlowBlitPS", macros, nullptr,
                 "main", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errs);
             if (FAILED(hr) || FAILED(m_device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(),
                                                                  nullptr, m_psGlowBlit.ReleaseAndGetAddressOf()))) {
@@ -2738,31 +2918,37 @@ namespace snan::viewer
                 return false;
             }
         }
-        D3D11_TEXTURE2D_DESC td{};
-        td.Width = kGlowSize;
-        td.Height = kGlowSize;
-        td.MipLevels = 0; // full mip chain for GenerateMips
-        td.ArraySize = 1u + slices;
-        td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        td.SampleDesc.Count = 1;
-        td.Usage = D3D11_USAGE_DEFAULT;
-        td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-        td.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+        // The shaders only read RGB, so BC1 is enough: an eighth of the size of RGBA8.
+        CD3D11_TEXTURE2D_DESC td(DXGI_FORMAT_BC1_UNORM, kGlowSize, kGlowSize, 1u + slices, kGlowMips);
         ComPtr<ID3D11Texture2D> arrayTex;
         if (FAILED(m_device->CreateTexture2D(&td, nullptr, &arrayTex))) {
             SetError(outError, "Failed to create glow atlas Texture2DArray.");
             return false;
         }
         ComPtr<ID3D11ShaderResourceView> arraySrv;
-        D3D11_SHADER_RESOURCE_VIEW_DESC srvd{};
-        srvd.Format = td.Format;
-        srvd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
-        srvd.Texture2DArray.MostDetailedMip = 0;
-        srvd.Texture2DArray.MipLevels = static_cast<UINT>(-1);
-        srvd.Texture2DArray.FirstArraySlice = 0;
-        srvd.Texture2DArray.ArraySize = td.ArraySize;
+        const CD3D11_SHADER_RESOURCE_VIEW_DESC srvd(D3D11_SRV_DIMENSION_TEXTURE2DARRAY, td.Format, 0, kGlowMips, 0, td.ArraySize);
         if (FAILED(m_device->CreateShaderResourceView(arrayTex.Get(), &srvd, &arraySrv))) {
             SetError(outError, "Failed to create glow atlas SRV.");
+            return false;
+        }
+        // Uncompressed for one map at a time. Its blocks are written as integers and copied as they are.
+        UINT blockRows = 0;
+        for (UINT m = 1; m < kGlowMips; ++m) blockRows += GlowBlocks(m);
+        const CD3D11_TEXTURE2D_DESC plainDesc(DXGI_FORMAT_R8G8B8A8_UNORM, kGlowSize, kGlowSize, 1, kGlowMips,
+            D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, D3D11_USAGE_DEFAULT, 0, 1, 0, D3D11_RESOURCE_MISC_GENERATE_MIPS);
+        const CD3D11_TEXTURE2D_DESC blockDesc(DXGI_FORMAT_R32G32_UINT, GlowBlocks(0) + GlowBlocks(1), std::max(GlowBlocks(0), blockRows),
+            1, 1, D3D11_BIND_UNORDERED_ACCESS);
+        const CD3D11_RENDER_TARGET_VIEW_DESC topLevel(D3D11_RTV_DIMENSION_TEXTURE2D, plainDesc.Format);
+        ComPtr<ID3D11Texture2D> plain, blocks;
+        ComPtr<ID3D11ShaderResourceView> plainSrv;
+        ComPtr<ID3D11RenderTargetView> plainRtv;
+        ComPtr<ID3D11UnorderedAccessView> blocksUav;
+        if (FAILED(m_device->CreateTexture2D(&plainDesc, nullptr, &plain)) ||
+            FAILED(m_device->CreateShaderResourceView(plain.Get(), nullptr, &plainSrv)) ||
+            FAILED(m_device->CreateRenderTargetView(plain.Get(), &topLevel, &plainRtv)) ||
+            FAILED(m_device->CreateTexture2D(&blockDesc, nullptr, &blocks)) ||
+            FAILED(m_device->CreateUnorderedAccessView(blocks.Get(), nullptr, &blocksUav))) {
+            SetError(outError, "Failed to create glow atlas encoder targets.");
             return false;
         }
 
@@ -2777,48 +2963,49 @@ namespace snan::viewer
         m_context->OMSetBlendState(m_bsOpaque.Get(), blendFactor, 0xFFFFFFFFu);
         m_context->VSSetShader(m_vsFullscreen.Get(), nullptr, 0);
         m_context->PSSetShader(m_psGlowBlit.Get(), nullptr, 0);
+        m_context->CSSetShader(m_csGlowEncode.Get(), nullptr, 0);
         ID3D11SamplerState* smp = m_samplerLinearWrap.Get();
         m_context->PSSetSamplers(0, 1, &smp);
+        ID3D11ShaderResourceView* const noSrv = nullptr;
+        ID3D11UnorderedAccessView* const noUav = nullptr;
 
         for (UINT s = 0; s < td.ArraySize; ++s) {
-            D3D11_RENDER_TARGET_VIEW_DESC rtvd{};
-            rtvd.Format = td.Format;
-            rtvd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
-            rtvd.Texture2DArray.MipSlice = 0;
-            rtvd.Texture2DArray.FirstArraySlice = s;
-            rtvd.Texture2DArray.ArraySize = 1;
-            ComPtr<ID3D11RenderTargetView> rtv;
-            if (FAILED(m_device->CreateRenderTargetView(arrayTex.Get(), &rtvd, &rtv))) {
-                continue;
-            }
-            m_context->ClearRenderTargetView(rtv.Get(), black);
-            if (s == 0u) {
-                continue;
-            }
-            const auto& blob = ddsBlobs[s - 1u];
-            if (blob.empty()) {
-                continue;
-            }
+            // Slice 0 and maps that cannot be read stay black.
+            m_context->ClearRenderTargetView(plainRtv.Get(), black);
             ComPtr<ID3D11ShaderResourceView> srcSrv;
-            const HRESULT dhr = DirectX::CreateDDSTextureFromMemoryEx(
-                m_device.Get(), blob.data(), blob.size(), 0,
-                D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0,
-                DirectX::DDS_LOADER_IGNORE_SRGB, nullptr, &srcSrv);
-            if (FAILED(dhr) || !srcSrv) {
-                continue;
+            if (s && !ddsBlobs[s - 1u].empty()) {
+                const auto& blob = ddsBlobs[s - 1u];
+                if (FAILED(DirectX::CreateDDSTextureFromMemoryEx(
+                        m_device.Get(), blob.data(), blob.size(), 0,
+                        D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0,
+                        DirectX::DDS_LOADER_IGNORE_SRGB, nullptr, &srcSrv)))
+                    srcSrv.Reset();
             }
-            ID3D11RenderTargetView* rtvs[1] = { rtv.Get() };
-            m_context->OMSetRenderTargets(1, rtvs, nullptr);
-            ID3D11ShaderResourceView* srvs[1] = { srcSrv.Get() };
-            m_context->PSSetShaderResources(0, 1, srvs);
-            m_context->Draw(3, 0);
+            if (srcSrv) {
+                m_context->OMSetRenderTargets(1, plainRtv.GetAddressOf(), nullptr);
+                m_context->PSSetShaderResources(0, 1, srcSrv.GetAddressOf());
+                m_context->Draw(3, 0);
+                m_context->OMSetRenderTargets(0, nullptr, nullptr);
+                m_context->PSSetShaderResources(0, 1, &noSrv);
+            }
+            m_context->GenerateMips(plainSrv.Get());
+            m_context->CSSetShaderResources(0, 1, plainSrv.GetAddressOf());
+            m_context->CSSetUnorderedAccessViews(0, 1, blocksUav.GetAddressOf(), nullptr);
+            m_context->Dispatch((blockDesc.Width + 7u) / 8u, (blockDesc.Height + 7u) / 8u, 1);
+            m_context->CSSetUnorderedAccessViews(0, 1, &noUav, nullptr);
+            m_context->CSSetShaderResources(0, 1, &noSrv);
+            UINT y = 0;
+            for (UINT m = 0; m < kGlowMips; ++m) {
+                const UINT n = GlowBlocks(m), x = m ? GlowBlocks(0) : 0u;
+                const D3D11_BOX box{ x, y, 0u, x + n, y + n, 1u };
+                m_context->CopySubresourceRegion(arrayTex.Get(), D3D11CalcSubresource(m, s, kGlowMips), 0, 0, 0,
+                                                 blocks.Get(), 0, &box);
+                if (m) y += n;
+            }
         }
-        ID3D11ShaderResourceView* nullSrv[1] = { nullptr };
-        m_context->OMSetRenderTargets(0, nullptr, nullptr);
-        m_context->PSSetShaderResources(0, 1, nullSrv);
         m_context->VSSetShader(nullptr, nullptr, 0);
         m_context->PSSetShader(nullptr, nullptr, 0);
-        m_context->GenerateMips(arraySrv.Get());
+        m_context->CSSetShader(nullptr, nullptr, 0);
 
         m_ownedGlowTex = std::move(arrayTex);
         m_glowAtlasSrv = std::move(arraySrv);
@@ -4880,6 +5067,17 @@ namespace snan::viewer
                 c.lodWaterDepth = {-eq.x / eq.z, -eq.y / eq.z, -eq.w / eq.z, 4.f / 16777215.f};
             }
         }
+        // Elevated rivers and lakes. The shader takes the view ray from the private surface at the same pixel,
+        // which assumes that camera-relative coordinates start at the eye. They do in Skyrim's world pass.
+        // Transforming the game's distant water in float32 moves it by up to 5 D24 steps for some camera directions.
+        // Rounding on both sides can add 2. Eight steps are 3 units of distance at 10,000 units.
+        double waterA{}, waterB{};
+        if (!reversed && m_cellWater && p.repairWaterHorizon && PerspectiveDepth(p.viewProj, waterA, waterB) && waterB < 0 &&
+            std::abs(p.cameraWorldPos.x - p.posAdjust.x) < 0.05f && std::abs(p.cameraWorldPos.y - p.posAdjust.y) < 0.05f &&
+            std::abs(p.cameraWorldPos.z - p.posAdjust.z) < 0.05f) {
+            c.cellWaterEye = {p.posAdjust.x, p.posAdjust.y, p.posAdjust.z, 8.f / 16777215.f};
+            c.cellWaterDepth = {float(waterA - 1.0), float(waterB), 0.f, 0.f};
+        }
         c.skyCurUnjitteredRel = IsZeroMatrix(p.viewProjUnjittered) ? p.viewProj : p.viewProjUnjittered;
         const XMFLOAT4X4& prev = IsZeroMatrix(p.prevViewProjUnjittered) ? c.skyCurUnjitteredRel : p.prevViewProjUnjittered;
         // prevClip = (rel + posAdjust - prevPosAdjust) * prevViewProj
@@ -5044,9 +5242,14 @@ namespace snan::viewer
             if (copyWinners) {
                 ID3D11ShaderResourceView* depthSrvs[2] = { m_ownedSrv.Get(), p.skyrimDepthSRV };
                 m_context->PSSetShaderResources(3, 2, depthSrvs);
+                m_context->PSSetShaderResources(11, 1, m_cellWater.GetAddressOf());
             }
             m_context->PSSetShader(copyWinners ? m_psVisibleDepth.Get() : m_psDepthCopy.Get(), nullptr, 0);
             m_context->Draw(3, 0);
+            if (copyWinners) {
+                ID3D11ShaderResourceView* none = nullptr;
+                m_context->PSSetShaderResources(11, 1, &none);
+            }
         }
 
         ID3D11ShaderResourceView* nullSrvs[5] = {};
@@ -5305,7 +5508,7 @@ namespace snan::viewer
         return XMVectorGetX(XMVector3Dot(n, XMVectorSubtract(XMLoadFloat3(&eye), p0))) > 0.0f;
     }
 
-    std::uint64_t D3D11NaniteRenderer::QueryProcessVideoMemoryBytes() const
+    VideoMemoryBudget D3D11NaniteRenderer::QueryVideoMemory() const
     {
         ComPtr<IDXGIDevice> dxgiDevice;
         ComPtr<IDXGIAdapter> adapter;
@@ -5313,11 +5516,116 @@ namespace snan::viewer
         DXGI_QUERY_VIDEO_MEMORY_INFO info{};
         if (!m_device || FAILED(m_device.As(&dxgiDevice)) || FAILED(dxgiDevice->GetAdapter(&adapter)) || FAILED(adapter.As(&adapter3)) ||
             FAILED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) {
-            return 0;
+            return {};
         }
-        return info.CurrentUsage;
+        return { info.CurrentUsage, info.Budget };
     }
 
+    namespace
+    {
+        // Bits per texel. DXGI_FORMAT lists the uncompressed formats by size.
+        constexpr std::uint32_t TexelBits(DXGI_FORMAT format)
+        {
+            const auto upTo = [format](DXGI_FORMAT last) { return format <= last; };
+            if (format == DXGI_FORMAT_UNKNOWN) return 0;
+            if (upTo(DXGI_FORMAT_R32G32B32A32_SINT)) return 128;
+            if (upTo(DXGI_FORMAT_R32G32B32_SINT)) return 96;
+            if (upTo(DXGI_FORMAT_X32_TYPELESS_G8X24_UINT)) return 64;
+            if (upTo(DXGI_FORMAT_X24_TYPELESS_G8_UINT)) return 32;
+            if (upTo(DXGI_FORMAT_R16_SINT)) return 16;
+            if (upTo(DXGI_FORMAT_A8_UNORM)) return 8;
+            if (upTo(DXGI_FORMAT_R1_UNORM)) return 1;
+            if (upTo(DXGI_FORMAT_R9G9B9E5_SHAREDEXP)) return 32;
+            if (upTo(DXGI_FORMAT_G8R8_G8B8_UNORM)) return 16;
+            if (upTo(DXGI_FORMAT_BC1_UNORM_SRGB)) return 4;
+            if (upTo(DXGI_FORMAT_BC3_UNORM_SRGB)) return 8;
+            if (upTo(DXGI_FORMAT_BC4_SNORM)) return 4;
+            if (upTo(DXGI_FORMAT_BC5_SNORM)) return 8;
+            if (upTo(DXGI_FORMAT_B5G5R5A1_UNORM)) return 16;
+            if (upTo(DXGI_FORMAT_B8G8R8X8_UNORM_SRGB)) return 32;
+            if (upTo(DXGI_FORMAT_BC7_UNORM_SRGB)) return 8;
+            return format == DXGI_FORMAT_B4G4R4A4_UNORM ? 16 : 0; // Video formats are never ours.
+        }
+        constexpr bool BlockCompressed(DXGI_FORMAT f)
+        {
+            return (f >= DXGI_FORMAT_BC1_TYPELESS && f <= DXGI_FORMAT_BC5_SNORM) ||
+                   (f >= DXGI_FORMAT_BC6H_TYPELESS && f <= DXGI_FORMAT_BC7_UNORM_SRGB);
+        }
+    }
+
+    std::uint64_t VideoMemoryBytes(ID3D11Resource* resource)
+    {
+        ComPtr<ID3D11Buffer> buffer;
+        if (resource && SUCCEEDED(resource->QueryInterface(IID_PPV_ARGS(&buffer)))) {
+            D3D11_BUFFER_DESC d{};
+            buffer->GetDesc(&d);
+            return d.Usage == D3D11_USAGE_STAGING ? 0u : d.ByteWidth;
+        }
+        ComPtr<ID3D11Texture2D> texture;
+        if (!resource || FAILED(resource->QueryInterface(IID_PPV_ARGS(&texture)))) return 0;
+        D3D11_TEXTURE2D_DESC d{};
+        texture->GetDesc(&d);
+        if (d.Usage == D3D11_USAGE_STAGING) return 0;
+        std::uint64_t texels = 0;
+        for (UINT m = 0; m < d.MipLevels; ++m) {
+            std::uint64_t w = std::max(1u, d.Width >> m), h = std::max(1u, d.Height >> m);
+            if (BlockCompressed(d.Format)) {
+                w = (w + 3u) & ~3ull;
+                h = (h + 3u) & ~3ull;
+            }
+            texels += w * h;
+        }
+        return texels * TexelBits(d.Format) / 8u * d.ArraySize * d.SampleDesc.Count;
+    }
+
+    VideoMemoryUse D3D11NaniteRenderer::MeasureVideoMemory() const
+    {
+        VideoMemoryUse use;
+        std::vector<ID3D11Resource*> seen; // all held by this renderer or its caller
+        const auto resource = [&](std::uint64_t& bytes, ID3D11Resource* r) {
+            if (!r || std::ranges::find(seen, r) != seen.end()) return;
+            seen.push_back(r);
+            bytes += VideoMemoryBytes(r);
+        };
+        const auto view = [&](std::uint64_t& bytes, ID3D11View* v) {
+            ComPtr<ID3D11Resource> r;
+            if (v) v->GetResource(&r);
+            resource(bytes, r.Get());
+        };
+        const auto buffers = [&](std::uint64_t& bytes, std::initializer_list<const GpuBuffer*> list) {
+            for (const auto* b : list) resource(bytes, b->buffer.Get());
+        };
+        buffers(use.geometry, { &m_vertices, &m_triangles });
+        buffers(use.scene, { &m_clusters, &m_groups, &m_assets, &m_levels, &m_sortedGroups, &m_instances, &m_instanceBounds,
+                             &m_materials, &m_cellMask, &m_residency, &m_streamUploadCmds, &m_streamUploadData });
+        for (auto* v : { m_diffuseAtlasSrv.Get(), m_overflowAtlasSrv.Get() }) view(use.diffuse, v);
+        for (auto* v : { m_normalAtlasSrv.Get(), m_normalOverflowSrv.Get() }) view(use.normals, v);
+        view(use.glow, m_glowAtlasSrv.Get());
+        buffers(use.grass, { &m_grassVertices, &m_grassIndices, &m_grassMeshes, &m_grassYawBounds, &m_grassInstances,
+                             &m_grassDescriptors, &m_grassCellMask, &m_grassVisible, &m_grassArgs, &m_grassStats });
+        resource(use.grass, m_grassIndexBuffer.Get());
+        view(use.grass, m_grass.lodTexture.Get());
+        buffers(use.work, { &m_workState, &m_stats, &m_candidates, &m_clusterScratch, &m_phase2Instances, &m_indirectArgs,
+                            &m_visibleTris, &m_swSurvivors });
+
+        for (ID3D11Resource* r : std::initializer_list<ID3D11Resource*>{ m_colorTex.Get(), m_distantColorTex.Get(), m_distantNormalTex.Get(),
+                                                                         m_depthTex.Get(), m_hizTex.Get(), m_beforeFog.Get() })
+            resource(use.targets, r);
+        buffers(use.targets, { &m_visDepth, &m_visPayload, &m_visPacked });
+        for (auto* v : { m_inspection.srv.Get(), m_ownedSrv.Get(), m_fogBackdropSrv.Get(), m_packedMaskSrv.Get(), m_cellHistory.srv.Get() })
+            view(use.targets, v);
+        for (const auto& t : m_native.targets) view(use.targets, t.srv.Get());
+
+        buffers(use.other, { &m_fx.vertices, &m_fx.materials, &m_sunCasterCells });
+        for (ID3D11Resource* r : std::initializer_list<ID3D11Resource*>{ m_fx.indexBuffer.Get(), m_fx.atlasTex.Get(), m_fx.instanceBuffer.Get(),
+                                                                         m_fallbackAtlasTex.Get(), m_fallbackGlowTex.Get() })
+            resource(use.other, r);
+        for (auto* v : { m_distantSun.srv.Get(), m_lampGrid.Get(), m_specular.Get(), m_specularOverflow.Get(), m_cellWater.Get(),
+                         m_terrainBinding.current, m_terrainBinding.previous,
+                         m_terrain ? m_terrain->GrassHeights(nullptr) : nullptr })
+            view(use.other, v);
+        return use;
+    }
 
     void D3D11NaniteRenderer::Present(bool vsync)
     {

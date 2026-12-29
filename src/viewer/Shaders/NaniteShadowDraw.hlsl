@@ -146,7 +146,7 @@ void PSShadowAlphaTest(ShadowVSOut input)
 {
     const uint slice = input.mat.x;
     const float4 texel = SampleDiffuseAtlas(input.uv, slice);
-    const float alpha = slice > 0 ? texel.a : 1.0f;   // slice 0 = untextured
-    clip(alpha - asfloat(input.mat.y));
+    if (!slice) discard; // No cutout mask, so the card must not cast a solid shadow.
+    clip(texel.a - asfloat(input.mat.y));
 }
 #endif

@@ -153,6 +153,19 @@ uint3 DispatchDims(uint groups)
     return uint3(NANITE_DISPATCH_ROW_GROUPS, (groups + NANITE_DISPATCH_ROW_GROUPS - 1) / NANITE_DISPATCH_ROW_GROUPS, 1);
 }
 
+uint3 EmitDispatchDims(uint groups)
+{
+#if NANITE_INDEXED
+    if (groups > 65535u)
+    {
+        return uint3(NANITE_INDEX_ROW_GROUPS, (groups + NANITE_INDEX_ROW_GROUPS - 1u) / NANITE_INDEX_ROW_GROUPS, 1u);
+    }
+    return uint3(groups, 1u, 1u);
+#else
+    return DispatchDims(groups);
+#endif
+}
+
 // ---------------------------------------------------------------------------
 // Hi-Z screen-space AABB occlusion test.
 // Projects the 8 corners of a mesh-space AABB, picks a mip based on extent and alignment so the rect spans
@@ -1055,25 +1068,29 @@ void BucketPrefixCS(uint gi : SV_GroupIndex)
         IndirectArgs.Store3(ARGS_SW_PAYLOAD, DispatchDims(sw));
 #endif
         const uint survivors = min(WorkState.Load(phaseIdx == 0 ? WS_P1_SURVIVORS : WS_P2_SURVIVORS), SurvivorCapacity);
-        IndirectArgs.Store3(phaseIdx == 0 ? ARGS_P1_EMIT : ARGS_P2_EMIT, DispatchDims(survivors));
+        IndirectArgs.Store3(phaseIdx == 0 ? ARGS_P1_EMIT : ARGS_P2_EMIT, EmitDispatchDims(survivors));
 #ifdef NANITE_COMPACT_INDEX
         [unroll] for (uint i = 1; i < NANITE_COMPACT_INDEX; ++i)
         {
             const bool more = min(gsTotal, VisibleTriCapacity - phaseBase) > i * split;
-            IndirectArgs.Store3(ARGS_SECOND_INDEX_WINDOW_EMIT + (i - 1u) * 12u, DispatchDims(more ? survivors : 0u));
+            IndirectArgs.Store3(ARGS_SECOND_INDEX_WINDOW_EMIT + (i - 1u) * 12u, EmitDispatchDims(more ? survivors : 0u));
         }
 #endif
     }
 }
 
 // ---------------------------------------------------------------------------
-// 6. Triangle emission: one thread group per surviving cluster, one thread per triangle.
+// 6. Triangle emission: one thread group per surviving cluster, up to 128 triangles per group.
 // ---------------------------------------------------------------------------
+#if NANITE_INDEXED
+[numthreads(32, 1, 1)]
+#else
 [numthreads(128, 1, 1)]
+#endif
 void EmitTrianglesCS(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 {
     const uint phaseIdx = Phase - 1;
-    const uint s = LinearGroupIndex(gid);
+    const uint s = EmitGroupIndex(gid);
     const uint n = min(WorkState.Load(phaseIdx == 0 ? WS_P1_SURVIVORS : WS_P2_SURVIVORS), SurvivorCapacity);
     if (s >= n)
     {
@@ -1081,6 +1098,27 @@ void EmitTrianglesCS(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     }
     const uint4 sv = ClusterScratch[s];
     const uint triCount = (sv.z >> 8) & 255u; // clusters contain at most 128 triangles
+#if NANITE_INDEXED
+    const uint bucket = sv.z & 0xFF;
+    const uint first = WorkState.Load(WS_BUCKET_BASE + (phaseIdx * NANITE_MAX_BUCKETS + bucket) * 4) + sv.w;
+    const uint stop = min(triCount, 128u);
+    [loop] for (uint lane = gi; lane < stop; lane += 32u)
+    {
+#ifdef NANITE_COMPACT_INDEX
+        const uint dst = first + lane - Param0; // uint underflow also rejects every triangle before this window
+        if (dst >= IndexWindowSize()) continue;
+#else
+        const uint dst = first + lane;
+        if (dst >= VisibleTriCapacity) continue;
+#endif
+        const uint tri = PackedTriangles[Clusters[sv.y].triangleOffset + lane];
+        // Unique corners recover barycentrics and per-cluster triangle identity.
+        const uint3 local = (DebugMode == DEBUG_WIREFRAME || DebugMode == DEBUG_TRIANGLES)
+            ? uint3(0u, 1u, 2u) + lane * 3u
+            : (uint3(tri, tri >> 8u, tri >> 16u) & 255u);
+        VisibleIndices.Store3(dst * 12u, (s << SURVIVOR_LOCAL_VERTEX_BITS) | local);
+    }
+#else
     if (gi >= triCount)
     {
         return;
@@ -1094,15 +1132,7 @@ void EmitTrianglesCS(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     if (dst < VisibleTriCapacity)
 #endif
     {
-#if NANITE_INDEXED
-        const uint tri = PackedTriangles[Clusters[sv.y].triangleOffset + gi];
-        // Unique corners recover barycentrics and per-cluster triangle identity.
-        const uint3 local = (DebugMode == DEBUG_WIREFRAME || DebugMode == DEBUG_TRIANGLES)
-            ? uint3(0u, 1u, 2u) + gi * 3u
-            : (uint3(tri, tri >> 8u, tri >> 16u) & 255u);
-        VisibleIndices.Store3(dst * 12u, (s << SURVIVOR_LOCAL_VERTEX_BITS) | local);
-#else
         VisibleTris[dst] = uint2(sv.x, (sv.y << 8) | gi);
-#endif
     }
+#endif
 }

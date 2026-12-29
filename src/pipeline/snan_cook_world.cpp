@@ -582,14 +582,18 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
                 wanted.collectTerrainStatics = mountainShadows;
                 wanted.collectStaticLights = staticLights;
                 wanted.seasons = found.season.Active() || !found.moreSeasons.empty();
+                wanted.lenient = mo2.lenient;
                 wanted.swapFiles = shared.swaps;
                 scanning = std::make_unique<Side<Scanned>>(
-                    [wanted, integratedScan, plugins = found.plugins, omitted = found.omittedRecords,
+                    [wanted, integratedScan, lenient = mo2.lenient, plugins = found.plugins, omitted = found.omittedRecords,
                      target = shared.targetWorld, spec = worldSpec, city = cityBuildings] mutable {
                         Scanned result{target, {}};
                         if (const auto parsed = tryParseHexOrDecWorld(spec)) result.world = *parsed;
-                        else if (!spec.empty())
-                            result.world = world::FindWorldspaceId(plugins, spec, omitted);
+                        else if (!spec.empty()) {
+                            std::vector<std::string> warnings;
+                            result.world = world::FindWorldspaceId(plugins, spec, omitted, lenient ? &warnings : nullptr);
+                            for (const auto& warning : warnings) std::cerr << "[Warning] Skipped " << warning << '\n';
+                        }
                         if (result.world != 0x3cu) wanted.cityBuildings = nullptr;
                         if (integratedScan)
                             result.scan = std::make_unique<world::WorldScan>(plugins, result.world, omitted, wanted);

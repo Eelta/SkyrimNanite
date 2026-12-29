@@ -242,6 +242,13 @@ void Contents(const SettingsPanel::View& v, SettingsPanel::Result& r) {
         if (ImGui::IsItemDeactivatedAfterEdit())
             r.changes.push_back({"SkyrimNanite", "GrassBrightness", std::format("{:.2f}", brightness)});
         Hint("Match distant grass brightness to your ENB, Community Shaders, or grass mods.");
+        if (s.nativeGrassLimit > 0.f)
+            ImGui::TextDisabled(s.autoNativeGrassLimit ? "Native grass range up to %.0f units (auto)" :
+                                                        "Native grass limit %.0f units", s.nativeGrassLimit);
+        else
+            ImGui::TextDisabled("Loaded cells left to Skyrim%s", s.autoNativeGrassLimit ? " (auto)" : "");
+        Hint("Auto follows the game's grass fade and each plant's alpha test.\n"
+             "Set NativeGrassLimit in SkyrimNanite_Custom.ini to override it.");
     }
     toggle("Distant fires and waterfalls", s.enableDistantFx, "EnableDistantFX", "Fires, smoke and waterfalls on distant buildings and cliffs.");
     if (v.noiseFound) toggle("Even distant ground", s.evenGroundNoise, "EvenGroundNoise",
