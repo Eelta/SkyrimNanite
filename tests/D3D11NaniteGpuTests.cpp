@@ -6672,30 +6672,15 @@ namespace
         return out;
     }
 
-    // One level of a BC1 array, decoded by the rules of the format.
-    std::vector<Rgb> DecodeBc1(const D3D11_MAPPED_SUBRESOURCE& map, UINT size)
+    // One level of an RGBA8 array, read back to 0..255 floats.
+    std::vector<Rgb> DecodeRgba8(const D3D11_MAPPED_SUBRESOURCE& map, UINT size)
     {
         std::vector<Rgb> out(std::size_t(size) * size);
-        for (UINT by = 0; by < std::max(1u, size / 4); ++by)
-            for (UINT bx = 0; bx < std::max(1u, size / 4); ++bx) {
-                std::uint16_t ends[2];
-                std::uint32_t picks;
-                const auto* block = static_cast<const std::uint8_t*>(map.pData) + by * map.RowPitch + bx * 8;
-                std::memcpy(ends, block, 4);
-                std::memcpy(&picks, block + 4, 4);
-                std::array<Rgb, 4> palette{};
-                for (int e = 0; e < 2; ++e)
-                    palette[e] = { (ends[e] >> 11) * 255.f / 31.f, ((ends[e] >> 5) & 63) * 255.f / 63.f, (ends[e] & 31) * 255.f / 31.f };
-                for (int c = 0; c < 3; ++c) {
-                    const float a = palette[0][c], b = palette[1][c];
-                    palette[2][c] = ends[0] > ends[1] ? (2 * a + b) / 3.f : (a + b) / 2.f;
-                    palette[3][c] = ends[0] > ends[1] ? (a + 2 * b) / 3.f : 0.f;
-                }
-                for (UINT i = 0; i < 16; ++i) {
-                    const UINT x = bx * 4 + (i & 3), y = by * 4 + (i >> 2);
-                    if (x < size && y < size) out[std::size_t(y) * size + x] = palette[(picks >> (2 * i)) & 3];
-                }
-            }
+        for (UINT y = 0; y < size; ++y) {
+            const auto* row = static_cast<const std::uint8_t*>(map.pData) + y * map.RowPitch;
+            for (UINT x = 0; x < size; ++x)
+                out[std::size_t(y) * size + x] = { float(row[x * 4 + 0]), float(row[x * 4 + 1]), float(row[x * 4 + 2]) };
+        }
         return out;
     }
 
@@ -6707,7 +6692,7 @@ namespace
     }
 }
 
-TEST_CASE("Glow maps become a full size BC1 atlas that keeps panes sharp and frames dark", "[stage1][gpu][glow][vram]")
+TEST_CASE("Glow maps build an RGBA8 atlas with adaptive resolution and zero dark-frame bleed", "[stage1][gpu][glow][vram]")
 {
     auto r = MakeRenderer(64, 64);
     struct Source
@@ -6737,7 +6722,7 @@ TEST_CASE("Glow maps become a full size BC1 atlas that keeps panes sharp and fra
     REQUIRE(SUCCEEDED(resource.As(&atlas)));
     D3D11_TEXTURE2D_DESC d{};
     atlas->GetDesc(&d);
-    CHECK(d.Format == DXGI_FORMAT_BC1_UNORM);
+    CHECK(d.Format == DXGI_FORMAT_R8G8B8A8_UNORM);
     CHECK(d.Width == 512u);
     CHECK(d.Height == 512u);
     CHECK(d.MipLevels == 10u);
@@ -6747,18 +6732,15 @@ TEST_CASE("Glow maps become a full size BC1 atlas that keeps panes sharp and fra
     CHECK(view.Texture2DArray.MipLevels == 10u);
     CHECK(view.Texture2DArray.ArraySize == d.ArraySize);
 
-    // An eighth of what the same levels take as RGBA8. At the limit of 255 maps that is 341 -> 43 MiB.
-    std::uint64_t plain = 0;
-    for (UINT size = 512; size; size /= 2) plain += 4ull * size * size;
+    std::uint64_t plain512 = 0;
+    for (UINT size = 512; size; size /= 2) plain512 += 4ull * size * size;
     const auto bytes = r->MeasureVideoMemory().glow;
     CHECK(bytes == VideoMemoryBytes(atlas.Get()));
-    CHECK(bytes == d.ArraySize * 174776ull);
-    CHECK(bytes * 7 < plain * d.ArraySize);
-    CHECK((plain * 256) >> 20 == 341u);
-    CHECK((bytes / d.ArraySize * 256) >> 20 == 42u);
+    CHECK(bytes == plain512 * d.ArraySize);
 
     d.Usage = D3D11_USAGE_STAGING;
     d.BindFlags = 0;
+    d.MiscFlags = 0;
     d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
     ComPtr<ID3D11Texture2D> copy;
     REQUIRE(SUCCEEDED(r->Device()->CreateTexture2D(&d, nullptr, &copy)));
@@ -6767,7 +6749,7 @@ TEST_CASE("Glow maps become a full size BC1 atlas that keeps panes sharp and fra
         D3D11_MAPPED_SUBRESOURCE map{};
         const auto index = D3D11CalcSubresource(mip, slice, d.MipLevels);
         REQUIRE(SUCCEEDED(r->Context()->Map(copy.Get(), index, D3D11_MAP_READ, 0, &map)));
-        auto texels = DecodeBc1(map, 512u >> mip);
+        auto texels = DecodeRgba8(map, 512u >> mip);
         r->Context()->Unmap(copy.Get(), index);
         return texels;
     };
@@ -6798,18 +6780,34 @@ TEST_CASE("Glow maps become a full size BC1 atlas that keeps panes sharp and fra
             }
             const double rms = std::sqrt(square / double(3 * texels.size()));
             worst = std::max(worst, rms);
-            // The best possible blocks for this pattern are off by up to 5.8, at the fifth level.
-            CHECK(rms < 6.5);
-            for (float c : mean) CHECK(std::abs(c) < 4.f);
-            // Whatever is off in the map stays under the shader's threshold, also right beside a pane.
+            CHECK(rms < 2.0);
+            for (float c : mean) CHECK(std::abs(c) < 1.5f);
             if (mip == 0) CHECK(dark > texels.size() / 8);
-            // What rounding adds there is less than one step of 255 once the threshold is subtracted.
-            CHECK(brightest / 255.0 < 0.04 + 0.96 / 255.0);
+            CHECK(brightest / 255.0 < 0.04);
             if (mip + 1 < d.MipLevels) reference = HalfSize(reference, 512u >> mip);
         }
-        std::printf("[glow] %ux%u -> BC1 512x512, worst level rms %.2f/255\n", sources[i].w, sources[i].h, worst);
+        std::printf("[glow] %ux%u -> RGBA8 512x512, worst level rms %.2f/255\n", sources[i].w, sources[i].h, worst);
     }
-    std::printf("[glow] %zu maps in %.1f ms, %.2f MiB instead of %.2f\n", files.size(), ms, bytes / 1048576., plain * d.ArraySize / 1048576.);
+    std::printf("[glow] %zu maps in %.1f ms, %.2f MiB\n", files.size(), ms, bytes / 1048576.);
+
+    // Heavy modlists (>16 maps) automatically step down to 256x256 RGBA8 to cap VRAM (17.3 MiB for 51 maps).
+    std::vector<std::vector<std::uint8_t>> many(17, files[0]);
+    REQUIRE(r->UploadGlowAtlas(many, &error));
+    REQUIRE(r->GlowAtlas());
+    resource.Reset();
+    atlas.Reset();
+    r->GlowAtlas()->GetResource(&resource);
+    REQUIRE(SUCCEEDED(resource.As(&atlas)));
+    atlas->GetDesc(&d);
+    CHECK(d.Format == DXGI_FORMAT_R8G8B8A8_UNORM);
+    CHECK(d.Width == 256u);
+    CHECK(d.Height == 256u);
+    CHECK(d.MipLevels == 9u);
+    CHECK(d.ArraySize == 18u);
+    std::uint64_t plain256 = 0;
+    for (UINT size = 256; size; size /= 2) plain256 += 4ull * size * size;
+    CHECK(r->MeasureVideoMemory().glow == plain256 * 18u);
+    CHECK((plain256 * 52u) >> 20 == 17u);
 
     // No maps at all, and an atlas from outside, replace it.
     REQUIRE(r->UploadGlowAtlas({}, &error));
@@ -8778,6 +8776,173 @@ TEST_CASE("Incompatible PhysicalSky shader retries native lighting without PHYSI
     CHECK(error.contains("PhysicalSky skipped"));
 }
 
+TEST_CASE("Incompatible SnowCover shader retries native lighting without SNAN_SNOW_COVER", "[stage1][gpu][external][lighting]")
+{
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    test::MakeDevice(device, context);
+
+    TempDir host("snan_snowcover_retry");
+    WriteTestHostShaders(host.path / "Common");
+    {
+        std::ofstream shared(host.path / "Common/SharedData.hlsli", std::ios::app);
+        shared << "\n// SnowCoverSettings snowCoverSettings;\n";
+    }
+    std::filesystem::create_directories(host.path / "SnowCover");
+    std::ofstream(host.path / "SnowCover/SnowCover.hlsli")
+        << "// ApplySnowBase( ApplySnowFoliage(\n#error incompatible SnowCover API\n";
+
+    D3D11NaniteRenderer r;
+    RendererConfig cfg;
+    cfg.width = cfg.height = 64;
+    std::string error;
+    REQUIRE(r.InitializeExternal(device.Get(), context.Get(), cfg, StandaloneShaders(SNAN_SHADER_DIR), &error));
+
+    error.clear();
+    const bool loaded = r.LoadNativeLighting(std::filesystem::path(PROJECT_ROOT) / "src/viewer", host.path, &error);
+    INFO(error);
+    REQUIRE(loaded);
+    CHECK(r.NativeLightingLoaded());
+    CHECK_FALSE(r.NativeSnowCoverCompiled());
+    CHECK(error.contains("SnowCover skipped"));
+}
+
+TEST_CASE("Stage1: distant tree sway bends TREE crowns above base while keeping roots and statics fixed", "[stage1][gpu][sway]")
+{
+    auto r = MakeRenderer(192, 192);
+    // Vertical trunk strip: x in [-16, 16], z in [0, 900] (base pinned at z = 0, crown at z = 900).
+    SnanAsset post;
+    SnanMaterialRecord m;
+    m.flags = kMaterialFlagDoubleSided;
+    m.baseColor[0] = 0.20f;
+    m.baseColor[1] = 0.85f;
+    m.baseColor[2] = 0.25f;
+    m.baseColor[3] = 1.0f;
+    post.materials.push_back(m);
+
+    const float coords[4][3] = {
+        { -16.f, 0.f,   0.f },
+        {  16.f, 0.f,   0.f },
+        {  16.f, 0.f, 900.f },
+        { -16.f, 0.f, 900.f }
+    };
+    for (int i = 0; i < 4; ++i) {
+        SnanGpuVertex v{};
+        v.pos[0] = coords[i][0];
+        v.pos[1] = coords[i][1];
+        v.pos[2] = coords[i][2];
+        v.octNormal = EncodeOctahedralSnorm16(0.f, -1.f, 0.f);
+        v.octTangent = EncodeOctahedralSnorm16(1.f, 0.f, 0.f);
+        v.colorRgba8 = 0xFFFFFFFFu;
+        post.vertices.push_back(v);
+    }
+    post.packedTriangles = { 0u | (1u << 8) | (2u << 16), 0u | (2u << 8) | (3u << 16) };
+
+    SnanGpuGroup g{};
+    g.center[0] = 0.f; g.center[1] = 0.f; g.center[2] = 450.f;
+    g.radius = 460.f;
+    g.error = FLT_MAX;
+    g.clusterCount = 1u;
+    post.groups.push_back(g);
+
+    SnanGpuCluster c{};
+    c.center[0] = 0.f; c.center[1] = 0.f; c.center[2] = 450.f;
+    c.radius = 460.f;
+    c.aabbMin[0] = -16.f; c.aabbMin[1] = -1.f; c.aabbMin[2] = 0.f;
+    c.aabbMax[0] =  16.f; c.aabbMax[1] =  1.f; c.aabbMax[2] = 900.f;
+    c.refinedGroup = -1;
+    c.packedCounts = PackClusterCounts(4u, 2u);
+    c.packedMeta = PackClusterMeta(0u, 0u, kClusterFlagDoubleSided);
+    c.packedCone = 0x7F000000u;
+    post.clusters.push_back(c);
+
+    SnanSubmeshRecord sub{};
+    sub.groupCount = 1u;
+    sub.clusterCount = 1u;
+    sub.levelCount = 1u;
+    std::memcpy(sub.aabbMin, c.aabbMin, sizeof(c.aabbMin));
+    std::memcpy(sub.aabbMax, c.aabbMax, sizeof(c.aabbMax));
+    post.submeshes.push_back(sub);
+    std::memcpy(post.aabbMin, c.aabbMin, sizeof(c.aabbMin));
+    std::memcpy(post.aabbMax, c.aabbMax, sizeof(c.aabbMax));
+    post.boundingSphere[2] = 450.f;
+    post.boundingSphere[3] = 460.f;
+
+    Scene sc;
+    sc.assets.push_back(std::move(post));
+    // Left: non-tree static post at x = -220. Right: TREE placement at x = +220.
+    SceneInstance statInst{};
+    statInst.assetIndex = 0u;
+    XMStoreFloat4x4(&statInst.world, XMMatrixTranslation(-220.f, 0.f, 0.f));
+    statInst.treePlacement = false;
+    sc.instances.push_back(statInst);
+
+    SceneInstance treeInst{};
+    treeInst.assetIndex = 0u;
+    XMStoreFloat4x4(&treeInst.world, XMMatrixTranslation(220.f, 0.f, 0.f));
+    treeInst.treePlacement = true;
+    sc.instances.push_back(treeInst);
+
+    std::string err;
+    REQUIRE(UploadScene(*r, sc, &err));
+    const Camera cam = MakeCamera({ 0.f, -1500.f, 450.f }, { 0.f, 1.f, 0.f });
+
+    auto renderWind = [&](XMFLOAT4 wind) {
+        RenderSettings s;
+        s.enableHiZ = false;
+        s.enableBackfaceCone = false;
+        s.treeWind = wind;
+        const auto st = RenderAndRead(*r, cam, s, 1);
+        REQUIRE(st.valid);
+        REQUIRE(st.VisibleTriangles() == 4u);
+        std::vector<std::uint32_t> rgba;
+        REQUIRE(r->ReadbackColorRgba8(rgba));
+        return rgba;
+    };
+
+    auto diffRegion = [](const std::vector<std::uint32_t>& a, const std::vector<std::uint32_t>& b,
+                         int x0, int x1, int y0, int y1) {
+        std::size_t changed = 0;
+        for (int y = y0; y < y1; ++y)
+            for (int x = x0; x < x1; ++x)
+                if (a[static_cast<std::size_t>(y) * 192u + static_cast<std::size_t>(x)] !=
+                    b[static_cast<std::size_t>(y) * 192u + static_cast<std::size_t>(x)])
+                    ++changed;
+        return changed;
+    };
+
+    const auto imgStill = renderWind({ 0.f, 0.f, 0.f, 0.f });
+    const auto imgZeroAmp = renderWind({ 1.f, 0.f, 0.f, 2.5f });
+    const auto imgWind1 = renderWind({ 1.f, 0.f, 80.f, 1.2f });
+    const auto imgWind2 = renderWind({ 1.f, 0.f, 80.f, 3.8f });
+
+    // Zero amplitude produces a bit-exact static frame.
+    CHECK(diffRegion(imgStill, imgZeroAmp, 0, 192, 0, 192) == 0u);
+    // Left half (static post, treePlacement=false) is completely untouched by wind.
+    CHECK(diffRegion(imgStill, imgWind1, 0, 96, 0, 192) == 0u);
+    CHECK(diffRegion(imgStill, imgWind2, 0, 96, 0, 192) == 0u);
+    // Right half upper crown (TREE placement) visibly sways and varies over time (either time sample
+    // may be near a zero-crossing of the tree's deterministic phase, so check peak displacement too).
+    const auto d1 = diffRegion(imgStill, imgWind1, 96, 192, 0, 110);
+    const auto d2 = diffRegion(imgStill, imgWind2, 96, 192, 0, 110);
+    CHECK(std::max(d1, d2) > 40u);
+    CHECK(diffRegion(imgWind1, imgWind2, 96, 192, 0, 110) > 40u);
+    // Right half root rows at z ~ 0 stay pinned with zero detachment even at peak deflection.
+    CHECK(diffRegion(imgStill, imgWind1, 96, 192, 165, 192) == 0u);
+    CHECK(diffRegion(imgStill, imgWind2, 96, 192, 165, 192) == 0u);
+
+    // With Hi-Z enabled across consecutive frames, swaying crowns must never be culled by rest-pose bounds.
+    RenderSettings hiZSettings;
+    hiZSettings.enableHiZ = true;
+    hiZSettings.enableBackfaceCone = false;
+    hiZSettings.treeWind = { 1.f, 0.f, 80.f, 1.2f };
+    REQUIRE(RenderAndRead(*r, cam, hiZSettings, 1).VisibleTriangles() == 4u);
+    hiZSettings.treeWind.w = 3.8f;
+    const auto stHiZ = RenderAndRead(*r, cam, hiZSettings, 1);
+    REQUIRE(stHiZ.valid);
+    CHECK(stHiZ.VisibleTriangles() == 4u);
+}
+
 // Upscalers leave the game's targets at display size and draw the scene into their top-left corner. Whatever that
 // view draws must be what targets of its own size would get, texel for texel, with nothing outside it.
 TEST_CASE("A render-scale view inside display-size targets matches targets of its own size exactly", "[stage1][gpu][external][upscaling]")
@@ -9114,7 +9279,11 @@ TEST_CASE("Compile the installed Community Shaders resolve", "[.][community-ligh
     const std::string layout{std::istreambuf_iterator<char>(shared), {}};
     const bool lodSliders = layout.contains("float LODObjectBrightness;") && layout.contains("float LODObjectGamma;") &&
                             fs::exists(fs::path(host) / "Features/LODBlending.ini");
-    CAPTURE(lodSliders);
+    std::ifstream snowFile(fs::path(host) / "SnowCover/SnowCover.hlsli");
+    const std::string snowApi = snowFile ? std::string{std::istreambuf_iterator<char>(snowFile), {}} : std::string{};
+    const bool hasSnowCover = layout.contains("SnowCoverSettings snowCoverSettings") &&
+                              snowApi.contains("ApplySnowBase(") && snowApi.contains("ApplySnowFoliage(");
+    CAPTURE(lodSliders, hasSnowCover);
     // Open Shaders decides on linear lighting in its own Color.hlsli. No Community or Bottled Shaders may look like it.
     std::ifstream colorFile(fs::path(host) / "Common/Color.hlsli");
     const bool dynamicLinear = std::string{std::istreambuf_iterator<char>(colorFile), {}}.contains("float3 DiffuseToWorking(");
@@ -9124,15 +9293,28 @@ TEST_CASE("Compile the installed Community Shaders resolve", "[.][community-ligh
         contract += std::format("\n#if {}defined(SNAN_DYNAMIC_LL)\n#error Wrong kind of linear lighting\n#endif", dynamicLinear ? "!" : "");
         contract += std::format("\n#if {}defined(SNAN_LOD_OBJECT)\n#error Expected the host's LOD brightness only where it is active\n#endif",
                                 lodSliders && !std::string_view(config).contains("\"LODBlending\":true") ? "!" : "");
+        const bool expectSnow = hasSnowCover && !std::string_view(config).contains("\"SnowCover\":true");
+        contract += std::format("\n#if {}defined(SNAN_SNOW_COVER)\n#error Expected SnowCover only where installed and enabled\n#endif",
+                                expectSnow ? "!" : "");
         std::ofstream(settings) << config;
         // Assert the permutation too. An ignored user setting could otherwise
         // compile the exact same shader twice and still pass both checks.
         std::ofstream(plugin / "Shaders/CommunityLighting.hlsl") << contract << '\n'
             << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
+        std::string warnings;
+        UINT mipBiasRow = 36;
+        bool snowCompiled = false;
+        const auto compiled = CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings, &snowCompiled);
+        INFO(error);
+        INFO(warnings);
+        REQUIRE(compiled.has_value());
+        CHECK(snowCompiled == expectSnow);
+        CHECK(warnings.empty());
         const bool loaded = renderer->LoadNativeLighting(plugin, host, &error);
         INFO(error);
         REQUIRE(loaded);
         CHECK(renderer->NativeLightingLoaded());
+        CHECK(renderer->NativeSnowCoverCompiled() == expectSnow);
     };
     // 1.x reads its LL switch at runtime. 2.x also has compile-time permutations.
     if (dynamicLinear) {
@@ -9177,6 +9359,103 @@ TEST_CASE("Compile the installed Community Shaders resolve", "[.][community-ligh
 #endif)");
     }
     check(R"({"Disable at Boot":{"LODBlending":true}})", "");
+    check(R"({"Disable at Boot":{"SnowCover":true}})", "");
     CHECK_FALSE(renderer->LoadNativeLighting(plugin, plugin / "missing", &error));
     CHECK_FALSE(renderer->NativeLightingLoaded());
+}
+
+TEST_CASE("Vanilla R11G11B10_FLOAT main target supports CaptureBeforeFog and RepairWaterHorizon without double fog",
+          "[stage1][gpu][fog][r11g11b10]")
+{
+    auto host = MakeRenderer(128, 128);
+    ID3D11Device* dev = host->Device();
+    ID3D11DeviceContext* ctx = host->Context();
+    D3D11NaniteRenderer renderer;
+    RendererConfig cfg;
+    cfg.width = 256;
+    cfg.height = 144;
+    std::string error;
+    REQUIRE(renderer.InitializeExternal(dev, ctx, cfg, std::filesystem::path(PROJECT_ROOT) / "src/viewer/Shaders", &error));
+
+    Scene scene = BuildSingleHeroFlyInScene();
+    const auto& s = scene.assets.at(0).boundingSphere;
+    scene.instances.at(0) = PlaceInstance(0, -s[0], 900.f - s[1], -s[2], 0.f, 1.f);
+    REQUIRE(UploadScene(renderer, scene, &error));
+
+    constexpr UINT w = 256, h = 144;
+    auto color = MakeColorTarget(dev, w, h, DXGI_FORMAT_R11G11B10_FLOAT);
+    auto depth = MakeDepthTarget(dev, w, h);
+    auto post = MakeDepthTarget(dev, w, h);
+
+    const auto view = XMMatrixLookToRH(XMVectorZero(), XMVectorSet(0.f, 1.f, 0.f, 0.f), XMVectorSet(0.f, 0.f, 1.f, 0.f));
+    const auto proj = XMMatrixPerspectiveFovRH(XM_PIDIV4, float(w) / float(h), 15.f, 353840.f);
+    ExternalRenderParams p{};
+    p.mainRTV = color.rtv.Get();
+    p.skyrimDSV = depth.dsv.Get();
+    p.skyrimDepthSRV = depth.srv.Get();
+    p.postZCopyDSV = post.dsv.Get();
+    p.rtWidth = w;
+    p.rtHeight = h;
+    p.viewport = {0.f, 0.f, float(w), float(h), 0.f, 1.f};
+    p.zNear = 15.f;
+    p.projY = 1.f / std::tan(XM_PIDIV4 * 0.5f);
+    p.enableHiZ = false;
+    p.sceneDepthHiZ = false;
+    p.repairWaterHorizon = true;
+    p.fogNear = 0.f;
+    p.fogFar = 0.f;
+    XMStoreFloat4x4(&p.view, view);
+    XMStoreFloat4x4(&p.viewProj, view * proj);
+    p.viewProjUnjittered = p.prevViewProj = p.prevViewProjUnjittered = p.viewProj;
+
+    SimImagePass image(dev, w, h);
+    constexpr float fogTint[4]{0.72f, 0.80f, 0.94f, 1.0f};
+    constexpr float bgTint[4]{0.05f, 0.05f, 0.05f, 1.0f};
+
+    std::vector<std::uint32_t> packedOut, copyOut;
+    for (const bool packed : {false, true}) {
+        CAPTURE(packed);
+        ctx->ClearState();
+        ctx->ClearDepthStencilView(depth.dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+        ctx->ClearDepthStencilView(post.dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+        ctx->ClearRenderTargetView(color.rtv.Get(), bgTint);
+        REQUIRE(renderer.RenderIntoExternalTargets(p));
+        ctx->ClearState();
+        ctx->CopyResource(post.tex.Get(), depth.tex.Get());
+        const auto rawDepth = ReadTexels32(dev, ctx, depth.tex.Get());
+        const auto beforeFog = ReadTexels32(dev, ctx, color.tex.Get());
+
+        // Populate kSNOW_SWAP (t0) directly from the R11G11B10_FLOAT kMAIN target, matching vanilla Skyrim SE.
+        ctx->CopyResource(image.inputs[0].tex.Get(), color.tex.Get());
+        const float zero[4]{};
+        for (int j = 1; j < 4; ++j)
+            ctx->ClearRenderTargetView(image.inputs[j].rtv.Get(), zero);
+
+        REQUIRE(renderer.CaptureBeforeFog(color.rtv.Get(), packed ? color.srv.Get() : nullptr));
+        CHECK(renderer.HasFogMask() == packed);
+
+        // Simulate vanilla ISSAOCompositeFog overwriting kMAIN with bright blue-white fog.
+        ctx->ClearRenderTargetView(color.rtv.Get(), fogTint);
+        const auto fogged = ReadTexels32(dev, ctx, color.tex.Get());
+        REQUIRE(renderer.RepairWaterHorizon(color.rtv.Get(), depth.dsv.Get(), p.viewport, post.srv.Get(), &image.fog));
+        CHECK_FALSE(renderer.RepairWaterHorizon(color.rtv.Get(), depth.dsv.Get(), p.viewport, post.srv.Get(), &image.fog));
+        const auto repaired = ReadTexels32(dev, ctx, color.tex.Get());
+
+        std::size_t nanitePixels = 0, repairedPixels = 0, skyUntouched = 0;
+        for (std::size_t i = 0; i < std::size_t(w) * h; ++i) {
+            if ((rawDepth[i] & 0xffffffu) < 0xffffffu) {
+                ++nanitePixels;
+                if (repaired[i] != fogged[i]) ++repairedPixels;
+            } else if (repaired[i] == fogged[i]) {
+                ++skyUntouched;
+            }
+        }
+        CHECK(nanitePixels > 500u);
+        CHECK(repairedPixels == nanitePixels);
+        CHECK(skyUntouched > 500u);
+        (packed ? packedOut : copyOut) = repaired;
+    }
+    // Packed CSCompareRGB mask and classic R11G11B10_FLOAT m_beforeFog copy must agree identically.
+    CHECK(packedOut == copyOut);
+    CHECK(renderer.DrainDebugMessages().empty());
 }

@@ -6736,3 +6736,43 @@ TEST_CASE("Config::DrawFilterReady keeps per-object handoff active when ExcludeT
     CHECK_FALSE(cfg.DrawFilterReady(kTrees, kObjects, kTrees));
     CHECK_FALSE(cfg.DrawFilterReady(0u, kObjects, kTrees));
 }
+
+TEST_CASE("Config loads TreeSway, TreeSwayStrength, and CSSnowCover with bounds and preset hashing",
+          "[config][sway][snow]") {
+    const auto dir = std::filesystem::temp_directory_path() / ("snan_cfg_sway_snow_" + std::to_string(::GetCurrentProcessId()));
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const auto ini = dir / "SkyrimNanite.ini";
+    {
+        std::ofstream out(ini);
+        out << "[SkyrimNanite]\n";
+    }
+    const auto def = Config::Load(ini);
+    REQUIRE(def.has_value());
+    CHECK(def->treeSway);
+    CHECK(def->treeSwayStrength == 1.0f);
+    CHECK(def->csSnowCover);
+    const auto defaultHash = def->BenchmarkPreset();
+
+    {
+        std::ofstream out(ini);
+        out << "[SkyrimNanite]\nTreeSway=false\nTreeSwayStrength=2.25\nCSSnowCover=false\n";
+    }
+    const auto modified = Config::Load(ini);
+    REQUIRE(modified.has_value());
+    CHECK_FALSE(modified->treeSway);
+    CHECK(modified->treeSwayStrength == 2.25f);
+    CHECK_FALSE(modified->csSnowCover);
+    CHECK(modified->BenchmarkPreset() != defaultHash);
+
+    {
+        std::ofstream out(ini);
+        out << "[SkyrimNanite]\nTreeSwayStrength=99.0\n";
+    }
+    const auto clamped = Config::Load(ini);
+    REQUIRE(clamped.has_value());
+    CHECK(clamped->treeSwayStrength == 1.0f);
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}

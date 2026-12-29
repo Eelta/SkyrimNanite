@@ -4,25 +4,27 @@ UE5 Nanite-inspired virtualized meshlet DAGs, continuous screen-space error LOD,
 
 ## One-click mod
 
-Version 0.3.0 adds three opt-in experimental renderer features — clustered
+Version 0.3.1 replaces `UploadGlowAtlas`'s `0.2.6–0.3.0` compute BC1 encoder and
+cross-format `R32G32_UINT → BC1` subresource copies (the primary suspect behind `0.2.6+`
+exterior-load freezes / `DXGI_ERROR_DEVICE_HUNG`) with the proven `0.2.5`-style `RGBA8`
++ `GenerateMips` path using adaptive `512×512` / `256×256` sizing (`17.0 MiB` on LoreRim
+for 50 glow maps), fixes pure-vanilla Skyrim SE (`bUse64bitsHDRRenderTarget=0`,
+`R11G11B10_FLOAT` `kMAIN`) double blue fog, adds **3D Distant Tree Sway** (`TreeSway=true`,
+live weather wind with sway-padded culling bounds) and **Community Shaders Snow Cover**
+integration (`CSSnowCover=true`), fixes dark backlit distant pine trees under CS
+`NativeLighting=true`, updates opt-in **Virtual Terrain** (`VirtualTerrain=false` default)
+with CS `1.9.1/2.1.3` terrain shading, DLC worldspaces (Solstheim, Forgotten Vale, Soul
+Cairn, Apocrypha) in the cooker/WARP suite, and continuous travel, and embeds Win32
+`VERSIONINFO` metadata in all shipped binaries. Existing `0.2.1–0.3.0` caches are reused
+without rebuilding when mods and build settings stay unchanged.
+
+Version 0.3.0 added three opt-in experimental renderer features — clustered
 **Virtual Terrain** (`VirtualTerrain=false`), the updated adaptive/coverage
 **Software Rasterizer** (`SoftwareRaster=false`), and **Active-Cell CS Static
-Nanite** (`ActiveCellStaticNanite=false`, AE + Community Shaders) — all off by
-default so existing 0.2.1–0.2.7 caches work without rebuilding when mods and
-build settings stay unchanged.
-
-0.3.0 also adds `ExcludeTrees=true` under `[Exclusions]` (pair with
-`SuppressVanillaTreeLOD=false` to keep vanilla/CS billboard trees while keeping
-per-object handoff on buildings and rocks), smooths the `NativeGrassLimit=auto`
-distant-to-native grass cross-fade to eliminate the moving bare-ground grass
-transition ring, prevents `Ctrl+Shift+F9` from
-leaking Quick Load (including after Alt-Tab), retries the startup builder
-automatically after a broken plugin is fixed in place, adds `GetDeviceRemovedReason()`
-diagnostics during exterior GPU activation, adds PGPatcher
-landscape path support (existing PGPatcher caches should use **Rebuild at the
-next launch** in the settings panel to pick up the fixed landscape textures),
-and adds unique-transform handoff for persistent/FullLOD DynDOLOD duplicate
-references. See the [INI examples](package/SKSE/Plugins/SkyrimNanite.ini).
+Nanite** (`ActiveCellStaticNanite=false`, AE + Community Shaders) — along with
+`ExcludeTrees=true`, smooth `NativeGrassLimit=auto` grass cross-fade, `Ctrl+Shift+F9`
+Quick-Load prevention, PGPatcher landscape paths, and unique-transform DynDOLOD handoff.
+See the [INI examples](package/SKSE/Plugins/SkyrimNanite.ini).
 
 Install one zip with Mod Organizer 2 or Vortex and start the game. The
 first launch builds the distance from the installed mods in a small window,

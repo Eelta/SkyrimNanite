@@ -1931,7 +1931,7 @@ void CheckJoinedMaterials(D3D11NaniteRenderer& renderer, VirtualTerrainPass& ter
     CHECK(first == depth.end());
 
     // Sky must keep the original clear value in every target. Covered
-    // pixels write opaque albedo, a vertical vertex normal and no glow,
+    // pixels write the landscape class, a vertical vertex normal and no glow,
     // extra tint or specular. The sampled normal and diffuse RGB can vary.
     const auto check = [&]<class T>(unsigned i, T mask, T value) {
         CAPTURE(i);
@@ -1945,7 +1945,7 @@ void CheckJoinedMaterials(D3D11NaniteRenderer& renderer, VirtualTerrainPass& ter
         CAPTURE(index);
         CHECK(mismatch.in1 == pixels.end());
     };
-    check(0, 0xff000000u, 0xff000000u);
+    check(0, 0xff000000u, 0xf2000000u);
     check(1, 0xffffffff00000000ull, 0ull);
     check(2, 0xffffffffu, 0u);
     check(3, 0xffffffffu, 0x00ffffffu);
@@ -1984,7 +1984,7 @@ void CheckTerrainMaterials(D3D11NaniteRenderer& renderer, VirtualTerrainPass& te
     const auto color = ReadTerrainPixel<std::uint32_t>(device, context, textures[0].Get());
     for (int shift : {0, 8, 16})
         CHECK(std::abs(int((color >> shift) & 255u) - int((albedo >> shift) & 255u)) <= 1);
-    CHECK((color >> 24) == 255);
+    CHECK((color >> 24) == 242);
     const auto normals = ReadTerrainPixel<std::array<std::int16_t, 4>>(device, context, textures[1].Get());
     CHECK(std::abs(normals[0]) < 256);
     CHECK(std::abs(normals[1]) < 256);
@@ -2013,7 +2013,7 @@ void CheckTerrainMaterials(D3D11NaniteRenderer& renderer, VirtualTerrainPass& te
             const float channel = float((pixel >> (8u * c)) & 255u);
             CHECK(std::abs(channel - dry * (1.f - reduction[c] * wet)) <= 1.f);
         }
-        CHECK((pixel >> 24) == 255u);
+        CHECK((pixel >> 24) == 242u);
         CHECK(ReadTerrainPixel<float>(device, context, depth.Get()) == .5f);
     };
     for (float side : {-1.f, 1.f}) {
@@ -2158,6 +2158,89 @@ TEST_CASE("Terrain paint specialization includes gaps and every reachable fallba
     const auto absent = inspect();
     CHECK(absent.layers == 8);
     CHECK_FALSE(absent.pairedMaps);
+}
+
+TEST_CASE("Visible WRLD defaults extend the terrain cut without changing authored LAND or losing a native edge",
+          "[stage1][synthetic][virtual-terrain]") {
+    using namespace snan::pipeline;
+    world::LandSurface land;
+    auto& materials = land.materials.emplace();
+    materials.defaults = world::LandDefaults{{-2, -2}, {2, 2}, 32768};
+    land.diffuse[1] = "textures\\landscape\\dirt02.dds";
+    land.diffuse[2] = "textures\\landscape\\rock.dds";
+    const world::LandSample west{32800, {12, 0, 124}, {10, 30, 50}};
+    const world::LandSample south{32800, {0, 12, 124}, {30, 50, 70}};
+    land.tiles[{-1, 0}].samples.fill(west);
+    land.tiles[{0, -1}].samples.fill(south);
+    for (auto& q : land.tiles.at({0, -1}).quads) q.layers[0] = 2;
+    materials.nativeEdges[{0, -1}] = {{16, 32775}};
+    const auto raw = land.tiles;
+
+    const auto field = world::BuildVirtualTerrain(land, 0x02001408, 1234);
+    REQUIRE(field.pages.size() == 16);
+    const auto page = [&](int x, int y) -> const world::TerrainPage& {
+        const auto& result = field.pages.at(size_t((x + 2) * 4 + y + 2));
+        REQUIRE(result.x == x);
+        REQUIRE(result.y == y);
+        return result;
+    };
+    const world::LandSample flat{32768, {0, 0, 127}};
+    CHECK(page(-1, -1).samples[16 * 33 + 16] == flat);
+    CHECK(page(-1, -1).samples[32 * 33 + 4] == west);
+    CHECK(page(-1, -1).samples[4 * 33 + 32] == south);
+    CHECK(page(-1, -1).samples.back() == west);
+    CHECK(page(0, 0).samples.front() == west);
+    CHECK(page(0, -1).samples[32 * 33] == west);
+    CHECK(page(0, -1).samples[16] == south);
+    CHECK(page(-1, 0).samples == raw.at({-1, 0}).samples);
+    CHECK(land.tiles == raw);
+
+    const auto atlas = [&](AtlasKind kind) {
+        SnanTextureAtlas a;
+        a.kind = kind;
+        a.sliceSize = 8;
+        a.paths = {""};
+        if (kind == AtlasKind::Diffuse) a.paths = {"", land.diffuse.at(1), land.diffuse.at(2)};
+        a.pixels.resize(a.TexelBytes(), 189);
+        return a;
+    };
+    TerrainMaterialStats stats;
+    const auto paint = [&](const world::VirtualTerrain& terrain) {
+        return BuildTerrainMaterials(land, terrain, atlas(AtlasKind::Diffuse), atlas(AtlasKind::Normal), stats, 2);
+    };
+    const auto cooked = paint(field);
+    REQUIRE(cooked.pages.size() == 16);
+    REQUIRE(cooked.nativeEdges.size() == 1);
+    CHECK((cooked.nativeEdges.front() == world::NativeTerrainHeight{9, 16, 32775}));
+    CHECK(stats.missing == 60);
+    CHECK(stats.bases == 4);
+    CHECK(stats.water == 0);
+    TerrainPaint detail;
+    REQUIRE(cooked.pages[5].Decode(detail));
+    CHECK(detail.quads[0].palette[0] == 1);
+    CHECK(detail.quads[0].weights[10][0] == 255);
+    REQUIRE(cooked.pages[9].Decode(detail));
+    CHECK(detail.quads[0].palette[0] == 2);
+    auto bad = field;
+    bad.pages.front().x = -3;
+    CHECK_THROWS(paint(bad));
+    bad = field;
+    bad.pages.pop_back();
+    CHECK_THROWS(paint(bad));
+    materials.defaults->minimum = {0, -2};
+    CHECK_FALSE(world::TerrainDefaults(land));
+    CHECK(world::BuildVirtualTerrain(land, 1, 2).pages.size() == 2);
+    CHECK_THROWS(paint(field));
+
+    // The block origin is WRLD-relative. Trailing unused blocks are omitted.
+    materials.defaults = world::LandDefaults{{-52,-51}, {80,52}, 32768};
+    land.tiles[{-52,-43}].samples.fill(flat);
+    land.tiles[{31,44}].samples.fill(flat);
+    const auto domain = world::TerrainDefaults(land);
+    REQUIRE(domain);
+    CHECK((domain->begin == world::LandCoord{-52,-51}));
+    CHECK((domain->end == world::LandCoord{44,45}));
+    CHECK(domain->Size() == 9216);
 }
 
 TEST_CASE("Terrain cooking keeps the same blocks and paint across worker counts",

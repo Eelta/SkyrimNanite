@@ -1700,6 +1700,56 @@ TEST_CASE("Virtual terrain resolves winning landscape normals and water without 
     CHECK(surface.materials->water.at({0, -1}) == 125.f);
 }
 
+TEST_CASE("WRLD defaults require an exposed height and whole-cell bounds from the winning record",
+          "[synthetic][virtual-terrain]") {
+    TempDir tmp;
+    const auto base = tmp.path / "Skyrim.esm", patch = tmp.path / "Realm.esp";
+    const auto props = [](float z, float water, float x, uint8_t flags) {
+        return join({sub("DNAM", join({pod(z), pod(water)})),
+                     sub("NAM0", join({pod(x), pod(-51.f * 4096)})),
+                     sub("NAM9", join({pod(80.f * 4096), pod(52.f * 4096)})), sub("DATA", Blob{flags})});
+    };
+    const auto data = props(0, -10000, -52.f * 4096, 0);
+    const auto cell = record("CELL", 0x820, 0, sub("XCLC", join({pod(-42), pod(3)})));
+    const auto land = children(0x820, 9, record("LAND", 0x821, 0, sub("VHGT", join({pod(6.f), Blob(33 * 33 + 3)}))));
+    save(base, join({tes4(1, {}), top("WRLD", join({record("WRLD", 60, 0, data),
+        group(pod(60u), 1, group(pod(0u), 4, group(pod(0u), 5, join({cell, land}))))}))}));
+    const auto scan = [&](const Blob& fields, bool terrain = true) {
+        save(patch, join({tes4(0, {"Skyrim.esm"}), top("WRLD", record("WRLD", 60, 0, fields))}));
+        LandSurface result;
+        WorldScanOptions options{};
+        options.landSurface = &result;
+        options.landMaterials = terrain;
+        WorldScan inputs({base, patch}, 60, {}, options);
+        (void)inputs.Finish(options, nullptr, true);
+        return result;
+    };
+    const auto authored = scan(data, false);
+    REQUIRE_FALSE(authored.materials);
+    REQUIRE(authored.tiles.size() == 1);
+    const auto realm = scan(data);
+    REQUIRE(realm.tiles == authored.tiles);
+    REQUIRE(realm.materials);
+    REQUIRE(realm.materials->defaults);
+    CHECK(realm.materials->defaults->height == 32768);
+    const auto domain = TerrainDefaults(realm);
+    REQUIRE(domain);
+    CHECK((domain->begin == LandCoord{-52, -19}));
+    CHECK((domain->end == LandCoord{-20, 13}));
+    CHECK(domain->Size() == 1024);
+
+    // A later override that omits or invalidates one field cannot reuse
+    // the other half of an earlier WRLD record.
+    for (const auto& overrideData : {sub("NAM4", pod(-10000.f)), props(-10000, -10000, -52.f * 4096, 0),
+            props(-27000, -14000, -52.f * 4096, 0), props(0, -10000, -52.f * 4096 + 1, 0),
+            props(0, -10000, -52.f * 4096, 8), join({data, sub("PNAM", pod(uint16_t{1}))})}) {
+        const auto sparse = scan(overrideData);
+        REQUIRE(sparse.materials);
+        CHECK_FALSE(sparse.materials->defaults);
+        CHECK(sparse.tiles == authored.tiles);
+    }
+}
+
 TEST_CASE("Virtual terrain conserves the sparse LAND domain and rejects invalid hierarchies", "[synthetic][virtual-terrain]") {
     TempDir tmp;
     const auto file = tmp.path / "world.svt";
@@ -4290,6 +4340,24 @@ TEST_CASE("PGPatcher landscape paths and landscape-only TX04/TX02 swaps preserve
     CHECK(b2->alternateTextures[0].mask.empty());
     CHECK(b3->alternateTextures.empty()); // TX03 CLUT rejected
     CHECK(b4->alternateTextures.empty()); // Non-landscape rejects TX04 landscape-only TXST
+}
+
+TEST_CASE("Creation Club light master (flags=0x81) TREE REFRs in grp=9 scan cleanly", "[synthetic][cc-esl]") {
+    TempDir tmp;
+    const auto esm = tmp.path / "cceejsse001-hstead-test.esm";
+    const Blob trees = record("TREE", 0x801, 0, sub("MODL", zstr("landscape\\trees\\treepineforest01.nif")));
+    const Blob refs = join({
+        ref(0x901, 0, 0x801, 38000.f, 1200.f),
+        ref(0x902, 0, 0x801, 38400.f, 1400.f)
+    });
+    const Blob cell = record("CELL", 0x810, 0, sub("XCLC", join({pod(9), pod(0)})));
+    // TES4 flags = 0x81 (ESM master 0x01 | ESL light plugin 0x80), matching AE Creation Club masters.
+    save(esm, join({tes4(0x81u, {}), top("TREE", trees),
+                    wrld({}, join({cell, children(0x810, 9, refs)}))}));
+
+    const auto scan = ScanWorldspace({esm}, 0x3cu);
+    CHECK(scan.stats.trees == 2u);
+    CHECK(scan.instances.size() == 2u);
 }
 
 TEST_CASE("Summarize installed Tamriel grass cache", "[.][cgid-full]") {

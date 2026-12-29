@@ -41,7 +41,16 @@ namespace snan::viewer
     // Needs no device. `directory` is the plugin's folder, `host` the installed Data/Shaders. `mipBiasRow` receives
     // the row of the host's b5 that ends in MipBias. `warnings` is what the compiler said about an accepted shader.
     std::optional<std::vector<char>> CompileCommunityLighting(const std::filesystem::path& directory,
-        const std::filesystem::path& host, UINT& mipBiasRow, std::string* error, std::string* warnings = nullptr);
+        const std::filesystem::path& host, UINT& mipBiasRow, std::string* error, std::string* warnings = nullptr,
+        bool* outSnowCover = nullptr, bool virtualTerrain = false, bool* usesPages = nullptr);
+
+    namespace community
+    {
+        // Shared by startup and the optional WARP material comparisons against installed host shaders.
+        std::optional<std::vector<char>> CompileLighting(const std::filesystem::path& directory,
+            const std::filesystem::path& host, bool virtualTerrain, UINT& mipBiasRow, std::string* error,
+            bool* usesPages = nullptr);
+    }
 
     // Captured in the middle of the host's opaque pass, before any state guard replaces its bindings.
     struct NativeLightingInputs
@@ -52,6 +61,7 @@ namespace snan::viewer
         std::array<ComPtr<ID3D11Buffer>, 14> constants;
 
         void Capture(ID3D11DeviceContext& context);
+        [[nodiscard]] bool HasTerrainPages() const noexcept;
     };
 
     struct NativeResolveConstants
@@ -65,7 +75,9 @@ namespace snan::viewer
         DirectX::XMFLOAT3 sunColor;
         float specularScale;
         float grassBrightnessScale;
-        float pad[3];
+        std::uint32_t snowCoverFlags; // bit 0: CS Snow Cover active and required SRVs (t38, t44) bound
+        std::uint32_t terrainPages;   // non-zero when CS ExtendedMaterials TerrainVT pages are bound
+        float pad;
     };
     static_assert(offsetof(NativeResolveConstants, grassBrightnessScale) == 240);
     static_assert(sizeof(NativeResolveConstants) == 256);

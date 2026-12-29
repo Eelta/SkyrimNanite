@@ -90,6 +90,8 @@ namespace
         std::vector<benchmark::TerrainPose> terrainPoses;
         bool verifyTerrain = false;
         bool terrainTurns = false;
+        bool terrainTravel = false;
+        bool frameCountsSet = false;
         bool d3dDebug = false;
         DebugMode debugMode = DebugMode::Lit;
         std::vector<std::filesystem::path> snanPaths;
@@ -176,6 +178,8 @@ namespace
                 o.benchmark = true;
                 o.terrainList = list;
                 o.terrainOutput = output;
+            } else if (a == "--terrain-travel") {
+                o.terrainTravel = true;
             } else if (a == "--terrain-grid") {
                 const char* v = next("--terrain-grid");
                 int x{}, y{};
@@ -205,10 +209,12 @@ namespace
                 o.height = static_cast<std::uint32_t>(std::strtoul(v, nullptr, 10));
                 o.heightSet = true;
             } else if (a == "--frames") {
+                o.frameCountsSet = true;
                 const char* v = next("--frames");
                 if (!v) return false;
                 o.frames = std::max(1u, static_cast<std::uint32_t>(std::strtoul(v, nullptr, 10)));
             } else if (a == "--warmup") {
+                o.frameCountsSet = true;
                 const char* v = next("--warmup");
                 if (!v) return false;
                 o.warmup = static_cast<std::uint32_t>(std::strtoul(v, nullptr, 10));
@@ -329,7 +335,7 @@ namespace
                             "                           [--raster-benchmark DIR [--profile-raster] [--pipeline-raster] [--visibility-only]] (3 rotated runs, 2 and 1 px, static residency)\n"
                             "                           [--raster-matrix] (benchmark 1080p, 1440p and 3840x1080 on one device, add micro after real Tamriel)\n"
                             "                           [--virtual-terrain world.svt [--terrain-grid cellX,cellY | --terrain-views LIST NEW_DIR]\n"
-                            "                            [--verify-terrain | --verify-terrain-turns] [--terrain-albedo] [--terrain-enb-material] [--warp]]\n"
+                            "                            [--verify-terrain | --verify-terrain-turns | --terrain-travel] [--terrain-albedo] [--terrain-enb-material] [--warp]]\n"
                             "                           [--screenshot out.bmp] [--depth-dump out.f32] [--d3d-debug]] [--pool-mb N] [--stream-mb N]\n"
                             "                          [--tamriel-swld W.swld --tamriel-manifest W.sman [--tamriel-atlas D.satl] [--tamriel-normal N.satl] [--no-snow]\n"
                             "                           [--snow-strength N] [--tree-canopy-fade-distance N]\n"
@@ -377,6 +383,14 @@ namespace
             std::fprintf(stderr, "Use --warp or --terrain-views only with a terrain-only benchmark.\n");
             return false;
         }
+        if (o.terrainTravel) {
+            if (!o.warp || o.terrainList.empty() || o.verifyTerrain || o.frameCountsSet || o.debugMode != DebugMode::Lit) {
+                std::fprintf(stderr, "--terrain-travel needs --warp and --terrain-views without warmup, frame counts, debug or verification draws.\n");
+                return false;
+            }
+            o.warmup = 0;
+            o.frames = 1;
+        }
         if (!o.terrainList.empty()) {
             if (o.camPosSet || o.camTargetSet || o.terrainView.grid || !o.screenshot.empty() || !o.depthDump.empty()) {
                 std::fprintf(stderr, "--terrain-views supplies the cameras, grids and output paths.\n");
@@ -385,7 +399,10 @@ namespace
             // Validate the complete route before creating a D3D11 device or writing a capture.
             try {
                 std::ifstream input(o.terrainList);
-                o.terrainPoses = benchmark::ReadTerrainViews(input, o.warp ? &o.terrainList : nullptr, o.width, o.height);
+                const auto* replay = o.warp && !o.terrainTravel ? &o.terrainList : nullptr;
+                o.terrainPoses = benchmark::ReadTerrainViews(input, replay, o.width, o.height);
+                if (o.terrainTravel && o.terrainPoses.size() < 2)
+                    throw std::runtime_error("Terrain travel requires at least two ordinary views");
                 if (!std::filesystem::create_directory(o.terrainOutput))
                     throw std::runtime_error("Terrain capture requires a new output directory");
             } catch (const std::exception& e) {
@@ -795,14 +812,22 @@ namespace
         const auto camera = capture ? *capture : CameraFromScene(TerrainScene(o));
         pass->SetView(o.terrainView);
         float perimeterError = 0;
-        if (capture) {
-            if (pass->Data().world != 0x3cu || !o.terrainView.grid ||
-                !pass->PrepareBoundary(benchmark::ReplayBoundary(pass->Data().pages, pass->NativeEdges(), *o.terrainView.grid),
-                                       perimeterError))
-                throw std::runtime_error("Missing replay terrain or incompatible native perimeter");
+        std::uint64_t seamHash = 0;
+        if (capture || (o.terrainTravel && o.terrainView.grid)) {
+            if ((capture && pass->Data().world != 0x3cu) || !o.terrainView.grid)
+                throw std::runtime_error("Missing terrain or incompatible native perimeter");
+            const auto boundary = benchmark::ReplayBoundary(pass->Data().pages, pass->NativeEdges(), *o.terrainView.grid);
+            if (!pass->PrepareBoundary(boundary, perimeterError))
+                throw std::runtime_error("Incompatible native perimeter");
+            if (o.terrainTravel) {
+                const auto samples = boundary.EdgeSamples();
+                seamHash = XXH64(samples.data(), samples.size_bytes(), 0);
+            }
         }
-        renderer.InvalidateHiZHistory();
         const auto firstFrame = renderer.NextFrameIndex();
+        // Travel consumes the preceding capture's actual pyramid. Independent
+        // views deliberately start cold and include their own validation draws.
+        if (!o.terrainTravel || !firstFrame) renderer.InvalidateHiZHistory();
         RenderSettings settings;
         settings.enableHiZ = o.hiz;
         settings.enableGrass = false;
@@ -852,7 +877,7 @@ namespace
             std::printf("SVT replay projectedJoins=%u maxHeightDelta=%.1f projY=%.8g\n",
                         stats.stitches, perimeterError, camera.recorded->projY);
         if (!stats.triangles()) throw std::runtime_error("No terrain in the requested view");
-        const bool verifySaved = o.verifyTerrain && !o.terrainPoses.empty();
+        const bool verifySaved = (o.verifyTerrain || o.terrainTravel) && !o.terrainPoses.empty();
         std::uint64_t colorHash = 0;
         if (!o.screenshot.empty()) {
             std::vector<std::uint32_t> pixels;
@@ -877,6 +902,31 @@ namespace
             file.close();
             if (!file) throw std::runtime_error("Terrain depth dump failed");
             if (verifySaved) saved = std::move(values);
+        }
+        if (o.terrainTravel) {
+            // An additional reference draw here would warm pages and overwrite the
+            // history under test. Pair against a fresh --no-hiz process in reverse.
+            const auto history = renderer.FrameHasHiZHistory();
+            if (renderer.NextFrameIndex() != firstFrame + 1 || history != (o.hiz && firstFrame != 0) ||
+                (!history && stats.deferred) || saved.size() != std::size_t(o.width) * o.height)
+                throw std::runtime_error("Discontinuous terrain travel frame");
+            std::size_t covered = 0;
+            for (const float z : saved) {
+                if (!(z >= 0 && z <= 1)) throw std::runtime_error("Invalid terrain travel depth");
+                covered += z > 0;
+            }
+            if (!covered) throw std::runtime_error("Empty terrain travel frame");
+            // Bind the unmerged source heights to the uploaded, ordered join rows.
+            const auto rows = pass->ReadStitches(renderer.Context());
+            if (!rows.empty()) seamHash = XXH64(rows.data(), rows.size() * sizeof(rows[0]), seamHash);
+            std::printf("SVT travel views=%zu order=%016llX hiz=%d history=%d albedo=%d enb=%d "
+                        "position=%.9g,%.9g,%.9g threshold=%.9g joins=%u maxHeightDelta=%.9g "
+                        "seam=%016llX covered=%zu rgba=%016llX d32=%016llX\n",
+                        o.terrainPoses.size(), data.order, o.hiz, history, o.terrainView.albedoOnly,
+                        o.terrainView.enbMaterial, camera.position.x, camera.position.y, camera.position.z,
+                        o.threshold, stats.stitches, perimeterError, seamHash, covered, colorHash,
+                        XXH64(saved.data(), saved.size() * sizeof(float), 0));
+            return 0;
         }
         if (!o.verifyTerrain) return 0;
 

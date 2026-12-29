@@ -79,6 +79,8 @@ public:
     // Live LAND heights are relative to the cell's vertical midpoint.
     [[nodiscard]] bool AddCell(LandCoord cell, const float (&heights)[4][289], float originZ) noexcept;
     [[nodiscard]] bool Complete() const noexcept { return cells_ == (1u << 25) - 1u; }
+    // West, east, south, north. Retain both samples at each quadrant boundary.
+    [[nodiscard]] auto EdgeSamples() const noexcept { return std::span{edges_}; }
     [[nodiscard]] bool Matches(std::span<const TerrainPerimeter> pages, std::span<const std::uint32_t> indices,
                                float& maxError, std::span<const NativeTerrainHeight> native = {},
                                TerrainStitches* stitches = nullptr) const noexcept;
@@ -88,6 +90,19 @@ private:
     std::array<std::array<float, 34>, 20> edges_{};
 };
 
+// Visible WRLD default land can cover unpainted CELLs. Keep the separate
+// LAND surface and legacy shadow inputs sparse.
+struct DefaultTerrainDomain {
+    LandCoord begin, end;
+    std::uint16_t height;
+    [[nodiscard]] size_t Size() const noexcept {
+        return size_t(end.first - begin.first) * size_t(end.second - begin.second);
+    }
+    [[nodiscard]] bool Contains(LandCoord p) const noexcept {
+        return p.first >= begin.first && p.first < end.first && p.second >= begin.second && p.second < end.second;
+    }
+};
+[[nodiscard]] std::optional<DefaultTerrainDomain> TerrainDefaults(const LandSurface& land) noexcept;
 VirtualTerrain BuildVirtualTerrain(const LandSurface& land, std::uint32_t world, std::uint64_t order);
 void SaveVirtualTerrain(const std::filesystem::path& path, const VirtualTerrain& terrain, unsigned threads = 1);
 // Standalone inspection may omit both identity fields. A game load must

@@ -15,7 +15,7 @@ class SettingsPanel {
     using Change = Config::Change;
     // Drags affect the next frame. Only released values reach the player's INI.
     struct Preview {
-        std::optional<float> grassBrightness, debugSplit, debugSplitFeatherPx;
+        std::optional<float> grassBrightness, treeSwayStrength, debugSplit, debugSplitFeatherPx;
     };
     struct Result {
         std::vector<Change> changes;

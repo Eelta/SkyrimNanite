@@ -188,10 +188,9 @@ VSOut VSMain(uint vertexId : SV_VertexID)
 
     VSOut o;
     o.worldPos = TransformPoint(inst, v.pos);
-    o.position = ObjectClip(o.worldPos);
     const float4 vertexColor = UnpackRgba8(v.colorRgba8);
     o.normal.xyz = normalize(TransformNormal(inst, DecodeOctahedralSnorm16(v.octNormal)));
-    // A mesh may be shared with STATs. Only a TREE placement gets canopy lighting.
+    // A mesh may be shared with STATs. Only a TREE placement gets canopy lighting and wind sway.
     const bool isTree = (inst.flags & INSTANCE_FLAG_TREE_PLACEMENT) != 0u;
 #if NANITE_ALPHA_TEST
     const uint leafFlags = MATERIAL_FLAG_ALPHA_TEST | MATERIAL_FLAG_DOUBLE_SIDED | MATERIAL_FLAG_FOLIAGE;
@@ -214,6 +213,11 @@ VSOut VSMain(uint vertexId : SV_VertexID)
         o.ownEmit = float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
 #endif
+    const bool isSwayTree = (inst.flags & INSTANCE_FLAG_TREE_SWAY) != 0u;
+    [branch]
+    if (isSwayTree && TreeWind.z > 0.0f)
+        o.worldPos = ApplyTreeSway(inst, o.worldPos, vertexColor.a, isTreeLeaf);
+    o.position = ObjectClip(o.worldPos);
     const uint packed = v.aux >> 16u;
     const float density = float((packed >> 12u) & 15u) * (1.0f / 15.0f);
     o.canopy = float3(1.0f, 1.0f, OwnerWeight(Bounds[instanceIndex], instanceIndex));
@@ -790,7 +794,8 @@ PSOut PSMain(VSOut input, bool frontFace : SV_IsFrontFace)
     // The cooked strength already includes the mean gloss of the normal sheet.
     const float gloss = saturate(spec.x);
     PSOut material;
-    material.albedo = float4(saturate(authored), 1.0f);
+    // Class in A: solid objects = 1.0 (255), treeLeaf = 248/255, landscape = 242/255, grass < 0.9.
+    material.albedo = float4(saturate(authored), treeLeaf ? (248.0f / 255.0f) : 1.0f);
     material.normals = float4(EncodeOctahedral(n), EncodeOctahedral(vertexNormal));
     material.emission = float4(windowEmission, 0.0f);
     material.vertex = float4(saturate(input.albedo.rgb), gloss);

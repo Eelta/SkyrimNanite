@@ -264,6 +264,19 @@ void Contents(const SettingsPanel::View& v, SettingsPanel::Result& r) {
              "Set NativeGrassLimit in SkyrimNanite_Custom.ini to override it.");
     }
     toggle("Distant fires and waterfalls", s.enableDistantFx, "EnableDistantFX", "Fires, smoke and waterfalls on distant buildings and cliffs.");
+    toggle("Distant tree sway", s.treeSway, "TreeSway", "Sway distant 3D trees with Skyrim's live weather wind.");
+    if (s.treeSway) {
+        float sway = s.treeSwayStrength;
+        ImGui::SetNextItemWidth(-ImGui::CalcTextSize("Tree sway strength  ").x);
+        ImGui::SliderFloat("Tree sway strength", &sway, 0.1f, 3.0f, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
+        if (ImGui::IsItemActive()) r.preview.treeSwayStrength = sway;
+        if (ImGui::IsItemDeactivatedAfterEdit())
+            r.changes.push_back({"SkyrimNanite", "TreeSwayStrength", std::format("{:.2f}", sway)});
+        Hint("Scale how much distant 3D trees bend and flutter in the wind.");
+    }
+    if (v.startup.environment.communityShaders && !v.startup.environment.enb)
+        toggle("CS Snow Cover", s.csSnowCover, "CSSnowCover",
+               "Apply Community Shaders Snow Cover accumulation, altitude snowline, and foliage tint to distant surfaces.");
     if (v.noiseFound) toggle("Even distant ground", s.evenGroundNoise, "EvenGroundNoise",
         "A texture of your mods darkens distant ground a lot, so it turns pale as you come close. This evens it out.");
     if (v.startup.environment.enb) {

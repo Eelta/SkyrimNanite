@@ -596,7 +596,8 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
                 shared.sources = BeginProfileSources(found); // Before anything reads the plugins.
                 shared.swaps = found.swaps;
                 world::WorldScanOptions wanted{outputs};
-                wanted.landMaterials = virtualTerrain && !geometryOnly;
+                // Geometry-only cooks need the same WRLD default heights as textured ones.
+                wanted.landMaterials = virtualTerrain;
                 wanted.landscapeTextures = landscapeTextures;
                 wanted.collectTerrainStatics = mountainShadows;
                 wanted.collectStaticLights = staticLights;
@@ -696,6 +697,9 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
                                    dag.world, dag.order, dag.pages.size(), dag.clusters.size(), dag.pages.size() * 2048,
                                    fs::file_size(path), std::chrono::duration<double, std::milli>(
                                        std::chrono::steady_clock::now() - start).count());
+                if (dag.pages.size() > surface.tiles.size())
+                    log << std::format("world.svt domain: authored={} defaultCells={}\n",
+                                       surface.tiles.size(), dag.pages.size() - surface.tiles.size());
                 timer.Mark("virtual terrain");
                 if (!geometryOnly) {
                     TerrainMaterialStats stats;

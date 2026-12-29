@@ -123,25 +123,38 @@ namespace snan::viewer
         r.SlopeScaledDepthBias = 1.5f;
         r.DepthBiasClamp = 4 * texel / (halfDepth * 2.0f);
         ComPtr<ID3D11Texture2D> depth;
-        const auto views = [&] {
-            for (UINT i = 0; i < 2; ++i) {
-                const CD3D11_DEPTH_STENCIL_VIEW_DESC map(d.ViewDimension, d.Format, 0, i, 1), range(d.ViewDimension, d.Format, 1, i, 1);
-                const CD3D11_SHADER_RESOURCE_VIEW_DESC source(s.ViewDimension, s.Format, 0, 1, i, 1);
-                if (FAILED(device->CreateDepthStencilView(depth.Get(), &map, &dsv[i])) ||
-                    FAILED(device->CreateDepthStencilView(depth.Get(), &range, &rangeDsv[i])) ||
-                    FAILED(device->CreateShaderResourceView(depth.Get(), &source, &mapSrv[i]))) return false;
-            }
-            return true;
-        };
-        if (FAILED(device->CreateTexture2D(&t, nullptr, &depth)) || !views() ||
-            FAILED(device->CreateShaderResourceView(depth.Get(), &s, &srv)) ||
-            FAILED(device->CreateBuffer(&b, nullptr, &cb)) ||
-            FAILED(device->CreateBuffer(&readback, nullptr, &counters)) ||
-            FAILED(device->CreateRasterizerState(&r, &raster))) {
+        HRESULT hr = S_OK;
+        auto failAt = [&](const char* where, HRESULT code) noexcept {
             *this = {};
             failed = true;
+            failStage = where;
+            failHr = code;
+            if (code == DXGI_ERROR_DEVICE_REMOVED && device) {
+                const HRESULT reason = device->GetDeviceRemovedReason();
+                if (FAILED(reason)) failHr = reason;
+            }
             return false;
+        };
+        if (FAILED(hr = device->CreateTexture2D(&t, nullptr, &depth)))
+            return failAt("CreateTexture2D", hr);
+        for (UINT i = 0; i < 2; ++i) {
+            const CD3D11_DEPTH_STENCIL_VIEW_DESC map(d.ViewDimension, d.Format, 0, i, 1), range(d.ViewDimension, d.Format, 1, i, 1);
+            const CD3D11_SHADER_RESOURCE_VIEW_DESC source(s.ViewDimension, s.Format, 0, 1, i, 1);
+            if (FAILED(hr = device->CreateDepthStencilView(depth.Get(), &map, &dsv[i])))
+                return failAt("CreateDepthStencilView(map)", hr);
+            if (FAILED(hr = device->CreateDepthStencilView(depth.Get(), &range, &rangeDsv[i])))
+                return failAt("CreateDepthStencilView(range)", hr);
+            if (FAILED(hr = device->CreateShaderResourceView(depth.Get(), &source, &mapSrv[i])))
+                return failAt("CreateShaderResourceView(map)", hr);
         }
+        if (FAILED(hr = device->CreateShaderResourceView(depth.Get(), &s, &srv)))
+            return failAt("CreateShaderResourceView(array)", hr);
+        if (FAILED(hr = device->CreateBuffer(&b, nullptr, &cb)))
+            return failAt("CreateBuffer(cb)", hr);
+        if (FAILED(hr = device->CreateBuffer(&readback, nullptr, &counters)))
+            return failAt("CreateBuffer(readback)", hr);
+        if (FAILED(hr = device->CreateRasterizerState(&r, &raster)))
+            return failAt("CreateRasterizerState", hr);
         return true;
     }
 

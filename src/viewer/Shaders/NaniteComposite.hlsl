@@ -471,6 +471,24 @@ void CSFogBackdrop(uint3 id : SV_DispatchThreadID, uint3 tile : SV_GroupID, uint
 }
 #endif
 
+// Match an R11G11B10_FLOAT sample against the FP16 winner from DistantColor,
+// accepting either round-to-zero (truncation) or round-to-nearest-even (1 ULP up).
+bool SameColorR11(float3 sampleRgb, float3 original)
+{
+    const uint3 fp16 = f32tof16(max(original, 0.0f));
+    const uint3 mask = uint3(0x7ff0u, 0x7ff0u, 0x7fe0u);
+    const uint3 step = uint3(0x0010u, 0x0010u, 0x0020u);
+    const uint3 maxFinite = uint3(0x7bf0u, 0x7bf0u, 0x7be0u);
+    const uint3 lo = fp16 & mask;
+    const uint3 hi = ((fp16 & ~mask) != 0u) ? min(lo + step, maxFinite) : lo;
+    return all(sampleRgb == f16tof32(lo) || sampleRgb == f16tof32(hi));
+}
+
+bool SameBeforeFogColor(float3 before, float3 original)
+{
+    return CompositePad.x != 0u ? SameColorR11(before, original) : all(before == original);
+}
+
 #if FOG_MASK_COMPUTE
 // The pre-composite and pre-fog predicates have separate lifetimes.
 // A thread owns one byte for its entire 2x2 quad.
@@ -527,7 +545,7 @@ uint Unchanged(int3 p, uint bit)
     // Blended over the game's copy, so the scene holds the mix. PSRepair takes only our share of it.
     if (winner.a > 0.0f && winner.a < 1.0f)
         return 1u << bit;
-    return winner.a != 0.0f && all(BeforeFog.Load(p).rgb == winner.rgb) ? 1u << bit : 0u;
+    return winner.a != 0.0f && SameBeforeFogColor(BeforeFog.Load(p).rgb, winner.rgb) ? 1u << bit : 0u;
 }
 
 [numthreads(8, 8, 1)]
@@ -596,7 +614,7 @@ float4 PSRepair(float4 svPos : SV_Position) : SV_Target0
     const bool blended = winner.a > 0.0f && winner.a < 1.0f;
     // Transparent water and mist can change color without writing depth.
 #if !PACKED_PRECHECK
-    if (!blended && any(BeforeFog.Load(pixel).rgb != original))
+    if (!blended && !SameBeforeFogColor(BeforeFog.Load(pixel).rgb, original))
         discard;
 #endif
 #if MATCH_IMAGE_FOG
@@ -607,12 +625,12 @@ float4 PSRepair(float4 svPos : SV_Position) : SV_Target0
         any(ImageFogSnow.Load(pixel) != 0.0f))
         discard;
     float3 source = ImageFogSource.Load(pixel);
-    // In the supported path, t0 is the unmodified R11G11B10 truncation
-    // of the exact FP16 winner. Keep any other intervening content.
+    // In the supported path, t0 is the unmodified R11G11B10 representation
+    // of the FP16 winner. Keep any other intervening content.
     const uint3 bits = f32tof16(max(original, 0.0f)) & uint3(0x7ff0u, 0x7ff0u, 0x7fe0u);
     if (blended)
         source = f16tof32(bits);
-    if (any(source != f16tof32(bits)))
+    else if (!SameColorR11(source, original))
         discard;
     float3 scene = source;
     float depthZ = distanceZ;

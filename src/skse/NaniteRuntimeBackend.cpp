@@ -395,6 +395,7 @@ viewer::ExternalRenderParams NaniteRuntimeBackend::MakeRenderParams(const Skyrim
     // The full-screen resolve matches one private pixel to one host pixel.
     if (mainLit && !f.fullGeometry && f.settings.distantRenderScale == 1.f && f.communityShaders)
         p.nativeLighting = f.nativeLighting;
+    p.csSnowCover = f.settings.csSnowCover;
     if (p.nativeLighting) p.smoothCellHandoff = p.landSurface = p.preserveNativeDepthTies = false;
     if (!f.parentLod && p.groundShadows && f.settings.objectHandoff && f.settings.shadowRangeHandoff && !p.nativeLighting)
         p.nativeShadowRange = f.nativeShadowRange;
@@ -597,11 +598,12 @@ void NaniteRuntimeBackend::OnDeviceReady(ID3D11Device* device, ID3D11DeviceConte
     if (initialized_ && settings.nativeLighting) {
         // <Data>/SKSE/Plugins/SkyrimNanite holds this plugin's files. The renderer keeps its own in <Data>/Shaders.
         error.clear();
-        if (renderer_.LoadNativeLighting(dataDir_, dataDir_.parent_path().parent_path().parent_path() / "Shaders", &error)) {
+        const auto host = dataDir_.parent_path().parent_path().parent_path() / "Shaders";
+        if (renderer_.LoadNativeLighting(dataDir_, host, &error, settings.virtualTerrain)) {
             if (!error.empty())
-                spdlog::warn("[NativeLighting] ready (degraded): {}", error);
+                spdlog::warn("[NativeLighting] ready (degraded, snowCover={}): {}", renderer_.NativeSnowCoverCompiled(), error);
             else
-                spdlog::info("[NativeLighting] ready");
+                spdlog::info("[NativeLighting] ready (snowCover={})", renderer_.NativeSnowCoverCompiled());
         } else {
             spdlog::warn("[NativeLighting] unavailable: {}", nativeLightingError_ = error.empty() ? "unknown error" : error);
         }
@@ -1628,6 +1630,25 @@ void NaniteRuntimeBackend::Render(const SkyrimFrameSnapshot& frame, bool reflect
         }
         params.animationTimeSeconds = animTimeSeconds_;
     }
+    if (frame.settings.treeSway && frame.settings.treeSwayStrength > 0.0f &&
+        params.animationTimeSeconds > 0.0f && !frame.fullGeometry) {
+        float wx = frame.windDir.x, wy = frame.windDir.y;
+        const float lenSq = wx * wx + wy * wy;
+        if (std::isfinite(lenSq) && lenSq > 1e-6f) {
+            const float inv = 1.0f / std::sqrt(lenSq);
+            wx *= inv;
+            wy *= inv;
+        } else {
+            wx = 0.70710678f;
+            wy = 0.70710678f;
+        }
+        const float speed = std::isfinite(frame.windSpeed) ? std::clamp(frame.windSpeed, 0.0f, 2.0f) : 0.25f;
+        // Calm breeze ~20 units, stormy weather up to ~44+ units at strength 1.0 (clamped <= 110 units).
+        const float amp = std::clamp((12.0f + 32.0f * speed) * frame.settings.treeSwayStrength, 0.0f, 110.0f);
+        params.treeWind = { wx, wy, amp, params.animationTimeSeconds };
+    } else {
+        params.treeWind = { 0.0f, 0.0f, 0.0f, 0.0f };
+    }
     // The last engine matrix may refer to the loading camera or an
     // interior. The first public exterior draw must have zero motion.
     if (!reflection && !mainPasses_) {
@@ -1720,6 +1741,12 @@ void NaniteRuntimeBackend::Render(const SkyrimFrameSnapshot& frame, bool reflect
     }
     const auto before = renderer_.NextFrameIndex();
     const auto grassBefore = tracing ? renderer_.GrassInfo().windowUpdates : 0;
+    if (!reflection && mainPasses_ == 0 && frame.device) {
+        const HRESULT lost = frame.device->GetDeviceRemovedReason();
+        if (FAILED(lost))
+            throw std::runtime_error(std::format("the graphics device was already lost (0x{:08X}) before Main pass #1",
+                                                 static_cast<unsigned>(lost)));
+    }
     const float det = DirectX::XMVectorGetX(DirectX::XMMatrixDeterminant(DirectX::XMLoadFloat4x4(&frame.viewProjMat)));
     if ((!reflection && !frame.mainDSV) || !std::isfinite(det) || det == 0.0f ||
         !std::isfinite(frame.viewport.Width) || !std::isfinite(frame.viewport.Height) ||
@@ -1828,6 +1855,16 @@ void NaniteRuntimeBackend::Render(const SkyrimFrameSnapshot& frame, bool reflect
     const auto count = reflection ? ++reflectionPasses_ : ++mainPasses_;
     if (count == 1 || count == 600) // pass 600 = settled gameplay frame (pass 1 can be the fade-in)
         LogFrameDiagnostic(frame, params, reflection);
+    if (!reflection && (count == 1 || count == 60 || count == 600)) {
+        spdlog::info("[TreeSway] pass={} enabled={} strength={:.2f} windSpeed={:.2f} dir=({:.2f},{:.2f}) amp={:.1f} t={:.2f}",
+                     count, frame.settings.treeSway, frame.settings.treeSwayStrength, frame.windSpeed,
+                     params.treeWind.x, params.treeWind.y, params.treeWind.z, params.treeWind.w);
+        if (params.nativeLighting)
+            spdlog::info("[SnowCover] pass={} enabled={} compiled={} active={} t38={} t44={}",
+                         count, frame.settings.csSnowCover, renderer_.NativeSnowCoverCompiled(),
+                         renderer_.NativeSnowCoverActive(), params.nativeLighting->textures[38] != nullptr,
+                         params.nativeLighting->textures[44] != nullptr);
+    }
     // Not at the upload: grass and targets are created by the first draw, and the game's own textures follow later.
     if (!reflection && (count == 1 || count == 600))
         spdlog::info(DescribeVideoMemory(MeasureVideoMemory(), renderer_.QueryVideoMemory()));
@@ -1857,6 +1894,10 @@ void NaniteRuntimeBackend::Render(const SkyrimFrameSnapshot& frame, bool reflect
                      params.nativeDetail, params.landSurface && renderer_.LandSurfaceReady(),
                      renderer_.DistantSunReady(), renderer_.DistantSunFailed(), renderer_.DistantSunRefreshes(),
                      renderer_.CellHistoryReady(), params.wideDetail, params.predictiveStreaming);
+        if (renderer_.DistantSunFailed())
+            spdlog::warn("[DistantSun] Allocate failed at {} (0x{:08X})",
+                         renderer_.DistantSunFailStage() ? renderer_.DistantSunFailStage() : "unknown",
+                         static_cast<unsigned>(renderer_.DistantSunFailHr()));
     }
     // Stats/timings come from a non-blocking readback ring: they resolve a few frames after the first pass.
     // Both rings can still describe a private submission after transfer.

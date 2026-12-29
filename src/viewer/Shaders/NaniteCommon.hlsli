@@ -100,6 +100,7 @@
 #define INSTANCE_FLAG_ANIMATED 8
 #define INSTANCE_FLAG_FULL_LOD 16u
 #define INSTANCE_FLAG_SHADOW_OVERLAP 32u
+#define INSTANCE_FLAG_TREE_SWAY 64u
 #define INSTANCE_FLAG_EMITTANCE_SHIFT 8
 
 #define DEBUG_LIT        0
@@ -310,6 +311,7 @@ cbuffer NaniteFrameCB : register(b0)
     float  FrameSunBlend;         // from the previous sun map to this one, 1 = only this one
     float  FramePad1;
     float4 FrameSunPrevious[4];
+    float4 TreeWind;              // xy = normalized wind dir, z = sway amplitude (world units, 0 = off), w = time (s)
 };
 
 // Render distance follows the camera in world space. No dependency on
@@ -478,6 +480,44 @@ float3 TransformPoint(NaniteInstance inst, float3 p)
 {
     const float4 p1 = float4(p, 1.0f);
     return float3(dot(inst.world0, p1), dot(inst.world1, p1), dot(inst.world2, p1));
+}
+
+// Smooth, root-pinned wind sway for distant 3D TREE placements. Uses only the quantized placement
+// origin and world position so adjacent LOD clusters move in lockstep without seams.
+float3 ApplyTreeSway(NaniteInstance inst, float3 worldPos, float vertexAlpha, bool isTreeLeaf)
+{
+    const float amp = TreeWind.z;
+    if (amp <= 0.0f) return worldPos;
+    const float3 origin = float3(inst.world0.w, inst.world1.w, inst.world2.w);
+    const float heightAboveBase = max(0.0f, worldPos.z - origin.z);
+    if (heightAboveBase <= 1.0f) return worldPos;
+    const float distFade = 1.0f - smoothstep(48000.0f, 80000.0f, length(worldPos.xy - CameraPos.xy));
+    if (distFade <= 0.0f) return worldPos;
+    const float h = saturate(heightAboveBase / 900.0f);
+    const float bend = h * h;
+    const float2 windDir = TreeWind.xy;
+    const float2 perpDir = float2(-windDir.y, windDir.x);
+    const float t = TreeWind.w;
+    const int2 cellKey = (int2)round(origin.xy * 0.125f);
+    const uint hash = HashU32(asuint(cellKey.x) ^ (HashU32(asuint(cellKey.y)) * 0x9e3779b9u));
+    const float phase = float(hash & 65535u) * (6.2831853f / 65536.0f);
+    const float freqScale = 0.85f + 0.30f * float((hash >> 16u) & 255u) * (1.0f / 255.0f);
+    const float gustWave = 0.65f + 0.35f * sin(t * 0.55f - dot(origin.xy, windDir) * 0.00055f);
+    const float primary = sin(t * 1.15f * freqScale + phase) + 0.35f * sin(t * 2.35f * freqScale + phase * 1.7f);
+    const float crossSway = 0.30f * sin(t * 0.88f * freqScale + phase * 2.3f + 1.1f);
+    const float scaledAmp = amp * distFade * gustWave;
+    float2 deltaXY = (windDir * (primary * 0.72f + 0.28f) + perpDir * crossSway) * (scaledAmp * bend);
+    float deltaZ = -abs(primary) * (scaledAmp * bend * 0.06f);
+    if (isTreeLeaf)
+    {
+        const float flutterMask = saturate(h * 1.4f) * (0.45f + 0.55f * vertexAlpha);
+        const float leafPhase = dot(worldPos, float3(0.037f, 0.029f, 0.053f)) + phase;
+        const float f1 = sin(t * 3.1f * freqScale + leafPhase);
+        const float f2 = cos(t * 2.4f * freqScale + leafPhase * 1.37f);
+        deltaXY += (windDir * f1 + perpDir * (f2 * 0.7f)) * (scaledAmp * 0.22f * flutterMask);
+        deltaZ += f2 * (scaledAmp * 0.10f * flutterMask);
+    }
+    return worldPos + float3(deltaXY, deltaZ);
 }
 
 // Shared D3D screen coordinates in units of 1/256 pixel. Match the

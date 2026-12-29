@@ -213,6 +213,9 @@ struct Config {
     bool enableDirectionalSnow = true;
     float directionalSnowStrength = 1.f;
     float treeCanopyFadeDistance = 0.f;
+    bool treeSway = true;
+    float treeSwayStrength = 1.0f;
+    bool csSnowCover = true;
     float grassMaxDistance = 36000.0f;
     float grassBrightness = 1.0f;
     bool autoNativeGrassLimit = true;

@@ -240,7 +240,9 @@ TerrainMaterials BuildTerrainMaterials(const world::LandSurface& land, const wor
     SnanTextureAtlas diffuse, SnanTextureAtlas normal, TerrainMaterialStats& stats, unsigned threads) {
     checkAtlas(diffuse, AtlasKind::Diffuse);
     checkAtlas(normal, AtlasKind::Normal);
-    if (!land.materials || terrain.pages.empty() || terrain.pages.size() != land.tiles.size()) invalid();
+    const auto domain = world::TerrainDefaults(land);
+    if (!land.materials || terrain.pages.empty() || terrain.pages.size() != (domain ? domain->Size() : land.tiles.size()))
+        invalid();
     TerrainMaterials result;
     std::vector<Color> colors;
     for (U i = 0; i < diffuse.paths.size(); ++i) colors.push_back(average(diffuse, i));
@@ -264,6 +266,9 @@ TerrainMaterials BuildTerrainMaterials(const world::LandSurface& land, const wor
     for (const auto& p : terrain.pages) {
         const world::LandCoord coord{p.x, p.y};
         if (p.x < -128 || p.x >= 128 || p.y < -128 || p.y >= 128) invalid();
+        // Count + containment + the unique coordinates checked by
+        // checkEdges below require every page in the declared domain.
+        if (domain && !domain->Contains(coord)) invalid();
         const auto edge = land.materials->nativeEdges.find(coord);
         if (edge != land.materials->nativeEdges.end()) {
             for (const auto& [k, height] : edge->second) {
@@ -278,6 +283,13 @@ TerrainMaterials BuildTerrainMaterials(const world::LandSurface& land, const wor
             ++stats.water;
         }
     }
+    const auto source = [&](world::LandCoord coord) -> const world::LandTile& {
+        if (!domain) return land.tiles.at(coord);
+        // Empty quadrants use the same fallback as unpainted LAND.
+        static constexpr world::LandTile blank{};
+        const auto tile = land.tiles.find(coord);
+        return tile == land.tiles.end() ? blank : tile->second;
+    };
     // Each worker owns complete pages. Only the serial pass above appends
     // edge exceptions, which must stay sorted by page and sample.
     constexpr size_t group = 16;
@@ -286,7 +298,7 @@ TerrainMaterials BuildTerrainMaterials(const world::LandSurface& land, const wor
         const size_t end = std::min(terrain.pages.size(), (index + 1) * group);
         for (size_t i = index * group; i < end; ++i) {
             const auto& p = terrain.pages[i];
-            bakePage(land.tiles.at({p.x, p.y}), p, bindings, fallback, colors, result.pages[i], counts[index]);
+            bakePage(source({p.x, p.y}), p, bindings, fallback, colors, result.pages[i], counts[index]);
         }
     });
     for (const auto& count : counts) {

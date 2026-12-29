@@ -102,6 +102,11 @@ std::uint64_t Config::BenchmarkPreset() const noexcept {
         hash = (hash ^ std::bit_cast<std::uint32_t>(treeCanopyFadeDistance)) * 1099511628211ull;
     }
     if (halfTextures != HalfTextures::SmallCards) hash = (hash ^ (0x48540000u | std::uint32_t(halfTextures))) * 1099511628211ull;
+    if (!treeSway || treeSwayStrength != 1.f || !csSnowCover) {
+        const std::uint32_t swayBits = (std::uint32_t(treeSway) | (std::uint32_t(csSnowCover) << 1));
+        hash = (hash ^ (0x53574100u | swayBits)) * 1099511628211ull;
+        hash = (hash ^ std::bit_cast<std::uint32_t>(treeSwayStrength)) * 1099511628211ull;
+    }
     if (debugMode && (debugSplit > 0.f || debugSplitSweep)) {
         for (auto value : {std::bit_cast<std::uint32_t>(debugSplit), std::bit_cast<std::uint32_t>(debugSplitFeatherPx),
                            std::uint32_t(debugSplitSweep)})
@@ -493,6 +498,11 @@ std::optional<Config> Config::Load(const std::filesystem::path& file, const std:
     const auto fadeDistance = ini.GetDoubleValue(section, "TreeCanopyFadeDistance", c.treeCanopyFadeDistance);
     if (fadeDistance >= 1.0 && fadeDistance <= 200000.0)
         c.treeCanopyFadeDistance = static_cast<float>(fadeDistance);
+    c.treeSway = ini.GetBoolValue(section, "TreeSway", c.treeSway);
+    const auto swayStrength = ini.GetDoubleValue(section, "TreeSwayStrength", c.treeSwayStrength);
+    if (std::isfinite(swayStrength) && swayStrength >= 0.0 && swayStrength <= 3.0)
+        c.treeSwayStrength = static_cast<float>(swayStrength);
+    c.csSnowCover = ini.GetBoolValue(section, "CSSnowCover", c.csSnowCover);
     c.enableDistantGrass = ini.GetBoolValue(section, "EnableDistantGrass", c.enableDistantGrass);
     c.enableGrassLod = ini.GetBoolValue(section, "EnableGrassLOD", c.enableGrassLod);
     c.enbLighting = ini.GetBoolValue(section, "ENBLighting", c.enbLighting);

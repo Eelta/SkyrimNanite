@@ -611,6 +611,7 @@ struct Runtime {
         auto frame = settings;
         if (SettingsPanel::Open()) {
             if (preview.grassBrightness) frame.grassBrightness = *preview.grassBrightness;
+            if (preview.treeSwayStrength) frame.treeSwayStrength = *preview.treeSwayStrength;
             if (preview.debugSplit) frame.debugSplit = *preview.debugSplit;
             if (preview.debugSplitFeatherPx) frame.debugSplitFeatherPx = *preview.debugSplitFeatherPx;
         }
@@ -627,6 +628,68 @@ struct Runtime {
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
     D3D11PassContext pass;
+    std::array<ComPtr<ID3D11ShaderResourceView>, 9> snowCoverSrvs; // t38..t46 captured from CS color-pass draws
+    std::uint64_t snowCoverFrame{UINT64_MAX};
+    std::uint64_t snowCoverCheckFrame{UINT64_MAX};
+    std::uint64_t sawMainColorFrame{UINT64_MAX};
+    std::uint32_t snowCoverChecks{};
+    std::uint32_t snowCoverDraws{};
+    std::uint32_t snowCoverSeenMask{};
+    bool snowCoverCaptureLogged{};
+    bool snowCoverMissLogged{};
+    void ClearSnowCoverSrvs() noexcept {
+        for (auto& s : snowCoverSrvs) s.Reset();
+        snowCoverFrame = snowCoverCheckFrame = sawMainColorFrame = UINT64_MAX;
+        snowCoverChecks = snowCoverDraws = 0;
+        snowCoverSeenMask = 0;
+        snowCoverCaptureLogged = snowCoverMissLogged = false;
+    }
+    bool TryCaptureSnowCoverSrvs(bool confirmedColorPass) noexcept {
+        if (!context || !settings.csSnowCover || !lighting.CommunityShaders() || snowCoverFrame == frameNumber)
+            return snowCoverFrame == frameNumber;
+        if (snowCoverCheckFrame != frameNumber) {
+            snowCoverCheckFrame = frameNumber;
+            snowCoverChecks = 0;
+            snowCoverDraws = 0;
+            snowCoverSeenMask = 0;
+        }
+        if (confirmedColorPass) {
+            if (snowCoverChecks >= 32)
+                return false;
+            ++snowCoverChecks;
+        } else {
+            // During Z-prepass (before Observe confirms kMAIN), only sample
+            // sparsely so thousands of depth-only draws never exhaust the budget.
+            const std::uint32_t n = ++snowCoverDraws;
+            if ((n & 63u) != 1u)
+                return false;
+        }
+        ID3D11ShaderResourceView* srvs[9]{};
+        context->PSGetShaderResources(38, 9, srvs);
+        std::uint32_t mask = 0;
+        for (std::size_t i = 0; i < 9; ++i)
+            if (srvs[i]) mask |= (1u << i);
+        snowCoverSeenMask |= mask;
+        if (srvs[0] && srvs[6]) { // t38 SnowAlbedo && t44 SnowMap
+            for (std::size_t i = 0; i < snowCoverSrvs.size(); ++i)
+                snowCoverSrvs[i].Attach(srvs[i]);
+            snowCoverFrame = frameNumber;
+            if (!snowCoverCaptureLogged) {
+                snowCoverCaptureLogged = true;
+                spdlog::info("[SnowCover] captured CS textures frame={} colorChecks={} draws={} mask=0x{:03X}",
+                             frameNumber, snowCoverChecks, snowCoverDraws, mask);
+            }
+            return true;
+        }
+        for (auto* srv : srvs)
+            if (srv) srv->Release();
+        if (confirmedColorPass && snowCoverChecks == 32 && !snowCoverMissLogged) {
+            snowCoverMissLogged = true;
+            spdlog::info("[SnowCover] color-pass probe saw mask=0x{:03X} after 32 checks (draws={}) on frame {}",
+                         snowCoverSeenMask, snowCoverDraws, frameNumber);
+        }
+        return false;
+    }
     ActiveCellMask cells, realCells, grassCells;
     ObjectHandoff objectHandoff;
     SpinHandoff spinHandoff;
@@ -1814,6 +1877,7 @@ void AcquireDevice() {
         runtime.backend->OnShutdown();
     }
     runtime.haveDevice = false;
+    runtime.ClearSnowCoverSrvs();
     runtime.context = context;
     runtime.grassBuffer = {};
     runtime.perf.SetDevice(nullptr);
@@ -2454,6 +2518,7 @@ void PrepareFrame() {
             runtime.backend->OnShutdown();
         SettingsPanel::Shutdown();
         runtime.groundNoise.Shutdown();
+        runtime.ClearSnowCoverSrvs();
         runtime.haveDevice = false;
         if (auto logger = spdlog::default_logger())
             logger->flush();
@@ -3379,6 +3444,8 @@ struct WorldObservation {
             keep[i].Attach(bound[i]);
         if (!bound[0] || bound[0] != view(RT::kMAIN) || !depth || !primary)
             return false;
+        runtime.sawMainColorFrame = runtime.frameNumber;
+        runtime.TryCaptureSnowCoverSrvs(true);
         if (depth.Get() != primary) {
             // A read-only DSV on the primary subresource is also valid.
             ComPtr<ID3D11Resource> resource;
@@ -3567,9 +3634,23 @@ void Draw(RE::BSRenderPass* pass, std::uint32_t technique, bool alphaTest, std::
     if (auto original = origDraw.load()) {
         auto* sample = observingWorld;
         const bool lighting = sample && !currentCascade && sample->ShouldSample(pass);
+        const auto shaderType = (pass && pass->shader) ? pass->shader->shaderType.get() : RE::BSShader::Type::None;
+        const bool snowShader = shaderType == RE::BSShader::Type::Lighting ||
+            shaderType == RE::BSShader::Type::Grass || shaderType == RE::BSShader::Type::DistantTree;
+        const bool snowAllowed = runtime.settings.csSnowCover &&
+            runtime.lighting.CommunityShaders() &&
+            runtime.backend && runtime.backend->NativeSnowCoverCompiled();
+        const bool captureSnow = !currentCascade && snowAllowed &&
+            runtime.snowCoverFrame != runtime.frameNumber &&
+            snowShader && renderThread.load(std::memory_order_relaxed) == ::GetCurrentThreadId() && runtime.context;
+        if (!snowAllowed && runtime.snowCoverFrame != UINT64_MAX &&
+            renderThread.load(std::memory_order_relaxed) == ::GetCurrentThreadId())
+            runtime.ClearSnowCoverSrvs();
         original(pass, technique, alphaTest, flags);
         if (lighting && observingWorld == sample && sample->Observe())
             observingWorld = nullptr;
+        if (captureSnow && runtime.snowCoverFrame != runtime.frameNumber)
+            runtime.TryCaptureSnowCoverSrvs(runtime.sawMainColorFrame == runtime.frameNumber);
     }
 }
 __declspec(noinline) void DrawCandidate(RE::BSRenderPass* pass, std::uint32_t technique, bool alphaTest,
@@ -3772,6 +3853,16 @@ void CaptureLighting(SkyrimFrameSnapshot& f) {
         for (unsigned axis = 0; axis < 3; ++axis)
             for (unsigned side = 0; side < 2; ++side)
                 f.directionalAmbient[axis][side] = Color(sky->directionalAmbientColors[axis][side]);
+        float windSpeed = (std::isfinite(sky->windSpeed) && sky->windSpeed > 0.001f) ? sky->windSpeed : -1.0f;
+        if (windSpeed < 0.0f) {
+            const float cur = sky->currentWeather ? static_cast<float>(sky->currentWeather->data.windSpeed) / 255.0f : 0.25f;
+            const float prev = sky->lastWeather ? static_cast<float>(sky->lastWeather->data.windSpeed) / 255.0f : cur;
+            const float pct = std::isfinite(sky->currentWeatherPct) ? std::clamp(sky->currentWeatherPct, 0.0f, 1.0f) : 1.0f;
+            windSpeed = prev + (cur - prev) * pct;
+        }
+        f.windSpeed = std::clamp(windSpeed, 0.0f, 2.0f);
+        if (std::isfinite(sky->windAngle))
+            f.windDir = {std::sin(sky->windAngle), std::cos(sky->windAngle)};
     }
     auto* scene = state.shadowSceneNode[0];
     if (!scene)
@@ -3928,6 +4019,13 @@ bool CaptureNativeLighting(viewer::NativeLightingInputs& in, Renderer& renderer,
         if (!in.targets[i]) return false;
     }
     in.Capture(*runtime.context.Get());
+    if ((!in.textures[38] || !in.textures[44]) && runtime.settings.csSnowCover &&
+        runtime.backend && runtime.backend->NativeSnowCoverCompiled() &&
+        runtime.snowCoverFrame == runtime.frameNumber) {
+        for (std::size_t i = 0; i < runtime.snowCoverSrvs.size(); ++i)
+            if (!in.textures[38 + i] && runtime.snowCoverSrvs[i])
+                in.textures[38 + i] = runtime.snowCoverSrvs[i];
+    }
     // The light grid is optional. A diffuse resolve needs only the shared, feature and per-frame buffers.
     return in.constants[5] && in.constants[6] && in.constants[12] && in.textures[17];
 }
