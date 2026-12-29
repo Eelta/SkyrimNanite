@@ -662,7 +662,11 @@ bool VirtualTerrainPass::Draw(ID3D11DeviceContext* context, bool rescue, ID3D11S
     const TerrainLighting::Binding& lighting) noexcept {
     auto& s = *state_;
     if (!rescue) s.ready = false;
-    const bool material = count == 5 && s.materialPs;
+    // Local PBR merge: the fork's native-lighting material path binds a sixth
+    // private PBR render target (t6 in NativeSurface.hlsli). PSTerrainNative /
+    // PSJoinNative still write SV_Target0..4; the extra target stays cleared,
+    // which disables PBR for terrain and keeps the legacy highlight fallback.
+    const bool material = (count == 5 || count == 6) && s.materialPs;
     if (!context || !frame.reverseZ || !frameCb || !dsv || !depthState || !rtvs || !count || (count > 2 && !material) ||
         std::find(rtvs, rtvs + count, nullptr) != rtvs + count || (rescue && !s.ready)) return false;
     if (!rescue) {
