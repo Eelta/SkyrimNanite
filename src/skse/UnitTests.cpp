@@ -3550,6 +3550,9 @@ TEST_CASE("INI overrides, defaults and invalid numeric settings") {
     CHECK(config->enableDirectionalSnow);
     CHECK(config->grassMaxDistance == 36000.0f);
     CHECK(config->grassBrightness == 1.f);
+    CHECK(config->grassSaturation == 1.f);
+    CHECK(config->treeBrightness == 1.f);
+    CHECK(config->treeSaturation == 1.f);
     CHECK_FALSE(config->enableShadowCascadeBatching);
     CHECK_FALSE(config->enablePointSpotShadowBatching);
     CHECK(config->shadowBatchIncludeTrees);
@@ -3564,10 +3567,21 @@ TEST_CASE("INI overrides, defaults and invalid numeric settings") {
     CHECK(config->ribbonProbe == RibbonProbe::Off);
     for (const auto* value : {"0.249", "2.001", "-1", "nan", "inf", "-inf", "bad"}) {
         CAPTURE(value);
-        std::ofstream(path) << "[SkyrimNanite]\nGrassBrightness=" << value << '\n';
+        std::ofstream(path) << "[SkyrimNanite]\nGrassBrightness=" << value
+                            << "\nTreeBrightness=" << value << '\n';
         config = Config::Load(path);
         REQUIRE(config);
         CHECK(config->grassBrightness == 1.f);
+        CHECK(config->treeBrightness == 1.f);
+    }
+    for (const auto* value : {"-0.01", "2.001", "-1", "nan", "inf", "-inf", "bad"}) {
+        CAPTURE(value);
+        std::ofstream(path) << "[SkyrimNanite]\nGrassSaturation=" << value
+                            << "\nTreeSaturation=" << value << '\n';
+        config = Config::Load(path);
+        REQUIRE(config);
+        CHECK(config->grassSaturation == 1.f);
+        CHECK(config->treeSaturation == 1.f);
     }
     for (const auto value : {-1, 0, 1, 2, 3, 4, 5, 6, 7, 8}) {
         std::ofstream(path) << "[SkyrimNanite]\nRibbonProbe=" << value << "\nRibbonProbeGeometry=misttest_1d.nif:4\n";
@@ -3598,6 +3612,9 @@ TEST_CASE("The shipped INI picks settings for the renderer and the build, and th
     CHECK(enb->grassFullDistance == 20000.f);
     CHECK(enb->grassMaxDistance == 47000.f);
     CHECK(enb->grassBrightness == 1.f);
+    CHECK(enb->grassSaturation == 1.f);
+    CHECK(enb->treeBrightness == 1.f);
+    CHECK(enb->treeSaturation == 1.f);
     CHECK(enb->opaqueDetail == 2);
     CHECK(enb->doubleTriangleCapacity);
     CHECK(enb->compactWorkBuffers);
@@ -3636,12 +3653,17 @@ TEST_CASE("The shipped INI picks settings for the renderer and the build, and th
         CHECK(adjusted->grassBrightness == brightness);
     }
     std::ofstream(own) << "[SkyrimNanite]\nSoftwareRaster=true\nGrassBrightness=1.35\n"
+                          "GrassSaturation=0.65\nTreeBrightness=0.85\nTreeSaturation=1.45\n"
                           "DebugSplit=.42\nDebugSplitFeatherPx=300\nDebugSplitSweep=true\n";
     const auto combined = Config::Load(shipped, own, {true, false});
     REQUIRE(combined);
     CHECK(combined->debugMode == 0); // Selecting a debug view is still session only.
     CHECK(combined->softwareRaster);
     CHECK(combined->grassBrightness == 1.35f);
+    CHECK(combined->grassSaturation == 0.65f);
+    CHECK(combined->treeBrightness == 0.85f);
+    CHECK(combined->treeSaturation == 1.45f);
+    CHECK(combined->BenchmarkPreset() != enb->BenchmarkPreset());
     CHECK(combined->debugSplit == .42f);
     CHECK(combined->debugSplitFeatherPx == 300.f);
     CHECK(combined->debugSplitSweep);
@@ -3650,6 +3672,9 @@ TEST_CASE("The shipped INI picks settings for the renderer and the build, and th
     const auto reset = Config::Load(shipped, own, {true, false});
     REQUIRE(reset);
     CHECK(reset->grassBrightness == 1.f);
+    CHECK(reset->grassSaturation == 1.f);
+    CHECK(reset->treeBrightness == 1.f);
+    CHECK(reset->treeSaturation == 1.f);
     CHECK_FALSE(reset->softwareRaster);
     CHECK(reset->debugSplit == 0.f);
     CHECK(reset->debugSplitFeatherPx == 0.f);

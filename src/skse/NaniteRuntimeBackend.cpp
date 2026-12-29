@@ -1592,7 +1592,8 @@ void NaniteRuntimeBackend::Render(const SkyrimFrameSnapshot& frame, bool reflect
     renderer_.SetDistantGrass(frame.settings.enableDistantGrass, frame.settings.grassMaxDistance,
                               frame.parentLod ? 0.f : frame.settings.nativeGrassLimit, frame.settings.grassFullDistance);
     renderer_.SetGrassLod(frame.settings.enableGrassLod);
-    renderer_.SetGrassBrightness(frame.settings.grassBrightness);
+    renderer_.SetFoliageColorAdjust(frame.settings.grassBrightness, frame.settings.grassSaturation,
+                                     frame.settings.treeBrightness, frame.settings.treeSaturation);
     renderer_.SetMaterialDetail(frame.settings.enableDistantNormals, frame.settings.enableDirectionalSnow,
                                 frame.settings.opaqueDetail, frame.settings.directionalSnowStrength,
                                 frame.settings.treeCanopyFadeDistance);

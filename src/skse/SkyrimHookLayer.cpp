@@ -611,6 +611,9 @@ struct Runtime {
         auto frame = settings;
         if (SettingsPanel::Open()) {
             if (preview.grassBrightness) frame.grassBrightness = *preview.grassBrightness;
+            if (preview.grassSaturation) frame.grassSaturation = *preview.grassSaturation;
+            if (preview.treeBrightness) frame.treeBrightness = *preview.treeBrightness;
+            if (preview.treeSaturation) frame.treeSaturation = *preview.treeSaturation;
             if (preview.treeSwayStrength) frame.treeSwayStrength = *preview.treeSwayStrength;
             if (preview.debugSplit) frame.debugSplit = *preview.debugSplit;
             if (preview.debugSplitFeatherPx) frame.debugSplitFeatherPx = *preview.debugSplitFeatherPx;
@@ -624,6 +627,7 @@ struct Runtime {
     autocook::Candidates visitCandidates;
     std::uint32_t checkedVisit{};
     GroundNoiseSwap groundNoise;
+    std::optional<bool> lastGroundNoiseWanted;
     bool groundShadowsAtStart{}, rebuildAsked{}, inputInstalled{}, presentInstalled{};
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
@@ -2518,6 +2522,7 @@ void PrepareFrame() {
             runtime.backend->OnShutdown();
         SettingsPanel::Shutdown();
         runtime.groundNoise.Shutdown();
+        runtime.lastGroundNoiseWanted.reset();
         runtime.ClearSnowCoverSrvs();
         runtime.haveDevice = false;
         if (auto logger = spdlog::default_logger())
@@ -2733,9 +2738,14 @@ void PrepareFrame() {
                              prevExteriorWorldRendered);
     Progress(Phase::Cull);
     const bool publicMain = UpdateCull(world, loading);
-    if (runtime.haveDevice && runtime.exteriorFrame && runtime.frameNumber % 30 == 0) {
-        const auto root = Manager::GetLODLandRoot();
-        runtime.groundNoise.Update(runtime.device.Get(), root.get(), runtime.settings.enabled && runtime.settings.evenGroundNoise);
+    if (runtime.haveDevice && runtime.exteriorFrame) {
+        const bool wantNoise = runtime.settings.enabled && runtime.settings.evenGroundNoise;
+        if (!runtime.lastGroundNoiseWanted || *runtime.lastGroundNoiseWanted != wantNoise ||
+            runtime.frameNumber % 30 == 0) {
+            const auto root = Manager::GetLODLandRoot();
+            runtime.groundNoise.Update(runtime.device.Get(), root.get(), wantNoise);
+            runtime.lastGroundNoiseWanted = wantNoise;
+        }
     }
     TraceWalk(id);
     const bool active = runtime.haveDevice && runtime.exteriorFrame && !runtime.privateFrame &&

@@ -3496,6 +3496,7 @@ namespace snan::viewer
         }
         f.windowGlow = { settings.windowGlowColor.x, settings.windowGlowColor.y, settings.windowGlowColor.z, 0.0f };
         f.treeWind = settings.treeWind;
+        f.foliageColorAdjust = { m_treeBrightness, m_treeSaturation, m_grassBrightness, m_grassSaturation };
         f.instanceMaskWordOffset = m_hiddenInstances.empty() ? 0u : static_cast<std::uint32_t>(m_instanceMaskOffset);
         UpdateEmittanceConstants(settings.windowGlowColor, settings.emittancePalette);
     }
@@ -3544,6 +3545,7 @@ namespace snan::viewer
         f.streamingEnabled = (m_stream.enabled && m_sceneCommitted) ? 1u : 0u;
         f.streamGroupWords = m_stream.groupWords;
         f.assetResidentWordOffset = m_stream.groupWords;
+        f.foliageColorAdjust = { m_treeBrightness, m_treeSaturation, m_grassBrightness, m_grassSaturation };
 
         UploadFrameConstants(f);
     }
@@ -4642,6 +4644,7 @@ namespace snan::viewer
         f.clipPlane = p.clipPlane;
         f.windowGlow = { p.windowGlowColor.x, p.windowGlowColor.y, p.windowGlowColor.z, p.nativeShadowRange };
         f.treeWind = p.treeWind;
+        f.foliageColorAdjust = { m_treeBrightness, m_treeSaturation, m_grassBrightness, m_grassSaturation };
         f.instanceMaskWordOffset = m_hiddenInstances.empty() && m_objectHandoff.empty() && m_objectDissolve.empty() ? 0u :
                                    static_cast<std::uint32_t>(m_instanceMaskOffset);
         UpdateEmittanceConstants(p.windowGlowColor, p.emittancePalette);
@@ -7542,6 +7545,21 @@ namespace snan::viewer
         m_grassBrightness = scale;
     }
 
+    void D3D11NaniteRenderer::SetFoliageColorAdjust(float grassBrightness, float grassSaturation,
+                                                     float treeBrightness, float treeSaturation) noexcept
+    {
+        if (!(grassBrightness >= 0.25f && grassBrightness <= 2.f)) grassBrightness = 1.f;
+        if (!(grassSaturation >= 0.f && grassSaturation <= 2.f)) grassSaturation = 1.f;
+        if (!(treeBrightness >= 0.25f && treeBrightness <= 2.f)) treeBrightness = 1.f;
+        if (!(treeSaturation >= 0.f && treeSaturation <= 2.f)) treeSaturation = 1.f;
+        if (grassBrightness != m_grassBrightness || grassSaturation != m_grassSaturation)
+            m_reuseStale = true;
+        m_grassBrightness = grassBrightness;
+        m_grassSaturation = grassSaturation;
+        m_treeBrightness = treeBrightness;
+        m_treeSaturation = treeSaturation;
+    }
+
     bool D3D11NaniteRenderer::GrassActive(const RenderSettings& settings) const noexcept
     {
         return m_grass.loaded && m_grass.enabled && settings.enableGrass && settings.debugMode != DebugMode::Overdraw &&
@@ -7899,6 +7917,7 @@ namespace snan::viewer
         GrassConstants gc{};
         gc.mipBiasRow = m_native.mipBiasRow;
         gc.brightnessScale = m_grassBrightness;
+        gc.saturationScale = m_grassSaturation;
         gc.maxDistance = gs.maxDistance;
         gc.fadeStart = gs.maxDistance * 0.7f;
         // An explicit split must exclude every loaded cell, even beyond a calibrated fill distance.

@@ -4,19 +4,32 @@ UE5 Nanite-inspired virtualized meshlet DAGs, continuous screen-space error LOD,
 
 ## One-click mod
 
-Version 0.3.1 replaces `UploadGlowAtlas`'s `0.2.6–0.3.0` compute BC1 encoder and
+Version 0.3.2 adds live in-game **Tree & Grass Brightness / Saturation** sliders
+(`TreeBrightness`, `TreeSaturation`, `GrassBrightness`, `GrassSaturation` in
+`Shift+Home` / `Ctrl+Shift+N` and `SkyrimNanite.ini`, true `1.0` slider identity by
+default, zero cache rebuild under ENB and Community Shaders), fixes Community Shaders
+`2.2.0` + Freak's Floral Fields / complex-grass wrong textures & glowing distant grass
+(exact mip-0 stacked complex-grass UV detection, per-mesh uncropped-complex flagging,
+back-lit CS grass lighting, and native CS Snow Cover `0.5 * n.z + 0.5` grass angle
+matching), fixes `Skyrim.ccc` `.esp` load-order positioning and whitespace trimming,
+refreshes `GroundNoise` immediately on `Ctrl+Shift+F9` toggle, and folds
+`snan_add_season.exe` and `snan_grass_lod.exe` into `snan_cook_world.exe`
+(`--add-season`, `--grass-lod`) so the mod ships only two executables
+(`SkyrimNaniteBuilder.exe`, `snan_cook_world.exe`) plus `SkyrimNanite.dll`. Existing
+`0.2.1–0.3.1` caches are reused when mods and build settings stay unchanged; users
+upgrading from a pre-0.3.2 complex-grass cache can click **Rebuild at the next launch**
+to re-bake grass slices in a few seconds.
+
+Version 0.3.1 replaced `UploadGlowAtlas`'s `0.2.6–0.3.0` compute BC1 encoder and
 cross-format `R32G32_UINT → BC1` subresource copies (the primary suspect behind `0.2.6+`
 exterior-load freezes / `DXGI_ERROR_DEVICE_HUNG`) with the proven `0.2.5`-style `RGBA8`
 + `GenerateMips` path using adaptive `512×512` / `256×256` sizing (`17.0 MiB` on LoreRim
-for 50 glow maps), fixes pure-vanilla Skyrim SE (`bUse64bitsHDRRenderTarget=0`,
-`R11G11B10_FLOAT` `kMAIN`) double blue fog, adds **3D Distant Tree Sway** (`TreeSway=true`,
+for 50 glow maps), fixed pure-vanilla Skyrim SE (`bUse64bitsHDRRenderTarget=0`,
+`R11G11B10_FLOAT` `kMAIN`) double blue fog, added **3D Distant Tree Sway** (`TreeSway=true`,
 live weather wind with sway-padded culling bounds) and **Community Shaders Snow Cover**
-integration (`CSSnowCover=true`), fixes dark backlit distant pine trees under CS
-`NativeLighting=true`, updates opt-in **Virtual Terrain** (`VirtualTerrain=false` default)
-with CS `1.9.1/2.1.3` terrain shading, DLC worldspaces (Solstheim, Forgotten Vale, Soul
-Cairn, Apocrypha) in the cooker/WARP suite, and continuous travel, and embeds Win32
-`VERSIONINFO` metadata in all shipped binaries. Existing `0.2.1–0.3.0` caches are reused
-without rebuilding when mods and build settings stay unchanged.
+integration (`CSSnowCover=true`), fixed dark backlit distant pine trees under CS
+`NativeLighting=true`, updated opt-in **Virtual Terrain** (`VirtualTerrain=false` default),
+and embedded Win32 `VERSIONINFO` metadata in all shipped binaries.
 
 Version 0.3.0 added three opt-in experimental renderer features — clustered
 **Virtual Terrain** (`VirtualTerrain=false`), the updated adaptive/coverage

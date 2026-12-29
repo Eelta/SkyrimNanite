@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 
 project(
     SkyrimNanite
-    VERSION 0.3.1
+    VERSION 0.3.2
     LANGUAGES C CXX
 )
 
@@ -473,11 +473,15 @@ if(SNAN_BUILD_PLUGIN)
     add_dependencies(SkyrimNanite SkyrimNanitePluginAssets)
     if(SNAN_BUILD_PIPELINE)
         # The mod builds the distance itself at the first launch and brings the tools for it.
-        set(SNAN_MOD_TOOLS SkyrimNaniteBuilder snan_cook_world snan_grass_lod snan_add_season)
+        # Grass LOD baking and season folding live inside snan_cook_world (--grass-lod / --add-season).
+        set(SNAN_MOD_TOOLS SkyrimNaniteBuilder snan_cook_world)
         set(SNAN_MOD_TOOL_FILES ${SNAN_MOD_TOOLS})
         list(TRANSFORM SNAN_MOD_TOOL_FILES REPLACE "(.+)" "$<TARGET_FILE:\\1>")
         add_custom_target(SkyrimNaniteModTools ALL
             COMMAND ${CMAKE_COMMAND} -E make_directory "${SNAN_PLUGIN_STAGE_DIR}/SkyrimNanite/Tools"
+            COMMAND ${CMAKE_COMMAND} -E rm -f
+                "${SNAN_PLUGIN_STAGE_DIR}/SkyrimNanite/Tools/snan_grass_lod.exe"
+                "${SNAN_PLUGIN_STAGE_DIR}/SkyrimNanite/Tools/snan_add_season.exe"
             COMMAND ${CMAKE_COMMAND} -E copy_if_different ${SNAN_MOD_TOOL_FILES} "${SNAN_PLUGIN_STAGE_DIR}/SkyrimNanite/Tools"
             VERBATIM
         )

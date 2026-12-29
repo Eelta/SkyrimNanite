@@ -394,7 +394,9 @@ float3 ShadeLit(float3 albedo, float3 n, float3 worldPos, float canopySun, float
     const float isGreenNeedle = isTreeLeaf
         ? smoothstep(0.01f, 0.12f, (albedo.g - albedo.r) / max(albedo.g, 0.05f))
         : 0.0f;
-    const float3 litAlbedo = albedo * lerp(float3(1.0f, 1.0f, 1.0f), float3(0.950f, 1.030f, 1.000f), isGreenNeedle);
+    float3 litAlbedo = albedo * lerp(float3(1.0f, 1.0f, 1.0f), float3(0.950f, 1.030f, 1.000f), isGreenNeedle);
+    if (isTreeLeaf)
+        litAlbedo = AdjustFoliageColor(litAlbedo, FoliageColorAdjust.x, FoliageColorAdjust.y);
     const float effSun = canopySun * lerp(1.0f, 0.52f, isWoodTwig);
     const float rawNdl = dot(n, SunDir);
     // Lift deeply shadowed, back-facing crown interiors under strong sun without

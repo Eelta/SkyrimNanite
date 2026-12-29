@@ -94,6 +94,10 @@ std::uint64_t Config::BenchmarkPreset() const noexcept {
     if (virtualTerrain) hash = (hash ^ 0x53565432u) * 1099511628211ull;
     if (grassFullDistance != 0.f) hash = (hash ^ std::bit_cast<std::uint32_t>(grassFullDistance)) * 1099511628211ull;
     if (grassBrightness != 1.f) hash = (hash ^ std::bit_cast<std::uint32_t>(grassBrightness)) * 1099511628211ull;
+    if (grassSaturation != 1.f || treeBrightness != 1.f || treeSaturation != 1.f) {
+        for (float v : {grassSaturation, treeBrightness, treeSaturation})
+            hash = (hash ^ std::bit_cast<std::uint32_t>(v)) * 1099511628211ull;
+    }
     if (autoNativeGrassLimit)
         hash = (hash ^ 0x47524153u ^ std::bit_cast<std::uint32_t>(nativeGrassFadeRange)) * 1099511628211ull;
     // Legacy presets have full projected snow and no canopy fade.
@@ -552,6 +556,15 @@ std::optional<Config> Config::Load(const std::filesystem::path& file, const std:
     const auto brightness = ini.GetDoubleValue(section, "GrassBrightness", c.grassBrightness);
     if (std::isfinite(brightness) && brightness >= 0.25 && brightness <= 2.0)
         c.grassBrightness = static_cast<float>(brightness);
+    const auto grassSat = ini.GetDoubleValue(section, "GrassSaturation", c.grassSaturation);
+    if (std::isfinite(grassSat) && grassSat >= 0.0 && grassSat <= 2.0)
+        c.grassSaturation = static_cast<float>(grassSat);
+    const auto treeBright = ini.GetDoubleValue(section, "TreeBrightness", c.treeBrightness);
+    if (std::isfinite(treeBright) && treeBright >= 0.25 && treeBright <= 2.0)
+        c.treeBrightness = static_cast<float>(treeBright);
+    const auto treeSat = ini.GetDoubleValue(section, "TreeSaturation", c.treeSaturation);
+    if (std::isfinite(treeSat) && treeSat >= 0.0 && treeSat <= 2.0)
+        c.treeSaturation = static_cast<float>(treeSat);
     // Resolve "auto" on the frame thread, after grass plugins have applied their overrides.
     // Invalid explicit entries retain the old, strict behaviour.
     std::string_view limit = ini.GetValue(section, "NativeGrassLimit", "auto");

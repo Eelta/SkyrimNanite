@@ -255,6 +255,14 @@ void Contents(const SettingsPanel::View& v, SettingsPanel::Result& r) {
         if (ImGui::IsItemDeactivatedAfterEdit())
             r.changes.push_back({"SkyrimNanite", "GrassBrightness", std::format("{:.2f}", brightness)});
         Hint("Match distant grass brightness to your ENB, Community Shaders, or grass mods.");
+
+        float grassSat = s.grassSaturation;
+        ImGui::SetNextItemWidth(-ImGui::CalcTextSize("Grass saturation  ").x);
+        ImGui::SliderFloat("Grass saturation", &grassSat, 0.f, 2.f, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
+        if (ImGui::IsItemActive()) r.preview.grassSaturation = grassSat;
+        if (ImGui::IsItemDeactivatedAfterEdit())
+            r.changes.push_back({"SkyrimNanite", "GrassSaturation", std::format("{:.2f}", grassSat)});
+        Hint("Adjust distant grass color saturation live (0.00x grayscale to 2.00x vivid, 1.00x default).");
         if (s.nativeGrassLimit > 0.f)
             ImGui::TextDisabled(s.autoNativeGrassLimit ? "Native grass range up to %.0f units (auto)" :
                                                         "Native grass limit %.0f units", s.nativeGrassLimit);
@@ -273,6 +281,23 @@ void Contents(const SettingsPanel::View& v, SettingsPanel::Result& r) {
         if (ImGui::IsItemDeactivatedAfterEdit())
             r.changes.push_back({"SkyrimNanite", "TreeSwayStrength", std::format("{:.2f}", sway)});
         Hint("Scale how much distant 3D trees bend and flutter in the wind.");
+    }
+    {
+        float treeBright = s.treeBrightness;
+        ImGui::SetNextItemWidth(-ImGui::CalcTextSize("Tree brightness  ").x);
+        ImGui::SliderFloat("Tree brightness", &treeBright, 0.25f, 2.f, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
+        if (ImGui::IsItemActive()) r.preview.treeBrightness = treeBright;
+        if (ImGui::IsItemDeactivatedAfterEdit())
+            r.changes.push_back({"SkyrimNanite", "TreeBrightness", std::format("{:.2f}", treeBright)});
+        Hint("Match distant 3D tree foliage brightness to your ENB, Community Shaders, or tree mods.");
+
+        float treeSat = s.treeSaturation;
+        ImGui::SetNextItemWidth(-ImGui::CalcTextSize("Tree saturation  ").x);
+        ImGui::SliderFloat("Tree saturation", &treeSat, 0.f, 2.f, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
+        if (ImGui::IsItemActive()) r.preview.treeSaturation = treeSat;
+        if (ImGui::IsItemDeactivatedAfterEdit())
+            r.changes.push_back({"SkyrimNanite", "TreeSaturation", std::format("{:.2f}", treeSat)});
+        Hint("Adjust distant 3D tree foliage saturation live (0.00x grayscale to 2.00x vivid, 1.00x default).");
     }
     if (v.startup.environment.communityShaders && !v.startup.environment.enb)
         toggle("CS Snow Cover", s.csSnowCover, "CSSnowCover",

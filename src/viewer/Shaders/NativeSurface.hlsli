@@ -16,7 +16,10 @@ cbuffer NaniteResolveCB : register(b0)
     float  GrassBrightnessScale;
     uint   SnowCoverFlags;
     uint   NaniteTerrainPages;
-    float  NativeResolvePad;
+    float  GrassSaturationScale;
+    float  TreeBrightnessScale;
+    float  TreeSaturationScale;
+    float2 NativeResolvePad;
 };
 
 // Slots the static permutation declares but this wrapper never samples.
@@ -72,4 +75,14 @@ NaniteSurface NaniteLoadSurface(float4 position, bool grass)
     NaniteSurface pixel = NaniteLoadSurface(position);
     if ((pixel.albedo.a < 0.9f) != grass) discard;
     return pixel;
+}
+
+float3 NaniteAdjustFoliageColor(float3 color, float brightness, float saturation)
+{
+    if (brightness != 1.0f || saturation != 1.0f)
+    {
+        const float luma = dot(color, float3(0.2126f, 0.7152f, 0.0722f));
+        color = max(0.0f, lerp(luma.xxx, color, saturation)) * brightness;
+    }
+    return color;
 }

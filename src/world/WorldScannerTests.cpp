@@ -3388,7 +3388,7 @@ TEST_CASE("Skyrim.ccc non-cc plugins and implicit MAST masters activate like TES
     save(data / "ChildMod.esp", tes4(0x0, {"Skyrim.esm", "Unofficial Skyrim Special Edition Patch.esp"}));
     save(data / "Disabled.esp", tes4(0x0, {"Skyrim.esm"}));
 
-    std::ofstream(game / "Skyrim.ccc") << "Unofficial Skyrim Special Edition Patch.esp\n";
+    std::ofstream(game / "Skyrim.ccc") << "  Unofficial Skyrim Special Edition Patch.esp  \n";
     std::ofstream(lists / "plugins.txt") << "*RSkyrimChildren.esm\n*ChildMod.esp\nDisabled.esp\n";
 
     Mo2Options options;
@@ -3403,6 +3403,64 @@ TEST_CASE("Skyrim.ccc non-cc plugins and implicit MAST masters activate like TES
             data / "RSkyrimChildren.esm",
             data / "ChildMod.esp"
         });
+    }
+
+    // 1b. Non-ESM-flagged .esp in Skyrim.ccc still activates unconditionally without '*' in plugins.txt,
+    //     while real ESM-flagged masters stay ahead of non-master .esp files (matching TESDataHandler).
+    save(data / "PlainCccPatch.esp", tes4(0x0, {"Skyrim.esm"}));
+    save(data / "StandaloneChild.esp", tes4(0x0, {"Skyrim.esm"}));
+    std::ofstream(game / "Skyrim.ccc") << "PlainCccPatch.esp\n";
+    std::ofstream(lists / "plugins.txt") << "*RSkyrimChildren.esm\n*StandaloneChild.esp\n";
+    {
+        VirtualFileSystem vfs;
+        const auto profile = MountMo2Profile(vfs, options);
+        REQUIRE(profile.plugins == std::vector<fs::path>{
+            data / "Skyrim.esm",
+            data / "RSkyrimChildren.esm",
+            data / "PlainCccPatch.esp",
+            data / "StandaloneChild.esp"
+        });
+    }
+
+    // 1c. In MO2 profile mode (!plain), a Skyrim.ccc .esp omitted from loadorder.txt inserts right after base ESMs,
+    //     including when loadorder.txt is empty/missing (base ESMs stay ahead of Skyrim.ccc).
+    {
+        const auto mo2 = tmp.path / "MO2", prof = mo2 / "profiles" / "Default", stock = mo2 / "Stock Game" / "Data";
+        fs::create_directories(prof);
+        fs::create_directories(stock);
+        save(stock / "Skyrim.esm", tes4(0x1, {}));
+        save(stock / "Update.esm", tes4(0x1, {"Skyrim.esm"}));
+        save(stock / "Unofficial Skyrim Special Edition Patch.esp", tes4(0x0, {"Skyrim.esm", "Update.esm"}));
+        save(stock / "RegularMod.esp", tes4(0x0, {"Skyrim.esm"}));
+        std::ofstream(mo2 / "Stock Game" / "Skyrim.ccc") << "  Unofficial Skyrim Special Edition Patch.esp\n";
+        std::ofstream(prof / "modlist.txt") << "";
+        std::ofstream(prof / "loadorder.txt") << "Skyrim.esm\nUpdate.esm\nRegularMod.esp\n";
+        std::ofstream(prof / "plugins.txt") << "*RegularMod.esp\n";
+        Mo2Options mo2Opts;
+        mo2Opts.directory = mo2;
+        mo2Opts.profile = "Default";
+        {
+            VirtualFileSystem vfs;
+            const auto profile = MountMo2Profile(vfs, mo2Opts);
+            REQUIRE(profile.plugins == std::vector<fs::path>{
+                stock / "Skyrim.esm",
+                stock / "Update.esm",
+                stock / "Unofficial Skyrim Special Edition Patch.esp",
+                stock / "RegularMod.esp"
+            });
+        }
+        // Empty loadorder.txt: base ESMs must still precede Skyrim.ccc entries.
+        std::ofstream(prof / "loadorder.txt", std::ios::trunc);
+        {
+            VirtualFileSystem vfs;
+            const auto profile = MountMo2Profile(vfs, mo2Opts);
+            REQUIRE(profile.plugins == std::vector<fs::path>{
+                stock / "Skyrim.esm",
+                stock / "Update.esm",
+                stock / "Unofficial Skyrim Special Edition Patch.esp",
+                stock / "RegularMod.esp"
+            });
+        }
     }
 
     // 2. Even without Skyrim.ccc, an active plugin's existing MAST master activates implicitly

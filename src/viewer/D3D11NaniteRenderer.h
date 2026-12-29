@@ -304,9 +304,10 @@ namespace snan::viewer
         float pad;
         DistantSun::Projection distantSunPrevious;
         DirectX::XMFLOAT4 treeWind;      // xy = normalized wind dir, z = amplitude (world units, 0 = off), w = time (s)
+        DirectX::XMFLOAT4 foliageColorAdjust{ 1.f, 1.f, 1.f, 1.f }; // x = treeBright, y = treeSat, z = grassBright, w = grassSat
     };
     static_assert(sizeof(NaniteFrameConstants) % 16 == 0);
-    static_assert(sizeof(NaniteFrameConstants) == 704);
+    static_assert(sizeof(NaniteFrameConstants) == 720);
 
     // Captured from the same frame's unmodified BSFogProperty and standard-Z
     // projection. Inputs only live across the synchronous late draw.
@@ -386,10 +387,12 @@ namespace snan::viewer
         std::uint32_t leavingCount;
         std::uint32_t mipBiasRow;
         std::uint32_t leaving[kMaxGrassLeaving]; // cell << 16 | share of its plants still drawn, 16 bit
-        float brightnessScale;
-        float pad[3];
+        float brightnessScale = 1.f;
+        float saturationScale = 1.f;
+        float pad[2]{};
     };
     static_assert(offsetof(GrassConstants, brightnessScale) == 192);
+    static_assert(offsetof(GrassConstants, saturationScale) == 196);
     static_assert(sizeof(GrassConstants) == 208);
 
     enum GrassStatIndex : std::uint32_t
@@ -1128,6 +1131,8 @@ namespace snan::viewer
         void SetDistantGrass(bool enabled, float maxDistance, float nativeLimit = 0.0f, float fullDistance = 0.0f);
         void SetGrassLod(bool enabled) noexcept { m_useGrassLod = enabled; }
         void SetGrassBrightness(float scale) noexcept;
+        void SetFoliageColorAdjust(float grassBrightness, float grassSaturation,
+                                    float treeBrightness, float treeSaturation) noexcept;
         void SetGrassThinning(float pixels) noexcept { m_grassThinPixels = pixels; }
         [[nodiscard]] bool HasGrass() const noexcept { return m_grass.loaded; }
         [[nodiscard]] const GrassSummary& GrassInfo() const noexcept { return m_grassSummary; }
@@ -1829,6 +1834,9 @@ namespace snan::viewer
         bool m_useGrassLod = true; // Standalone callers opt in by passing the companion at upload.
         float m_grassThinPixels = 5.f;
         float m_grassBrightness = 1.f;
+        float m_grassSaturation = 1.f;
+        float m_treeBrightness = 1.f;
+        float m_treeSaturation = 1.f;
         GrassSummary m_grassSummary{};
         GpuBuffer m_grassVertices;
         GpuBuffer m_grassIndices;

@@ -9459,3 +9459,225 @@ TEST_CASE("Vanilla R11G11B10_FLOAT main target supports CaptureBeforeFog and Rep
     CHECK(packedOut == copyOut);
     CHECK(renderer.DrainDebugMessages().empty());
 }
+
+TEST_CASE("Uncropped complex grass halves V and CS complex+sphere grass avoids BasicGrassBrightness; foliage color sliders work live",
+          "[stage1][gpu][external][grass][foliage]")
+{
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    test::MakeDevice(device, context);
+    constexpr UINT w = 192, h = 128;
+    RendererConfig cfg;
+    cfg.width = w;
+    cfg.height = h;
+    D3D11NaniteRenderer r;
+    std::string error;
+    REQUIRE(r.InitializeExternal(device.Get(), context.Get(), cfg, StandaloneShaders(SNAN_SHADER_DIR), &error));
+
+    // Build a 2-slice diffuse atlas: slice 0 = white fallback, slice 1 = uncropped stacked complex grass
+    // (top half v in [0, 0.5): bright green (0, 220, 0, 255); bottom half v in [0.5, 1.0]: bright normal blue (128, 128, 255, 255)).
+    constexpr UINT s = 32;
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = td.Height = s;
+    td.MipLevels = 1;
+    td.ArraySize = 2;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_IMMUTABLE;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    std::vector<std::uint32_t> white(s * s, 0xffffffffu);
+    std::vector<std::uint32_t> stacked(s * s, 0u);
+    for (UINT y = 0; y < s; ++y)
+        for (UINT x = 0; x < s; ++x)
+            stacked[y * s + x] = (y < s / 2) ? 0xff00dc00u : 0xffff8080u; // ABGR: green top, blue-normal bottom
+    const D3D11_SUBRESOURCE_DATA init[2]{{white.data(), s * 4, 0}, {stacked.data(), s * 4, 0}};
+    ComPtr<ID3D11Texture2D> atlasTex;
+    ComPtr<ID3D11ShaderResourceView> atlasSrv;
+    REQUIRE(SUCCEEDED(device->CreateTexture2D(&td, init, &atlasTex)));
+    REQUIRE(SUCCEEDED(device->CreateShaderResourceView(atlasTex.Get(), nullptr, &atlasSrv)));
+    r.SetDiffuseAtlas(atlasSrv.Get());
+
+    // Add one TREE foliage card on the right half (x = +90, y = 420)
+    // to verify treeBrightness / treeSaturation affect ONLY isTreeLeaf.
+    Scene sc;
+    {
+        SnanAsset leaf{};
+        auto& mat = leaf.materials.emplace_back();
+        mat.flags = kMaterialFlagAlphaTest | kMaterialFlagDoubleSided | kMaterialFlagFoliage;
+        mat.alphaThreshold = 0.5f;
+        mat.baseColor[0] = 0.25f; mat.baseColor[1] = 0.80f; mat.baseColor[2] = 0.20f; mat.baseColor[3] = 1.0f;
+        const auto addV = [&](float x, float z) {
+            SnanGpuVertex v{};
+            v.pos[0] = x; v.pos[1] = 0.f; v.pos[2] = z;
+            v.octNormal = EncodeOctahedralSnorm16(0.f, -1.f, 0.f);
+            v.octTangent = EncodeOctahedralSnorm16(1.f, 0.f, 0.f);
+            v.uvHalf = PackHalf2(0.5f, 0.25f);
+            v.colorRgba8 = 0xffffffffu;
+            leaf.vertices.push_back(v);
+        };
+        addV(-55.f, -55.f); addV(55.f, -55.f); addV(55.f, 55.f); addV(-55.f, 55.f);
+        leaf.packedTriangles = { 0u | (1u << 8) | (2u << 16), 0u | (2u << 8) | (3u << 16) };
+
+        SnanGpuGroup g{};
+        g.radius = 80.f;
+        g.error = FLT_MAX;
+        g.clusterCount = 1u;
+        leaf.groups.push_back(g);
+
+        SnanGpuCluster c{};
+        c.radius = 80.f;
+        c.aabbMin[0] = -55.f; c.aabbMin[1] = -1.f; c.aabbMin[2] = -55.f;
+        c.aabbMax[0] =  55.f; c.aabbMax[1] =  1.f; c.aabbMax[2] =  55.f;
+        c.refinedGroup = -1;
+        c.packedCounts = PackClusterCounts(4u, 2u);
+        c.packedMeta = PackClusterMeta(0u, 0u, kClusterFlagDoubleSided | kClusterFlagAlphaTest | kClusterFlagFoliage);
+        c.packedCone = 0x7F000000u;
+        leaf.clusters.push_back(c);
+
+        SnanSubmeshRecord sub{};
+        sub.groupCount = 1u;
+        sub.clusterCount = 1u;
+        sub.levelCount = 1u;
+        std::memcpy(sub.aabbMin, c.aabbMin, sizeof(c.aabbMin));
+        std::memcpy(sub.aabbMax, c.aabbMax, sizeof(c.aabbMax));
+        leaf.submeshes.push_back(sub);
+        std::memcpy(leaf.aabbMin, c.aabbMin, sizeof(c.aabbMin));
+        std::memcpy(leaf.aabbMax, c.aabbMax, sizeof(c.aabbMax));
+        leaf.boundingSphere[3] = 80.f;
+        sc.assets.push_back(std::move(leaf));
+
+        SceneInstance ti{};
+        ti.assetIndex = 0;
+        XMStoreFloat4x4(&ti.world, XMMatrixTranslation(90.f, 420.f, 0.f));
+        ti.treePlacement = true;
+        sc.instances.push_back(ti);
+    }
+    REQUIRE(UploadScene(r, sc, &error));
+
+    // Upload one uncropped complex + sphere-normal grass quad on the left half (x = -90, y = 420) with full V in [0, 1].
+    SgrsGrassCache grass;
+    SgrsMeshRecord gm{};
+    gm.nifPath = "grass_test.nif";
+    gm.diffusePath = "stacked.dds";
+    gm.alphaThreshold = 0.5f;
+    gm.boundingRadius = 80.f;
+    gm.vertexOffset = 0; gm.vertexCount = 4;
+    gm.indexOffset = 0; gm.indexCount = 6;
+    gm.flags = kSgrsMeshComplex | kSgrsMeshSphereNormals | kSgrsMeshUncroppedComplex;
+    grass.meshes.push_back(gm);
+    const auto addGV = [&](float x, float z, float u, float v) {
+        SgrsGrassVertex gv{};
+        gv.pos[0] = x; gv.pos[1] = 0.f; gv.pos[2] = z;
+        gv.uvHalf = PackHalf2(u, v);
+        gv.color = 0xffffffffu;
+        gv.normal = EncodeOctahedralSnorm16(0.f, 0.f, 1.f);
+        gv.clump = EncodeOctahedralSnorm16(0.f, 0.f, 1.f);
+        grass.vertices.push_back(gv);
+    };
+    // Deliberately map v across [0.55, 1.0] (bottom half if not halved!) -> with kSgrsMeshUncroppedComplex,
+    // v*0.5 lands strictly in [0.275, 0.496] (green diffuse top half, zero normal blue!).
+    addGV(-55.f, -55.f, 0.f, 0.55f); addGV(55.f, -55.f, 1.f, 0.55f);
+    addGV(55.f, 55.f, 1.f, 1.0f);    addGV(-55.f, 55.f, 0.f, 1.0f);
+    grass.indices = {0, 1, 2, 0, 2, 3};
+    SgrsCellRecord cell{};
+    cell.cellX = 0; cell.cellY = 0; cell.instanceOffset = 0; cell.instanceCount = 1;
+    cell.aabbMin[0] = -200.f; cell.aabbMin[1] = 300.f; cell.aabbMin[2] = -100.f;
+    cell.aabbMax[0] = 0.f;    cell.aabbMax[1] = 500.f; cell.aabbMax[2] = 100.f;
+    grass.cells.push_back(cell);
+    SgrsGrassInstance gi{};
+    gi.pos[0] = -90.f; gi.pos[1] = 420.f; gi.pos[2] = 0.f;
+    gi.packed = PackGrassInstanceMeta(0, 0.f, 1.f, 1.f);
+    grass.instances.push_back(gi);
+    const std::uint32_t slices[1]{1u};
+    REQUIRE(r.UploadGrassCache(std::move(grass), slices, &error));
+    r.SetDistantGrass(true, 10000.f);
+
+    const auto color = MakeColorTarget(device.Get(), w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    const auto depth = MakeDepthTarget(device.Get(), w, h);
+    TempDir host("snan_foliage_cs");
+    WriteTestHostShaders(host.path / "Common");
+    NativeLightingInputs native;
+    native.targets[0] = color.rtv.Get();
+    const float shared[37 * 4]{};
+    const D3D11_BUFFER_DESC cbd{sizeof(shared), D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    const D3D11_SUBRESOURCE_DATA initCb{shared, 0, 0};
+    REQUIRE(SUCCEEDED(device->CreateBuffer(&cbd, &initCb, &native.constants[5])));
+
+    ExternalRenderParams p{};
+    p.rtWidth = w; p.rtHeight = h;
+    p.viewport = {0, 0, float(w), float(h), 0, 1};
+    const auto view = XMMatrixLookToRH(XMVectorZero(), XMVectorSet(0, 1, 0, 0), XMVectorSet(0, 0, 1, 0));
+    const auto proj = XMMatrixPerspectiveFovRH(.7f, float(w) / h, 15.f, 20000.f);
+    p.view = Store(view);
+    p.viewProj = p.viewProjUnjittered = p.prevViewProj = p.prevViewProjUnjittered = Store(view * proj);
+    p.projY = XMVectorGetY(proj.r[1]);
+    p.mainRTV = color.rtv.Get();
+    p.skyrimDSV = depth.dsv.Get();
+    p.sunColor = {};
+    p.skyAmbient = p.groundAmbient = {.6f, .6f, .6f};
+    p.enableHiZ = false;
+    p.enableGrass = true;
+
+    const auto drawSample = [&](UINT x0, UINT x1) {
+        const float clear[4]{};
+        context->ClearRenderTargetView(color.rtv.Get(), clear);
+        context->ClearDepthStencilView(depth.dsv.Get(), D3D11_CLEAR_DEPTH, 1.f, 0);
+        ++p.mainFrameNumber;
+        REQUIRE(r.RenderIntoExternalTargets(p));
+        const auto c = ReadTexels32(device.Get(), context.Get(), color.tex.Get());
+        const auto d = ReadTexels32(device.Get(), context.Get(), depth.tex.Get());
+        double sr = 0, sg = 0, sb = 0;
+        std::size_t n = 0;
+        for (UINT y = 0; y < h; ++y)
+            for (UINT x = x0; x < x1; ++x) {
+                const std::size_t i = std::size_t(y) * w + x;
+                if ((d[i] & 0xffffffu) < 0xffffffu) {
+                    sr += HalfAt(c, i, 0); sg += HalfAt(c, i, 1); sb += HalfAt(c, i, 2);
+                    ++n;
+                }
+            }
+        REQUIRE(n > 50u);
+        return std::array<float, 3>{float(sr / n), float(sg / n), float(sb / n)};
+    };
+
+    for (const bool csMode : {false, true}) {
+        CAPTURE(csMode);
+        if (csMode) {
+            REQUIRE(r.LoadNativeLighting(std::filesystem::path(PROJECT_ROOT) / "src/viewer", host.path, &error));
+            p.nativeLighting = &native;
+        } else {
+            p.nativeLighting = nullptr;
+        }
+        r.SetFoliageColorAdjust(1.f, 1.f, 1.f, 1.f);
+        const auto grassBase = drawSample(0, w / 2);
+        const auto treeBase = drawSample(w / 2, w);
+
+        // Uncropped complex grass MUST sample green top half (G >> B and R ~ 0, zero blue normal bleed!).
+        CHECK(grassBase[1] > 0.5f);
+        CHECK(grassBase[2] < 0.02f);
+        CHECK(grassBase[0] < 0.02f);
+        // In CS mode, complex + sphere grass must NOT be scaled by BasicGrassBrightness (0.8),
+        // so green channel is ~220/255 = 0.863 instead of 0.8 * 0.863 = 0.690.
+        if (csMode) CHECK(grassBase[1] > 0.82f);
+
+        // Grass saturation 0.0 -> grayscale (R == G == B) without changing tree leaf.
+        r.SetFoliageColorAdjust(1.f, 0.f, 1.f, 1.f);
+        const auto grassGray = drawSample(0, w / 2);
+        const auto treeAfterGrassSat = drawSample(w / 2, w);
+        CHECK(std::abs(grassGray[0] - grassGray[1]) < 0.01f);
+        CHECK(std::abs(grassGray[1] - grassGray[2]) < 0.01f);
+        CHECK(std::abs(treeAfterGrassSat[1] - treeBase[1]) < 0.005f);
+
+        // Tree brightness 1.5 + saturation 0.0 -> brighter grayscale tree without changing grass.
+        r.SetFoliageColorAdjust(1.f, 1.f, 1.5f, 0.f);
+        const auto grassAfterTree = drawSample(0, w / 2);
+        const auto treeAdj = drawSample(w / 2, w);
+        CHECK(std::abs(grassAfterTree[1] - grassBase[1]) < 0.005f);
+        CHECK(std::abs(treeAdj[0] - treeAdj[1]) < 0.01f);
+        CHECK(std::abs(treeAdj[1] - treeAdj[2]) < 0.01f);
+        const float baseLuma = 0.2126f * treeBase[0] + 0.7152f * treeBase[1] + 0.0722f * treeBase[2];
+        CHECK(std::abs(treeAdj[1] - 1.5f * baseLuma) < 0.02f);
+    }
+    r.SetFoliageColorAdjust(1.f, 1.f, 1.f, 1.f);
+    CHECK(r.DrainDebugMessages().empty());
+}

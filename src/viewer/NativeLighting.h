@@ -74,11 +74,17 @@ namespace snan::viewer
         float emissionScale;
         DirectX::XMFLOAT3 sunColor;
         float specularScale;
-        float grassBrightnessScale;
-        std::uint32_t snowCoverFlags; // bit 0: CS Snow Cover active and required SRVs (t38, t44) bound
-        std::uint32_t terrainPages;   // non-zero when CS ExtendedMaterials TerrainVT pages are bound
-        float pad;
+        float grassBrightnessScale = 1.f;
+        std::uint32_t snowCoverFlags = 0; // bit 0: CS Snow Cover active and required SRVs (t38, t44) bound
+        std::uint32_t terrainPages = 0;   // non-zero when CS ExtendedMaterials TerrainVT pages are bound
+        float grassSaturationScale = 1.f;
+        float treeBrightnessScale = 1.f;
+        float treeSaturationScale = 1.f;
+        float pad[2]{};
     };
     static_assert(offsetof(NativeResolveConstants, grassBrightnessScale) == 240);
-    static_assert(sizeof(NativeResolveConstants) == 256);
+    static_assert(offsetof(NativeResolveConstants, grassSaturationScale) == 252);
+    static_assert(offsetof(NativeResolveConstants, treeBrightnessScale) == 256);
+    static_assert(offsetof(NativeResolveConstants, treeSaturationScale) == 260);
+    static_assert(sizeof(NativeResolveConstants) == 272);
 }

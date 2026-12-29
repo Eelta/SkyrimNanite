@@ -203,6 +203,27 @@ std::vector<std::string> GrassOnlyTextures(const SgrsGrassCache &grass, std::spa
     return {paths.begin(), paths.end()};
 }
 
+size_t MarkUncroppedComplexGrass(SgrsGrassCache &grass, std::span<const std::string> objectTextures)
+{
+    std::set<std::string> shared;
+    for (const auto &path : objectTextures)
+        if (auto p = assetPath(path, "textures\\"); !p.empty()) shared.insert(std::move(p));
+    size_t changed = 0;
+    for (auto &mesh : grass.meshes)
+    {
+        const auto path = assetPath(mesh.diffusePath, "textures\\");
+        const bool want = (mesh.flags & kSgrsMeshComplex) != 0u && !path.empty() && shared.contains(path);
+        const bool have = (mesh.flags & kSgrsMeshUncroppedComplex) != 0u;
+        if (want != have)
+        {
+            if (want) mesh.flags |= kSgrsMeshUncroppedComplex;
+            else mesh.flags &= ~kSgrsMeshUncroppedComplex;
+            ++changed;
+        }
+    }
+    return changed;
+}
+
 void BuildDistantGrassCache(const fs::path &grassDir, std::string_view worldspaceName,
                             const world::VirtualFileSystem &vfs, const GrassCookOptions &opts,
                             SgrsGrassCache &outCache, GrassCookStats &outStats)

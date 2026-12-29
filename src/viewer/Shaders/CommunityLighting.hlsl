@@ -162,6 +162,9 @@ OpaqueSurface Resolve(float4 position : SV_Position)
 {
     const NaniteSurface p = NaniteLoadSurface(position);
     const bool grass = p.albedo.a < 0.9;
+    const bool grassSphere = grass && p.albedo.a > 0.6;
+    const bool grassComplex = grass && abs(p.albedo.a - 0.575) < 0.11;
+    const bool grassClumpOcc = grass && p.albedo.a < 0.4;
     const bool treeLeaf = abs(p.albedo.a - 248.0 / 255.0) < 0.5 / 255.0;
 #ifdef SNAN_VIRTUAL_TERRAIN
     const bool landscape = abs(p.albedo.a - 242.0 / 255.0) < 0.5 / 255.0;
@@ -173,7 +176,7 @@ OpaqueSurface Resolve(float4 position : SV_Position)
     {
         if (SharedData::lodBlendingSettings.DisableTerrainVertexColors) tint = 1;
         // The sphere-normal grass class opts out of clump normal bending.
-        if (p.albedo.a < 0.6) n = GrassLighting::GetClumpBlendedNormal(n, p.surface);
+        if (!grassSphere) n = GrassLighting::GetClumpBlendedNormal(n, p.surface);
     }
 #endif
 #ifdef SNAN_EYE_ARRAY
@@ -243,7 +246,7 @@ OpaqueSurface Resolve(float4 position : SV_Position)
 #endif
         albedo = pow(abs(albedo), SharedData::lodBlendingSettings.LODObjectGamma) * SharedData::lodBlendingSettings.LODObjectBrightness;
 #endif
-    if (grass && (abs(p.albedo.a - 0.5) > 0.1 || SharedData::grassLightingSettings.OverrideComplexGrassSettings))
+    if (grass && (!grassComplex || SharedData::grassLightingSettings.OverrideComplexGrassSettings))
         albedo *= SharedData::grassLightingSettings.BasicGrassBrightness;
 #ifdef SNAN_TERRAIN_LOD_BLEND
     // Lighting.hlsl applies the far-land controls after texture conversion. An unbound
@@ -260,8 +263,11 @@ OpaqueSurface Resolve(float4 position : SV_Position)
 #else
     float3 ambientNormal = n;
 #endif
-    // The private albedo is UNORM. Scale in the host's working space to preserve highlights.
-    if (grass) albedo *= GrassBrightnessScale;
+    // The private albedo is UNORM. Adjust in the host's working space to preserve highlights.
+    if (grass)
+        albedo = NaniteAdjustFoliageColor(albedo, GrassBrightnessScale, GrassSaturationScale);
+    else if (treeLeaf)
+        albedo = NaniteAdjustFoliageColor(albedo, TreeBrightnessScale, TreeSaturationScale);
 
     float snowGloss = p.vertexColor.a;
 #ifdef SNAN_SNOW_COVER
@@ -302,6 +308,8 @@ OpaqueSurface Resolve(float4 position : SV_Position)
 #endif
         if (grass || treeLeaf)
         {
+            // Match native SnowCover::GetGrassSnow flat base visibility (GrassBaseVisibility = 0.55)
+            // and grass normal angle (0.5 * n.z + 0.5) uniformly across grass meshes and far LOD cards.
             const float baseVis = grass ? 0.55f : 0.15f;
             const float skylight = baseVis * saturate(waterDist);
             const float3 snowNormal = normalize(n + float3(0.0f, 0.0f, 0.5f));
@@ -431,13 +439,14 @@ OpaqueSurface Resolve(float4 position : SV_Position)
     if (grass)
     {
         const float canopy = GrassLighting::GetCanopyVisibility(p.vertexColor.a);
-        const float clump = p.albedo.a < 0.4 ? GrassLighting::GetClumpLightVisibility(p.surface, SharedData::DirLightDirection.xyz) : 1;
+        const float clump = grassClumpOcc ? GrassLighting::GetClumpLightVisibility(p.surface, SharedData::DirLightDirection.xyz) : 1;
         ambient *= canopy;
         sun *= canopy * clump;
     }
 #endif
     float cosine = dot(n, SharedData::DirLightDirection.xyz);
-    float direct = grass ? abs(cosine) : saturate(cosine);
+    // Attenuate back-lit grass blades (subsurface translucency) instead of full abs(cosine) mirror sun.
+    float direct = grass ? (saturate(cosine) + 0.45f * saturate(-cosine)) : saturate(cosine);
     if (treeLeaf)
     {
         // Soft foliage wrap and backlit needle transmission keep distant pine crowns aligned with

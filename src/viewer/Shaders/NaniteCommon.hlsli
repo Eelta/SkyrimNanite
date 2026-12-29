@@ -312,6 +312,7 @@ cbuffer NaniteFrameCB : register(b0)
     float  FramePad1;
     float4 FrameSunPrevious[4];
     float4 TreeWind;              // xy = normalized wind dir, z = sway amplitude (world units, 0 = off), w = time (s)
+    float4 FoliageColorAdjust;    // x = treeBrightness, y = treeSaturation, z = grassBrightness, w = grassSaturation
 };
 
 // Render distance follows the camera in world space. No dependency on
@@ -333,6 +334,16 @@ float3 EvaluateAmbient(float3 n, float legacySkyWeight)
     if (UseAmbientMatrix != 0u)
         return max(0.0f, mul(AmbientMatrix, float4(n, 1.0f)));
     return lerp(GroundColor, SkyColor, legacySkyWeight);
+}
+
+float3 AdjustFoliageColor(float3 color, float brightness, float saturation)
+{
+    if (brightness != 1.0f || saturation != 1.0f)
+    {
+        const float luma = dot(color, float3(0.2126f, 0.7152f, 0.0722f));
+        color = max(0.0f, lerp(luma.xxx, color, saturation)) * brightness;
+    }
+    return color;
 }
 
 #define FOG_MODE_EXP    0

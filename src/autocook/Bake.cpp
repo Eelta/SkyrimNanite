@@ -393,10 +393,10 @@ BakeResult Bake(const BakeRequest& request, const std::function<void(const BakeP
             // Second names of files that the builder kit still knows.
             for (const auto* alias : {L"tamriel.sman", L"tamriel_diffuse.satl", L"tamriel_normal.satl"}) removeAll(cooked / alias);
             const auto addGrass = [&](const fs::path& folder) {
-                // Fall back to the separate process if the optional in-process bake failed.
+                // Fall back to a separate cooker pass if the optional in-process bake failed.
                 if (request.plan.detail == Detail::High || !present(folder / L"grass.sgrs") || present(folder / L"grass.slod")) return;
                 worker.Report("Preparing distant grass", 0);
-                if (worker.Run(L"snan_grass_lod.exe", {folder.wstring()}, {}, false)) removeAll(folder / L"grass.slod");
+                if (worker.Run(L"snan_cook_world.exe", {L"--grass-lod", folder.wstring()}, {}, false)) removeAll(folder / L"grass.slod");
             };
             range(units, .03, .97);
             addGrass(cooked);
