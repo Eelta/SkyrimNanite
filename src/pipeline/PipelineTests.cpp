@@ -3266,6 +3266,19 @@ TEST_CASE("Grass-only UV eligibility excludes half-mapped and shared textures", 
     CHECK(FullHeightGrassTextures(grass, usedByObjects) == std::vector<std::string>{"textures\\leaf.dds"});
     CHECK(GrassOnlyTextures(grass, usedByObjects) == std::vector<std::string>{
         "textures\\leaf.dds", "textures\\partial.dds", "textures\\tiled.dds"});
+
+    // Shared complex grass sheets stay uncropped in diffuse.satl and get flagged for UV halving.
+    grass.meshes[0].flags = kSgrsMeshComplex; // leaf.dds (grass-only)
+    grass.meshes[1].flags = kSgrsMeshComplex | kSgrsMeshSphereNormals; // shared.dds (shared with objects)
+    grass.meshes[2].flags = kSgrsMeshSphereNormals; // partial.dds (non-complex)
+    CHECK(MarkUncroppedComplexGrass(grass, usedByObjects) == 1);
+    CHECK((grass.meshes[0].flags & kSgrsMeshUncroppedComplex) == 0u);
+    CHECK((grass.meshes[1].flags & kSgrsMeshUncroppedComplex) == kSgrsMeshUncroppedComplex);
+    CHECK((grass.meshes[2].flags & kSgrsMeshUncroppedComplex) == 0u);
+    CHECK(MarkUncroppedComplexGrass(grass, usedByObjects) == 0);
+    // Unsharing clears the flag again.
+    CHECK(MarkUncroppedComplexGrass(grass, {}) == 1);
+    CHECK((grass.meshes[1].flags & kSgrsMeshUncroppedComplex) == 0u);
 }
 
 TEST_CASE("Stacked grass crops only confirmed diffuse stacks and invalidates reuse in both directions",
@@ -3358,6 +3371,33 @@ TEST_CASE("Padded square grass atlases keep their diffuse half even with mostly 
         CHECK(greenAlpha(marked, size, 5, 48, format) == std::array<unsigned, 2>{255, 255});
         CHECK(greenAlpha(marked + stride, size, 5, 48, format)[1] < 80);
     }
+}
+
+TEST_CASE("Complex grass corner detection inspects mip 0 even when lower mips blur the marker",
+          "[synthetic][grass][cutout]")
+{
+    Scratch temp;
+    // 64x64 sparse complex sheet baked to a 16x16 slice: only mip-0 texel (0, 63) carries the
+    // unit normal marker while neighboring bottom-half texels are empty black padding, so a
+    // downsampled blit blurs the corner well below unit length. Exact mip-0 corner detection
+    // must still match Community Shaders and crop the upper diffuse half.
+    constexpr unsigned srcSize = 64, sliceSize = 16;
+    std::vector<uint32_t> data(srcSize * srcSize, 0u);
+    for (unsigned y = 0; y < srcSize / 2; ++y)
+        for (unsigned x = 0; x < srcSize; ++x)
+            data[y * srcSize + x] = 0xff00ff00u;
+    data[srcSize * (srcSize - 1)] = 0x38ff8080u;
+    writeDds(temp.path / "sparse_complex.dds", false, srcSize, data);
+    world::VirtualFileSystem vfs;
+    vfs.MountLooseRoot(temp.path);
+    const std::array<std::string, 1> paths{"sparse_complex.dds"};
+    AtlasOptions opts{sliceSize, 2, AtlasKind::Diffuse, AtlasFormat::RGBA8};
+    opts.grassOnly = paths;
+    const auto atlas = BakeDistantTextureAtlas(vfs, paths, opts);
+    REQUIRE(atlas.paths.size() == 2);
+    const auto *slice = atlas.pixels.data() + atlas.pixels.size() / 2;
+    // Lower rows of the cropped slice must hold the upper diffuse green instead of empty black normal padding.
+    CHECK(greenAlpha(slice, sliceSize, 8, sliceSize - 2, AtlasFormat::RGBA8) == std::array<unsigned, 2>{255, 255});
 }
 
 TEST_CASE("Thin stacked grass is recognized before the atlas discards opaque details", "[synthetic][grass][cutout]")

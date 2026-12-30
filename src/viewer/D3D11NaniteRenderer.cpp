@@ -681,8 +681,8 @@ namespace snan::viewer
         m_fxCullCb.Reset();
         m_csFxCull.Reset();
         m_hiddenFormIdSet.clear();
-        m_psGlowBlit.Reset();
-        m_csGlowEncode.Reset();
+        for (auto& ps : m_psGlowBlit)
+            ps.Reset();
         m_fallbackGlowSrv.Reset();
         m_fallbackGlowTex.Reset();
         m_fallbackAtlasSrv.Reset();
@@ -709,6 +709,7 @@ namespace snan::viewer
         m_capturedColor.Reset();
         m_beforeFog.Reset();
         m_beforeFogSrv.Reset();
+        m_beforeFogFormat = DXGI_FORMAT_UNKNOWN;
         m_ownedWidth = m_ownedHeight = 0;
         for (auto& row : m_psWithOwnership)
             for (auto& ps : row)
@@ -884,156 +885,10 @@ namespace snan::viewer
 
     namespace
     {
-        constexpr UINT kGlowSize = 512u, kGlowMips = 10u;
-        // Blocks of one level. The 4x4, 2x2 and 1x1 levels take a whole block each.
-        constexpr UINT GlowBlocks(UINT mip) { return std::max(1u, (kGlowSize >> mip) / 4u); }
-        static_assert(kGlowSize >> (kGlowMips - 1u) == 1u && GlowBlocks(kGlowMips - 1u) == 1u);
-        constexpr char kGlowSizeText[] = "512u", kGlowMipsText[] = "10u";
-
-        // One texel per 4x4 block. The largest level is on the left and the others are stacked beside it.
-        constexpr char kGlowEncodeCs[] = R"hlsl(
-Texture2D<float4> Src : register(t0);
-RWTexture2D<uint2> Blocks : register(u0);
-static float3 Texel[16];
-static float Weight[16];
-static float LeastError;
-static uint2 Block;
-
-uint Pack565(float3 c)
-{
-    const uint3 q = uint3(saturate(c) * float3(31.0f, 63.0f, 31.0f) + 0.5f);
-    return (q.r << 11) | (q.g << 5) | q.b;
-}
-float3 Unpack565(uint c)
-{
-    return float3((c >> 11) & 31u, (c >> 5) & 63u, c & 31u) / float3(31.0f, 63.0f, 31.0f);
-}
-void Try(float3 a, float3 b)
-{
-    const uint x = Pack565(a), y = Pack565(b);
-    const uint c0 = max(x, y), c1 = min(x, y); // The larger one first selects four colors.
-    const float3 hi = Unpack565(c0), lo = Unpack565(c1);
-    const float3 palette[4] = { hi, lo, lerp(hi, lo, 1.0f / 3.0f), lerp(hi, lo, 2.0f / 3.0f) };
-    float error = 0.0f;
-    uint picks = 0;
-    [loop] for (uint i = 0; i < 16; ++i)
-    {
-        float least = 1e9f;
-        uint pick = 0;
-        [unroll] for (uint k = 0; k < 4; ++k)
+        constexpr bool IsSupportedHdrTarget(DXGI_FORMAT format) noexcept
         {
-            // Equal colors select three and a transparent black, so stay on the first.
-            const float3 d = Texel[i] - palette[k];
-            const float e = dot(d, d);
-            if (e < least && (k == 0 || c0 != c1)) { least = e; pick = k; }
+            return format == DXGI_FORMAT_R16G16B16A16_FLOAT || format == DXGI_FORMAT_R11G11B10_FLOAT;
         }
-        error += Weight[i] * least;
-        picks |= pick << (2 * i);
-    }
-    if (error < LeastError)
-    {
-        LeastError = error;
-        Block = uint2(c0 | (c1 << 16), picks);
-    }
-}
-
-[numthreads(8, 8, 1)]
-void main(uint2 id : SV_DispatchThreadID)
-{
-    uint mip = 0, width = SIZE / 4u;
-    uint2 at = id;
-    if (id.x >= width)
-    {
-        at.x -= width;
-        [loop] for (mip = 1; mip < MIPS; ++mip)
-        {
-            width = max(1u, (SIZE >> mip) / 4u);
-            if (at.y < width) break;
-            at.y -= width;
-        }
-    }
-    if (mip == MIPS || any(at >= width)) return;
-
-    float3 mean = 0.0f, dark = 1.0f;
-    uint i;
-    [loop] for (i = 0; i < 16; ++i)
-    {
-        // Levels below 4x4 repeat their last texels.
-        Texel[i] = Src.Load(int3(min(at * 4 + uint2(i & 3, i >> 2), (SIZE >> mip) - 1u), mip)).rgb;
-        // Texels this dark are off, see the noise floor in NaniteDraw.hlsl. Do not let a lit pane beside them lift them.
-        Weight[i] = 1.0f;
-        if (all(Texel[i] <= 0.04f))
-        {
-            Weight[i] = 32.0f;
-            dark = min(dark, Texel[i]);
-        }
-        mean += Texel[i] / 16.0f;
-    }
-    float3x3 spread = 0.0f;
-    [loop] for (i = 0; i < 16; ++i)
-    {
-        const float3 d = Texel[i] - mean;
-        spread += float3x3(d.x * d, d.y * d, d.z * d);
-    }
-    // The line through the colors along which they differ most.
-    float3 axis = spread[0];
-    if (spread[1][1] > spread[0][0]) axis = spread[1];
-    if (spread[2][2] > max(spread[0][0], spread[1][1])) axis = spread[2];
-    [loop] for (i = 0; i < 8; ++i)
-    {
-        axis = mul(spread, axis);
-        axis /= max(max(abs(axis.x), max(abs(axis.y), abs(axis.z))), 1e-20f);
-    }
-    axis /= max(length(axis), 1e-10f);
-    float low = 1e9f, high = -1e9f;
-    [loop] for (i = 0; i < 16; ++i)
-    {
-        const float t = dot(Texel[i] - mean, axis);
-        low = min(low, t);
-        high = max(high, t);
-    }
-    // The ends of the line, slightly inside of them, the dark color itself, then twice the least squares for the best so far.
-    LeastError = 1e9f;
-    const float inset = (high - low) / 16.0f;
-    float3 from = mean + axis * high, to = mean + axis * low;
-    [loop] for (uint attempt = 0; attempt < 5; ++attempt)
-    {
-        if (attempt == 1)
-        {
-            from = mean + axis * (high - inset);
-            to = mean + axis * (low + inset);
-        }
-        else if (attempt == 2)
-        {
-            if (any(dark > 0.04f)) continue;
-            from = mean + axis * high;
-            to = dark;
-        }
-        else if (attempt > 2)
-        {
-            float aa = 0.0f, ab = 0.0f, bb = 0.0f;
-            float3 ax = 0.0f, bx = 0.0f;
-            [loop] for (i = 0; i < 16; ++i)
-            {
-                const uint pick = (Block.y >> (2 * i)) & 3;
-                const float a = pick == 0 ? 1.0f : pick == 1 ? 0.0f : pick == 2 ? 2.0f / 3.0f : 1.0f / 3.0f;
-                const float b = 1.0f - a, w = Weight[i];
-                aa += w * a * a;
-                ab += w * a * b;
-                bb += w * b * b;
-                ax += w * a * Texel[i];
-                bx += w * b * Texel[i];
-            }
-            const float det = aa * bb - ab * ab;
-            if (det <= 1e-4f) break;
-            from = (ax * bb - bx * ab) / det;
-            to = (bx * aa - ax * ab) / det;
-        }
-        Try(from, to);
-    }
-    Blocks[id] = Block;
-}
-)hlsl";
     }
 
     bool D3D11NaniteRenderer::ReloadShaders(std::string* outError)
@@ -1152,9 +1007,6 @@ void main(uint2 id : SV_DispatchThreadID)
             jobs.push_back(std::move(j));
         };
 
-        if (!m_csGlowEncode)
-            jobs.push_back({ShaderKind::CS, L"GlowEncodeCS", kGlowEncodeCs, "main", "cs_5_0", {{"SIZE", kGlowSizeText}, {"MIPS", kGlowMipsText}},
-                            std::addressof(m_csGlowEncode), nullptr, nullptr});
         addCs(L"NaniteCullCS.hlsl", "InstanceCullCS", m_csInstanceCull);
         addCs(L"NaniteCullCS.hlsl", "PredictGroupsCS", m_csPredict);
         addCs(L"NaniteCullCS.hlsl", "OriginalCullCS", m_csOriginals);
@@ -2559,6 +2411,7 @@ void main(uint2 id : SV_DispatchThreadID)
                 gi.flags |= kInstanceFlagFoliageTransition;
             }
             if (pi.treePlacement && canopies[pi.assetIndex].density > 0.f) gi.flags |= kInstanceFlagTreePlacement;
+            if (pi.treePlacement) gi.flags |= kInstanceFlagTreeSway;
             const bool fullLod = (pi.worldFlags & 0x10000u) != 0u;
             if (fullLod) gi.flags |= kInstanceFlagFullLod;
             gi.flags |= (static_cast<std::uint32_t>(pi.emittanceIndex) << kInstanceFlagEmittanceShift);
@@ -2939,8 +2792,15 @@ void main(uint2 id : SV_DispatchThreadID)
             return true;
         }
         const UINT slices = static_cast<UINT>(std::min<std::size_t>(ddsBlobs.size(), 255u));
-        if (!m_psGlowBlit) {
-            const D3D_SHADER_MACRO macros[] = { { "SIZE", kGlowSizeText }, {} };
+        // Keep RGBA8 + GenerateMips (no compute BC1 encode or cross-format R32G32_UINT->BC1 copies,
+        // which triggered DXGI_ERROR_DEVICE_HUNG / nvlddmkm Event 153 on some D3D11 driver/hook stacks).
+        // Use 512x512 up to 16 maps (<= 22.7 MiB) and 256x256 above 16 maps (~17.3 MiB for 51 maps).
+        const bool fullRes = slices <= 16u;
+        const UINT glowSize = fullRes ? 512u : 256u;
+        const UINT glowMips = fullRes ? 10u : 9u;
+        auto& psBlit = m_psGlowBlit[fullRes ? 1 : 0];
+        if (!psBlit) {
+            const D3D_SHADER_MACRO macros[] = { { "SIZE", fullRes ? "512.0f" : "256.0f" }, {} };
             static constexpr char kBlitPs[] =
                 "Texture2D<float4> Src : register(t0);\n"
                 "SamplerState Smp : register(s0);\n"
@@ -2951,47 +2811,35 @@ void main(uint2 id : SV_DispatchThreadID)
             const HRESULT hr = D3DCompile(kBlitPs, sizeof(kBlitPs) - 1, "GlowBlitPS", macros, nullptr,
                 "main", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errs);
             if (FAILED(hr) || FAILED(m_device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(),
-                                                                 nullptr, m_psGlowBlit.ReleaseAndGetAddressOf()))) {
+                                                                 nullptr, psBlit.ReleaseAndGetAddressOf()))) {
                 SetError(outError, "Failed to compile glow atlas blit shader.");
                 return false;
             }
         }
-        // The shaders only read RGB, so BC1 is enough: an eighth of the size of RGBA8.
-        CD3D11_TEXTURE2D_DESC td(DXGI_FORMAT_BC1_UNORM, kGlowSize, kGlowSize, 1u + slices, kGlowMips);
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = glowSize;
+        td.Height = glowSize;
+        td.MipLevels = glowMips;
+        td.ArraySize = 1u + slices;
+        td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        td.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
         ComPtr<ID3D11Texture2D> arrayTex;
-        if (FAILED(m_device->CreateTexture2D(&td, nullptr, &arrayTex))) {
-            SetError(outError, "Failed to create glow atlas Texture2DArray.");
+        if (const HRESULT hr = m_device->CreateTexture2D(&td, nullptr, &arrayTex); FAILED(hr)) {
+            SetError(outError, "Failed to create glow atlas Texture2DArray: " + HrToString(hr));
             return false;
         }
         ComPtr<ID3D11ShaderResourceView> arraySrv;
-        const CD3D11_SHADER_RESOURCE_VIEW_DESC srvd(D3D11_SRV_DIMENSION_TEXTURE2DARRAY, td.Format, 0, kGlowMips, 0, td.ArraySize);
-        if (FAILED(m_device->CreateShaderResourceView(arrayTex.Get(), &srvd, &arraySrv))) {
-            SetError(outError, "Failed to create glow atlas SRV.");
-            return false;
-        }
-        // Uncompressed for one map at a time. Its blocks are written as integers and copied as they are.
-        UINT blockRows = 0;
-        for (UINT m = 1; m < kGlowMips; ++m) blockRows += GlowBlocks(m);
-        const CD3D11_TEXTURE2D_DESC plainDesc(DXGI_FORMAT_R8G8B8A8_UNORM, kGlowSize, kGlowSize, 1, kGlowMips,
-            D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, D3D11_USAGE_DEFAULT, 0, 1, 0, D3D11_RESOURCE_MISC_GENERATE_MIPS);
-        const CD3D11_TEXTURE2D_DESC blockDesc(DXGI_FORMAT_R32G32_UINT, GlowBlocks(0) + GlowBlocks(1), std::max(GlowBlocks(0), blockRows),
-            1, 1, D3D11_BIND_UNORDERED_ACCESS);
-        const CD3D11_RENDER_TARGET_VIEW_DESC topLevel(D3D11_RTV_DIMENSION_TEXTURE2D, plainDesc.Format);
-        ComPtr<ID3D11Texture2D> plain, blocks;
-        ComPtr<ID3D11ShaderResourceView> plainSrv;
-        ComPtr<ID3D11RenderTargetView> plainRtv;
-        ComPtr<ID3D11UnorderedAccessView> blocksUav;
-        if (FAILED(m_device->CreateTexture2D(&plainDesc, nullptr, &plain)) ||
-            FAILED(m_device->CreateShaderResourceView(plain.Get(), nullptr, &plainSrv)) ||
-            FAILED(m_device->CreateRenderTargetView(plain.Get(), &topLevel, &plainRtv)) ||
-            FAILED(m_device->CreateTexture2D(&blockDesc, nullptr, &blocks)) ||
-            FAILED(m_device->CreateUnorderedAccessView(blocks.Get(), nullptr, &blocksUav))) {
-            SetError(outError, "Failed to create glow atlas encoder targets.");
+        const CD3D11_SHADER_RESOURCE_VIEW_DESC srvd(D3D11_SRV_DIMENSION_TEXTURE2DARRAY, td.Format, 0, glowMips, 0, td.ArraySize);
+        if (const HRESULT hr = m_device->CreateShaderResourceView(arrayTex.Get(), &srvd, &arraySrv); FAILED(hr)) {
+            SetError(outError, "Failed to create glow atlas SRV: " + HrToString(hr));
             return false;
         }
 
         const float black[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-        const D3D11_VIEWPORT vp{ 0.0f, 0.0f, static_cast<float>(kGlowSize), static_cast<float>(kGlowSize), 0.0f, 1.0f };
+        const D3D11_VIEWPORT vp{ 0.0f, 0.0f, static_cast<float>(glowSize), static_cast<float>(glowSize), 0.0f, 1.0f };
         m_context->IASetInputLayout(nullptr);
         m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         m_context->RSSetViewports(1, &vp);
@@ -3000,60 +2848,64 @@ void main(uint2 id : SV_DispatchThreadID)
         const float blendFactor[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
         m_context->OMSetBlendState(m_bsOpaque.Get(), blendFactor, 0xFFFFFFFFu);
         m_context->VSSetShader(m_vsFullscreen.Get(), nullptr, 0);
-        m_context->PSSetShader(m_psGlowBlit.Get(), nullptr, 0);
-        m_context->CSSetShader(m_csGlowEncode.Get(), nullptr, 0);
+        m_context->PSSetShader(psBlit.Get(), nullptr, 0);
         ID3D11SamplerState* smp = m_samplerLinearWrap.Get();
         m_context->PSSetSamplers(0, 1, &smp);
         ID3D11ShaderResourceView* const noSrv = nullptr;
-        ID3D11UnorderedAccessView* const noUav = nullptr;
 
         for (UINT s = 0; s < td.ArraySize; ++s) {
-            // Slice 0 and maps that cannot be read stay black.
-            m_context->ClearRenderTargetView(plainRtv.Get(), black);
-            ComPtr<ID3D11ShaderResourceView> srcSrv;
-            if (s && !ddsBlobs[s - 1u].empty()) {
-                const auto& blob = ddsBlobs[s - 1u];
-                const HRESULT ddsHr = DirectX::CreateDDSTextureFromMemoryEx(
-                        m_device.Get(), blob.data(), blob.size(), 0,
-                        D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0,
-                        DirectX::DDS_LOADER_IGNORE_SRGB, nullptr, &srcSrv);
-                if (FAILED(ddsHr)) {
-                    srcSrv.Reset();
-                    const HRESULT removed = m_device->GetDeviceRemovedReason();
-                    if (FAILED(removed)) {
-                        m_context->VSSetShader(nullptr, nullptr, 0);
-                        m_context->PSSetShader(nullptr, nullptr, 0);
-                        m_context->CSSetShader(nullptr, nullptr, 0);
-                        SetError(outError, "D3D11 device removed during glow atlas slice " + std::to_string(s) + ": " + HrToString(removed));
-                        return false;
-                    }
-                }
-            }
-            if (srcSrv) {
-                m_context->OMSetRenderTargets(1, plainRtv.GetAddressOf(), nullptr);
-                m_context->PSSetShaderResources(0, 1, srcSrv.GetAddressOf());
-                m_context->Draw(3, 0);
+            D3D11_RENDER_TARGET_VIEW_DESC rtvd{};
+            rtvd.Format = td.Format;
+            rtvd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DARRAY;
+            rtvd.Texture2DArray.MipSlice = 0;
+            rtvd.Texture2DArray.FirstArraySlice = s;
+            rtvd.Texture2DArray.ArraySize = 1;
+            ComPtr<ID3D11RenderTargetView> rtv;
+            if (const HRESULT rtvHr = m_device->CreateRenderTargetView(arrayTex.Get(), &rtvd, &rtv); FAILED(rtvHr)) {
                 m_context->OMSetRenderTargets(0, nullptr, nullptr);
                 m_context->PSSetShaderResources(0, 1, &noSrv);
+                m_context->VSSetShader(nullptr, nullptr, 0);
+                m_context->PSSetShader(nullptr, nullptr, 0);
+                SetError(outError, "Failed to create glow atlas RTV for slice " + std::to_string(s) + ": " + HrToString(rtvHr));
+                return false;
             }
-            m_context->GenerateMips(plainSrv.Get());
-            m_context->CSSetShaderResources(0, 1, plainSrv.GetAddressOf());
-            m_context->CSSetUnorderedAccessViews(0, 1, blocksUav.GetAddressOf(), nullptr);
-            m_context->Dispatch((blockDesc.Width + 7u) / 8u, (blockDesc.Height + 7u) / 8u, 1);
-            m_context->CSSetUnorderedAccessViews(0, 1, &noUav, nullptr);
-            m_context->CSSetShaderResources(0, 1, &noSrv);
-            UINT y = 0;
-            for (UINT m = 0; m < kGlowMips; ++m) {
-                const UINT n = GlowBlocks(m), x = m ? GlowBlocks(0) : 0u;
-                const D3D11_BOX box{ x, y, 0u, x + n, y + n, 1u };
-                m_context->CopySubresourceRegion(arrayTex.Get(), D3D11CalcSubresource(m, s, kGlowMips), 0, 0, 0,
-                                                 blocks.Get(), 0, &box);
-                if (m) y += n;
+            // Slice 0 and maps that cannot be read stay black.
+            m_context->ClearRenderTargetView(rtv.Get(), black);
+            if (s == 0u || ddsBlobs[s - 1u].empty()) {
+                continue;
             }
+            ComPtr<ID3D11ShaderResourceView> srcSrv;
+            const auto& blob = ddsBlobs[s - 1u];
+            const HRESULT ddsHr = DirectX::CreateDDSTextureFromMemoryEx(
+                m_device.Get(), blob.data(), blob.size(), 0,
+                D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0,
+                DirectX::DDS_LOADER_IGNORE_SRGB, nullptr, &srcSrv);
+            if (FAILED(ddsHr) || !srcSrv) {
+                srcSrv.Reset();
+                const HRESULT removed = m_device->GetDeviceRemovedReason();
+                if (FAILED(removed)) {
+                    m_context->OMSetRenderTargets(0, nullptr, nullptr);
+                    m_context->PSSetShaderResources(0, 1, &noSrv);
+                    m_context->VSSetShader(nullptr, nullptr, 0);
+                    m_context->PSSetShader(nullptr, nullptr, 0);
+                    SetError(outError, "D3D11 device removed during glow atlas slice " + std::to_string(s) + ": " + HrToString(removed));
+                    return false;
+                }
+                continue;
+            }
+            ID3D11RenderTargetView* rtvs[1] = { rtv.Get() };
+            m_context->OMSetRenderTargets(1, rtvs, nullptr);
+            ID3D11ShaderResourceView* srvs[1] = { srcSrv.Get() };
+            m_context->PSSetShaderResources(0, 1, srvs);
+            m_context->Draw(3, 0);
+            m_context->OMSetRenderTargets(0, nullptr, nullptr);
+            m_context->PSSetShaderResources(0, 1, &noSrv);
         }
+        m_context->OMSetRenderTargets(0, nullptr, nullptr);
+        m_context->PSSetShaderResources(0, 1, &noSrv);
         m_context->VSSetShader(nullptr, nullptr, 0);
         m_context->PSSetShader(nullptr, nullptr, 0);
-        m_context->CSSetShader(nullptr, nullptr, 0);
+        m_context->GenerateMips(arraySrv.Get());
 
         const HRESULT removed = m_device->GetDeviceRemovedReason();
         if (FAILED(removed)) {
@@ -3674,6 +3526,8 @@ void main(uint2 id : SV_DispatchThreadID)
             f.terrainBlend = m_terrainBinding.blend;
         }
         f.windowGlow = { settings.windowGlowColor.x, settings.windowGlowColor.y, settings.windowGlowColor.z, 0.0f };
+        f.treeWind = settings.treeWind;
+        f.foliageColorAdjust = { m_treeBrightness, m_treeSaturation, m_grassBrightness, m_grassSaturation };
         f.instanceMaskWordOffset = m_hiddenInstances.empty() ? 0u : static_cast<std::uint32_t>(m_instanceMaskOffset);
         UpdateEmittanceConstants(settings.windowGlowColor, settings.emittancePalette);
     }
@@ -3722,6 +3576,7 @@ void main(uint2 id : SV_DispatchThreadID)
         f.streamingEnabled = (m_stream.enabled && m_sceneCommitted) ? 1u : 0u;
         f.streamGroupWords = m_stream.groupWords;
         f.assetResidentWordOffset = m_stream.groupWords;
+        f.foliageColorAdjust = { m_treeBrightness, m_treeSaturation, m_grassBrightness, m_grassSaturation };
 
         UploadFrameConstants(f);
     }
@@ -4717,6 +4572,7 @@ void main(uint2 id : SV_DispatchThreadID)
                 m_fogBackdropUav.Reset();
                 m_beforeFogSrv.Reset();
                 m_beforeFog.Reset();
+                m_beforeFogFormat = DXGI_FORMAT_UNKNOWN;
                 m_ownedRtv.Reset();
                 m_ownedSrv.Reset();
                 m_ownedWidth = m_ownedHeight = 0;
@@ -4779,6 +4635,7 @@ void main(uint2 id : SV_DispatchThreadID)
         settings.errorThresholdPx = reflection ? std::max(6.0f, p.errorThresholdPx * 3.0f) : p.errorThresholdPx;
         settings.debugMode = p.debugMode;
         settings.enableGrass = p.enableGrass && !reflection;
+        settings.treeWind = p.treeWind;
         settings.enableDistantFx = p.enableDistantFx;
 
         const float zNear = p.zNear;
@@ -4827,6 +4684,8 @@ void main(uint2 id : SV_DispatchThreadID)
         f.enableClipPlane = (reflection && p.hasClipPlane) ? 1u : 0u;
         f.clipPlane = p.clipPlane;
         f.windowGlow = { p.windowGlowColor.x, p.windowGlowColor.y, p.windowGlowColor.z, p.nativeShadowRange };
+        f.treeWind = p.treeWind;
+        f.foliageColorAdjust = { m_treeBrightness, m_treeSaturation, m_grassBrightness, m_grassSaturation };
         f.instanceMaskWordOffset = m_hiddenInstances.empty() && m_objectHandoff.empty() && m_objectDissolve.empty() ? 0u :
                                    static_cast<std::uint32_t>(m_instanceMaskOffset);
         UpdateEmittanceConstants(p.windowGlowColor, p.emittancePalette);
@@ -5050,7 +4909,7 @@ void main(uint2 id : SV_DispatchThreadID)
         D3D11_DEPTH_STENCIL_VIEW_DESC post{};
         p.mainRTV->GetDesc(&color);
         p.postZCopyDSV->GetDesc(&post);
-        if (color.Format != DXGI_FORMAT_R16G16B16A16_FLOAT || color.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D ||
+        if (!IsSupportedHdrTarget(color.Format) || color.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D ||
             color.Texture2D.MipSlice || post.ViewDimension != D3D11_DSV_DIMENSION_TEXTURE2D || post.Texture2D.MipSlice)
             return false;
         ComPtr<ID3D11Resource> src;
@@ -5076,6 +4935,7 @@ void main(uint2 id : SV_DispatchThreadID)
                 return false;
             m_beforeFogSrv.Reset();
             m_beforeFog.Reset();
+            m_beforeFogFormat = DXGI_FORMAT_UNKNOWN;
             m_ownedRtv = std::move(rtv);
             m_ownedSrv = std::move(srv);
             m_fogBackdropSrv.Reset();
@@ -5170,19 +5030,22 @@ void main(uint2 id : SV_DispatchThreadID)
                 d.Texture2D.MipSlice || (d.Flags & D3D11_DSV_READ_ONLY_DEPTH) || !singleSurface(depth))
                 return false;
         }
+        DXGI_FORMAT mainFormat = DXGI_FORMAT_UNKNOWN;
         for (auto* color : {p.mainRTV, p.mainCopyRTV}) {
             D3D11_RENDER_TARGET_VIEW_DESC d{};
             color->GetDesc(&d);
-            if (d.Format != DXGI_FORMAT_R16G16B16A16_FLOAT || d.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D ||
+            if (!IsSupportedHdrTarget(d.Format) || d.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D ||
                 d.Texture2D.MipSlice || !singleSurface(color))
                 return false;
+            if (color == p.mainRTV)
+                mainFormat = d.Format;
         }
         D3D11_SHADER_RESOURCE_VIEW_DESC view{};
         p.mainColorSRV->GetDesc(&view);
         ComPtr<ID3D11Resource> input, output;
         p.mainColorSRV->GetResource(&input);
         p.mainRTV->GetResource(&output);
-        if (input != output || view.Format != DXGI_FORMAT_R16G16B16A16_FLOAT ||
+        if (input != output || view.Format != mainFormat ||
             view.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D || view.Texture2D.MostDetailedMip)
             return false;
         return true;
@@ -5313,6 +5176,11 @@ void main(uint2 id : SV_DispatchThreadID)
                 for (auto* row : {&c.shadeSun.x, &c.shadeSun.y, &c.shadeSun.z})
                     row->w += row->x * p.posAdjust.x + row->y * p.posAdjust.y + row->z * p.posAdjust.z;
             }
+        }
+        if (p.mainRTV) {
+            D3D11_RENDER_TARGET_VIEW_DESC colorDesc{};
+            p.mainRTV->GetDesc(&colorDesc);
+            c.padding[0] = (colorDesc.Format == DXGI_FORMAT_R11G11B10_FLOAT) ? 1u : 0u;
         }
         D3D11_MAPPED_SUBRESOURCE mapped{};
         const bool constantsReady = SUCCEEDED(m_context->Map(m_compositeCb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped));
@@ -5514,12 +5382,15 @@ void main(uint2 id : SV_DispatchThreadID)
         color->GetResource(&resource);
         D3D11_SHADER_RESOURCE_VIEW_DESC view{};
         color->GetDesc(&view);
-        if (resource.Get() != expected || view.Format != DXGI_FORMAT_R16G16B16A16_FLOAT ||
+        if (resource.Get() != expected || !IsSupportedHdrTarget(view.Format) ||
             view.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D || view.Texture2D.MostDetailedMip ||
             !EnsurePackedMask(m_ownedWidth, m_ownedHeight))
             return false;
+        m_context->CSSetConstantBuffers(0, 1, m_compositeCb.GetAddressOf());
         ID3D11ShaderResourceView* inputs[] = {m_distantColorSrv.Get(), nullptr, nullptr, m_ownedSrv.Get(), nullptr, color};
         DispatchPackedMask(m_csCompareRGB.Get(), inputs);
+        ID3D11Buffer* noCb = nullptr;
+        m_context->CSSetConstantBuffers(0, 1, &noCb);
         return true;
     }
 
@@ -5539,7 +5410,9 @@ void main(uint2 id : SV_DispatchThreadID)
             return false;
         D3D11_TEXTURE2D_DESC d{};
         src->GetDesc(&d);
-        if ((d.Format != DXGI_FORMAT_R16G16B16A16_FLOAT && d.Format != DXGI_FORMAT_R16G16B16A16_TYPELESS) ||
+        const bool hdr16 = d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT || d.Format == DXGI_FORMAT_R16G16B16A16_TYPELESS;
+        const bool hdr11 = d.Format == DXGI_FORMAT_R11G11B10_FLOAT;
+        if ((!hdr16 && !hdr11) ||
             d.Width != m_ownedWidth || d.Height != m_ownedHeight || d.SampleDesc.Count != 1 || d.ArraySize != 1)
             return false;
         if (deferredColor && CaptureFogMask(deferredColor, resource.Get())) {
@@ -5547,8 +5420,12 @@ void main(uint2 id : SV_DispatchThreadID)
             m_maskedFog = true;
             return true;
         }
-        if (!m_beforeFog) {
-            d.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        const DXGI_FORMAT copyFormat = hdr11 ? DXGI_FORMAT_R11G11B10_FLOAT : DXGI_FORMAT_R16G16B16A16_FLOAT;
+        if (!m_beforeFog || m_beforeFogFormat != copyFormat) {
+            m_beforeFog.Reset();
+            m_beforeFogSrv.Reset();
+            m_beforeFogFormat = DXGI_FORMAT_UNKNOWN;
+            d.Format = copyFormat;
             d.MipLevels = 1;
             d.Usage = D3D11_USAGE_DEFAULT;
             d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
@@ -5560,6 +5437,7 @@ void main(uint2 id : SV_DispatchThreadID)
                 return false;
             m_beforeFog = std::move(texture);
             m_beforeFogSrv = std::move(view);
+            m_beforeFogFormat = copyFormat;
         }
         m_context->CopySubresourceRegion(m_beforeFog.Get(), 0, 0, 0, 0, src.Get(), 0, nullptr);
         m_capturedColor = std::move(expected);
@@ -7708,6 +7586,21 @@ void main(uint2 id : SV_DispatchThreadID)
         m_grassBrightness = scale;
     }
 
+    void D3D11NaniteRenderer::SetFoliageColorAdjust(float grassBrightness, float grassSaturation,
+                                                     float treeBrightness, float treeSaturation) noexcept
+    {
+        if (!(grassBrightness >= 0.25f && grassBrightness <= 2.f)) grassBrightness = 1.f;
+        if (!(grassSaturation >= 0.f && grassSaturation <= 2.f)) grassSaturation = 1.f;
+        if (!(treeBrightness >= 0.25f && treeBrightness <= 2.f)) treeBrightness = 1.f;
+        if (!(treeSaturation >= 0.f && treeSaturation <= 2.f)) treeSaturation = 1.f;
+        if (grassBrightness != m_grassBrightness || grassSaturation != m_grassSaturation)
+            m_reuseStale = true;
+        m_grassBrightness = grassBrightness;
+        m_grassSaturation = grassSaturation;
+        m_treeBrightness = treeBrightness;
+        m_treeSaturation = treeSaturation;
+    }
+
     bool D3D11NaniteRenderer::GrassActive(const RenderSettings& settings) const noexcept
     {
         return m_grass.loaded && m_grass.enabled && settings.enableGrass && settings.debugMode != DebugMode::Overdraw &&
@@ -8065,6 +7958,7 @@ void main(uint2 id : SV_DispatchThreadID)
         GrassConstants gc{};
         gc.mipBiasRow = m_native.mipBiasRow;
         gc.brightnessScale = m_grassBrightness;
+        gc.saturationScale = m_grassSaturation;
         gc.maxDistance = gs.maxDistance;
         gc.fadeStart = gs.maxDistance * 0.7f;
         // An explicit split must exclude every loaded cell, even beyond a calibrated fill distance.

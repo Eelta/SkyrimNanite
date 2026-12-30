@@ -33,12 +33,19 @@ struct LandTile {
 using LandCoord = std::pair<int32_t, int32_t>;
 // Additional inputs for the virtual terrain cooker. Legacy LAND and STHF
 // readers do not need to resolve these records or change their cache ABI.
+struct LandDefaults {
+    // Half-open WRLD bounds in CELL coordinates. The cooker clips these
+    // limits to exterior blocks occupied by the authored LAND footprint.
+    LandCoord minimum{}, maximum{};
+    uint16_t height{};
+};
 struct LandMaterialSources {
     std::map<uint32_t, std::string> normal;
     std::map<LandCoord, float> water;
     // Original VHGT on the native side of a shared edge. Only disagreements
     // touched by last-writer reconciliation need storage.
     std::map<LandCoord, std::map<uint16_t, uint16_t>> nativeEdges;
+    std::optional<LandDefaults> defaults;
 };
 struct LandSurface {
     std::map<LandCoord, LandTile> tiles;

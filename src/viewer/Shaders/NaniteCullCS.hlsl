@@ -178,6 +178,19 @@ uint3 EmitDispatchDims(uint groups)
 // ---------------------------------------------------------------------------
 uint HiZTestBox(float3 bmin, float3 bmax, NaniteInstance inst, float4x4 viewProj)
 {
+    const float swayPad = ((inst.flags & INSTANCE_FLAG_TREE_SWAY) != 0u && TreeWind.z > 0.0f)
+        ? (1.6f * TreeWind.z) : 0.0f;
+    [branch] if (swayPad > 0.0f)
+    {
+        const float3 rx = float3(inst.world0.x, inst.world1.x, inst.world2.x);
+        const float3 ry = float3(inst.world0.y, inst.world1.y, inst.world2.y);
+        const float3 rz = float3(inst.world0.z, inst.world1.z, inst.world2.z);
+        const float3 pad = float3(swayPad * rsqrt(max(dot(rx, rx), 1e-8f)),
+                                  swayPad * rsqrt(max(dot(ry, ry), 1e-8f)),
+                                  swayPad * rsqrt(max(dot(rz, rz), 1e-8f)));
+        bmin -= pad;
+        bmax += pad;
+    }
     const bool reverseZ = ReverseZ != 0;
     float2 ndcMin = float2(1e30f, 1e30f);
     float2 ndcMax = float2(-1e30f, -1e30f);
@@ -464,7 +477,7 @@ void InstanceCullCS(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
             active = false;
             AddStat(STAT_CELL_CULLED_INSTANCES, 1);
         }
-        else if (!SphereInFrustum(b.worldSphere.xyz, b.worldSphere.w))
+        else if (!SphereInFrustum(b.worldSphere.xyz, b.worldSphere.w + 1.6f * TreeWind.z))
         {
             active = false;
             AddStat(STAT_FRUSTUM_CULLED_INSTANCES, 1);
@@ -783,7 +796,9 @@ uint EvaluateCluster(uint instanceIndex, uint clusterIndex, bool deferredFromPha
     }
 
     const float3 centerW = TransformPoint(inst, c.center);
-    if (!SphereInFrustum(centerW, c.radius * inst.maxScale))
+    const float swayPad = ((inst.flags & INSTANCE_FLAG_TREE_SWAY) != 0u && TreeWind.z > 0.0f)
+        ? (1.6f * TreeWind.z) : 0.0f;
+    if (!SphereInFrustum(centerW, c.radius * inst.maxScale + swayPad))
     {
         RequestVisibleRefinement(requestGroup, inst);
         if (countStats)

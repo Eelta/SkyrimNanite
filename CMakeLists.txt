@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 
 project(
     SkyrimNanite
-    VERSION 0.3.0
+    VERSION 0.3.2
     LANGUAGES C CXX
 )
 
@@ -18,6 +18,22 @@ option(SNAN_BUILD_PIPELINE "Build Stage 2c Tamriel cooker & distant texture atla
 option(SNAN_BUILD_PLUGIN "Build Stage 2b SkyrimNanite SKSE plugin DLL (SE 1.5.97 + AE 1.6.1170)" ON)
 option(SNAN_BUILD_TESTS "Build Catch2 unit and GPU tests" ON)
 option(SNAN_HARDWARE_TESTS "Build and register standalone hardware D3D11 tests (includes debug devices)" OFF)
+
+if(WIN32)
+    enable_language(RC)
+endif()
+
+function(snan_add_version_info target description original_filename file_type)
+    if(WIN32)
+        set(SNAN_RC_DESCRIPTION "${description}")
+        set(SNAN_RC_INTERNAL_NAME "${target}")
+        set(SNAN_RC_ORIGINAL_FILENAME "${original_filename}")
+        set(SNAN_RC_FILETYPE "${file_type}")
+        set(_rc_out "${CMAKE_CURRENT_BINARY_DIR}/version_info/${target}.rc")
+        configure_file("${CMAKE_CURRENT_SOURCE_DIR}/cmake/VersionInfo.rc.in" "${_rc_out}" @ONLY)
+        target_sources(${target} PRIVATE "${_rc_out}")
+    endif()
+endfunction()
 
 if(MSVC)
     # Source names in messages stay short, and a download does not name the folders of the PC it was built on.
@@ -257,16 +273,20 @@ if(SNAN_BUILD_PIPELINE OR SNAN_BUILD_STAGE1 OR SNAN_BUILD_PLUGIN)
         # Names from any language survive in arguments and paths.
         set(SNAN_UTF8_MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/src/tools/utf8.manifest")
         add_executable(SkyrimNaniteBuilder WIN32 src/autocook/Builder.cpp src/autocook/Builder.manifest)
+        snan_add_version_info(SkyrimNaniteBuilder "SkyrimNanite Distant Geometry Cache Builder" "SkyrimNaniteBuilder.exe" "VFT_APP")
         target_include_directories(SkyrimNaniteBuilder SYSTEM PRIVATE "${SNAN_SIMPLEINI_INCLUDE_DIR}")
         target_link_libraries(SkyrimNaniteBuilder PRIVATE SkyrimNanitePipelineLib comctl32)
         if(MSVC)
             target_compile_options(SkyrimNaniteBuilder PRIVATE /W4 /permissive- /Zc:__cplusplus /utf-8 /FS)
         endif()
         add_executable(snan_grass_lod src/pipeline/snan_grass_lod.cpp ${SNAN_UTF8_MANIFEST})
+        snan_add_version_info(snan_grass_lod "SkyrimNanite Distant Grass LOD Cooker" "snan_grass_lod.exe" "VFT_APP")
         target_link_libraries(snan_grass_lod PRIVATE SkyrimNanitePipelineLib)
         add_executable(snan_add_season src/pipeline/snan_add_season.cpp ${SNAN_UTF8_MANIFEST})
+        snan_add_version_info(snan_add_season "SkyrimNanite Seasonal Cache Updater" "snan_add_season.exe" "VFT_APP")
         target_link_libraries(snan_add_season PRIVATE SkyrimNanitePipelineLib)
         add_executable(snan_cook_world src/pipeline/snan_cook_world.cpp ${SNAN_UTF8_MANIFEST})
+        snan_add_version_info(snan_cook_world "SkyrimNanite Worldspace Cooker" "snan_cook_world.exe" "VFT_APP")
         target_link_libraries(snan_cook_world PRIVATE SkyrimNanitePipelineLib)
         add_executable(snan_pbr_selftest src/pipeline/PbrMaterialsSelfTest.cpp ${SNAN_UTF8_MANIFEST})
         target_link_libraries(snan_pbr_selftest PRIVATE SkyrimNanitePipelineLib SkyrimNaniteViewerLib nifly)
@@ -427,6 +447,7 @@ if(SNAN_BUILD_PLUGIN)
         src/skse/NaniteRuntimeBackend.h
         src/skse/NaniteRuntimeBackend.cpp
     )
+    snan_add_version_info(SkyrimNanite "SkyrimNanite SKSE Plugin" "SkyrimNanite.dll" "VFT_DLL")
     target_precompile_headers(SkyrimNanite PRIVATE src/skse/PCH.h)
     target_include_directories(SkyrimNanite PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/skse")
     target_include_directories(SkyrimNanite SYSTEM PRIVATE "${SNAN_SIMPLEINI_INCLUDE_DIR}")
@@ -457,11 +478,15 @@ if(SNAN_BUILD_PLUGIN)
     add_dependencies(SkyrimNanite SkyrimNanitePluginAssets)
     if(SNAN_BUILD_PIPELINE)
         # The mod builds the distance itself at the first launch and brings the tools for it.
-        set(SNAN_MOD_TOOLS SkyrimNaniteBuilder snan_cook_world snan_grass_lod snan_add_season)
+        # Grass LOD baking and season folding live inside snan_cook_world (--grass-lod / --add-season).
+        set(SNAN_MOD_TOOLS SkyrimNaniteBuilder snan_cook_world)
         set(SNAN_MOD_TOOL_FILES ${SNAN_MOD_TOOLS})
         list(TRANSFORM SNAN_MOD_TOOL_FILES REPLACE "(.+)" "$<TARGET_FILE:\\1>")
         add_custom_target(SkyrimNaniteModTools ALL
             COMMAND ${CMAKE_COMMAND} -E make_directory "${SNAN_PLUGIN_STAGE_DIR}/SkyrimNanite/Tools"
+            COMMAND ${CMAKE_COMMAND} -E rm -f
+                "${SNAN_PLUGIN_STAGE_DIR}/SkyrimNanite/Tools/snan_grass_lod.exe"
+                "${SNAN_PLUGIN_STAGE_DIR}/SkyrimNanite/Tools/snan_add_season.exe"
             COMMAND ${CMAKE_COMMAND} -E copy_if_different ${SNAN_MOD_TOOL_FILES} "${SNAN_PLUGIN_STAGE_DIR}/SkyrimNanite/Tools"
             VERBATIM
         )
@@ -507,7 +532,7 @@ if(SNAN_BUILD_TESTS)
     endif()
 
     if(SNAN_BUILD_STAGE1)
-        add_executable(SkyrimNaniteStage1Tests tests/D3D11NaniteGpuTests.cpp tests/AtlasUploadTests.cpp tests/DistantSunTests.cpp tests/LandPassTests.cpp tests/VirtualTerrainTests.cpp tests/Coexistence030Tests.cpp tests/CellTransitionTests.cpp tests/PredictiveStreamingTests.cpp)
+        add_executable(SkyrimNaniteStage1Tests tests/D3D11NaniteGpuTests.cpp tests/AtlasUploadTests.cpp tests/DistantSunTests.cpp tests/LandPassTests.cpp tests/VirtualTerrainTests.cpp tests/VirtualTerrainLightingTests.cpp tests/Coexistence030Tests.cpp tests/CellTransitionTests.cpp tests/PredictiveStreamingTests.cpp)
         target_link_libraries(SkyrimNaniteStage1Tests PRIVATE SkyrimNaniteViewerLib)
         target_compile_definitions(SkyrimNaniteStage1Tests PRIVATE PROJECT_ROOT=L"${CMAKE_CURRENT_SOURCE_DIR}")
         if(MSVC)

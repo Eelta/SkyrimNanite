@@ -179,6 +179,7 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
     void OnRenderDistantWorld(const SkyrimFrameSnapshot& frame) override;
     bool NativeLightingLoaded() const override { return renderer_.NativeLightingLoaded(); }
     bool NativeLightingResolved() const override { return renderer_.NativeLightingResolved(); }
+    bool NativeSnowCoverCompiled() const override { return renderer_.NativeSnowCoverCompiled(); }
     // Why the installed lighting could not be loaded.
     const std::string& NativeLightingError() const { return nativeLightingError_; }
     const char* RasterMode() const override { return renderer_.ActiveRasterMode(); }

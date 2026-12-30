@@ -14,10 +14,16 @@ cbuffer NaniteResolveCB : register(b0)
     float3 NaniteSunColor;
     float  SpecularScale;
     float  GrassBrightnessScale;
+    uint   SnowCoverFlags;
+    uint   NaniteTerrainPages;
+    float  GrassSaturationScale;
+    float  TreeBrightnessScale;
+    float  TreeSaturationScale;
+    float2 NativeResolvePad;
 };
 
 // Slots the static permutation declares but this wrapper never samples.
-Texture2D<float4> NaniteAlbedo   : register(t0); // authored albedo, 1 or a grass class below it
+Texture2D<float4> NaniteAlbedo   : register(t0); // RGB, class in A (objects 255, treeLeaf 248, landscape 242, grass < 230)
 Texture2D<float4> NaniteNormals  : register(t1); // octahedral shading normal, vertex normal
 Texture2D<float4> NaniteEmission : register(t2);
 Texture2D<float4> NaniteVertex   : register(t3); // vertex colour, gloss
@@ -73,4 +79,14 @@ NaniteSurface NaniteLoadSurface(float4 position, bool grass)
     NaniteSurface pixel = NaniteLoadSurface(position);
     if ((pixel.albedo.a < 0.9f) != grass) discard;
     return pixel;
+}
+
+float3 NaniteAdjustFoliageColor(float3 color, float brightness, float saturation)
+{
+    if (brightness != 1.0f || saturation != 1.0f)
+    {
+        const float luma = dot(color, float3(0.2126f, 0.7152f, 0.0722f));
+        color = max(0.0f, lerp(luma.xxx, color, saturation)) * brightness;
+    }
+    return color;
 }

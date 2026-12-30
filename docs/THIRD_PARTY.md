@@ -1,10 +1,10 @@
 # Third-party notices and source references
 
 This inventory covers the x64 Release build of `SkyrimNanite.dll`,
-`SkyrimNaniteBuilder.exe`, `snan_scan_world.exe`, `snan_cook_world.exe`,
-`snan_grass_lod.exe` and `snan_add_season.exe`, their HLSL files and the
-Python cache builder. The links under **Notices** open the accompanying
-license texts. Each license applies to the named dependency.
+`SkyrimNaniteBuilder.exe`, `snan_cook_world.exe` (and optional developer tools
+`snan_scan_world.exe`, `snan_grass_lod.exe`, and `snan_add_season.exe`), their
+HLSL files and the Python cache builder. The links under **Notices** open the
+accompanying license texts. Each license applies to the named dependency.
 
 ## World scanner and cooker
 

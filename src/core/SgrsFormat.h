@@ -24,8 +24,9 @@ namespace snan
     };
     static_assert(sizeof(SgrsGrassVertex) == 28);
 
-    inline constexpr std::uint32_t kSgrsMeshComplex = 1u;       // the sheet stacks a normal map below the diffuse
-    inline constexpr std::uint32_t kSgrsMeshSphereNormals = 2u; // authored rounded normals, used from both sides
+    inline constexpr std::uint32_t kSgrsMeshComplex = 1u;         // the sheet stacks a normal map below the diffuse
+    inline constexpr std::uint32_t kSgrsMeshSphereNormals = 2u;   // authored rounded normals, used from both sides
+    inline constexpr std::uint32_t kSgrsMeshUncroppedComplex = 4u;// atlas kept full height (shared with world objects); shader halves V
 
     // 16-byte GPU grass instance (compact; mirrors HLSL SgrsGrassInstance).
     struct alignas(16) SgrsGrassInstance

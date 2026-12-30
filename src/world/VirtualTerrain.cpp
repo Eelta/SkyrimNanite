@@ -25,6 +25,14 @@ static_assert(sizeof(TerrainPage) == 8720 && std::is_trivially_copyable_v<Terrai
 static_assert(std::endian::native == std::endian::little);
 [[noreturn]] void invalid() { throw std::runtime_error("Invalid or stale virtual terrain"); }
 
+// Corresponding lattice samples in a pair of neighbouring cells. Diagonal
+// neighbours meet in a single corner. The neighbour is at (dx, dy).
+void sharedSamples(int dx, int dy, const auto& visit) {
+    for (int v = dy > 0 ? 32 : 0; v <= (dy < 0 ? 0 : 32); ++v)
+        for (int u = dx > 0 ? 32 : 0; u <= (dx < 0 ? 0 : 32); ++u)
+            visit(v * 33 + u, (v - dy * 32) * 33 + u - dx * 32);
+}
+
 // LAND heights have already been reconciled in plugin order. Normals and
 // colors may differ. Make them bit-identical across the four possible
 // owners, even if two cells only meet at one corner.
@@ -41,14 +49,12 @@ void reconcile(std::vector<TerrainPage>& pages, bool verify) {
             const auto neighbour = seen[(y + dy) * TerrainCells + x + dx];
             if (neighbour < 0) continue;
             const auto& edge = pages[neighbour];
-            for (int v = dy > 0 ? 32 : 0; v <= (dy < 0 ? 0 : 32); ++v) {
-                for (int u = 0; u <= (dx < 0 ? 0 : 32); ++u) {
-                    const auto& a = edge.samples[(v - dy * 32) * 33 + u - dx * 32];
-                    auto& b = p.samples[v * 33 + u];
-                    if (a.height != b.height || (verify && a != b)) invalid();
-                    b = a;
-                }
-            }
+            sharedSamples(dx, dy, [&](int here, int there) {
+                const auto& a = edge.samples[there];
+                auto& b = p.samples[here];
+                if (a.height != b.height || (verify && a != b)) invalid();
+                b = a;
+            });
         }
         seen[y * TerrainCells + x] = int(i);
     }
@@ -266,12 +272,65 @@ bool TerrainBoundary::Matches(std::span<const TerrainPerimeter> pages, std::span
     return true;
 }
 
+std::optional<DefaultTerrainDomain> TerrainDefaults(const LandSurface& land) noexcept {
+    if (land.tiles.empty() || !land.materials || !land.materials->defaults) return {};
+    const auto& [lo, hi, height] = *land.materials->defaults;
+    if (!height || lo.first < -128 || lo.second < -128 || hi.first > 128 || hi.second > 128 ||
+        lo.first >= hi.first || lo.second >= hi.second) return {};
+    LandCoord first = hi, last = lo;
+    for (const auto& [cell, _] : land.tiles) {
+        if (cell.first < lo.first || cell.first >= hi.first || cell.second < lo.second || cell.second >= hi.second)
+            return {};
+        first.first = std::min(first.first, cell.first);
+        first.second = std::min(first.second, cell.second);
+        last.first = std::max(last.first, cell.first);
+        last.second = std::max(last.second, cell.second);
+    }
+    // NAM9 may extend well beyond the last occupied 32-CELL block.
+    // Align relative to NAM0, including for worlds with a negative origin.
+    const auto block = [](int start, int cell) { return start + ((cell - start) / 32) * 32; };
+    const DefaultTerrainDomain domain{
+        {block(lo.first, first.first), block(lo.second, first.second)},
+        {std::min(hi.first, block(lo.first, last.first) + 32),
+         std::min(hi.second, block(lo.second, last.second) + 32)}, height};
+    if (domain.Size() == land.tiles.size()) return {};
+    return domain;
+}
+
 VirtualTerrain BuildVirtualTerrain(const LandSurface& land, U world, std::uint64_t order) {
     if (!world || land.tiles.empty() || land.tiles.size() > CellLimit) invalid();
     VirtualTerrain out{world, order};
-    out.pages.reserve(land.tiles.size());
-    for (const auto& [coord, tile] : land.tiles)
-        out.pages.push_back({coord.first, coord.second, tile.samples});
+    if (const auto domain = TerrainDefaults(land)) {
+        out.pages.reserve(domain->Size());
+        for (int x = domain->begin.first; x < domain->end.first; ++x) {
+            for (int y = domain->begin.second; y < domain->end.second; ++y) {
+                auto& page = out.pages.emplace_back();
+                page.x = x;
+                page.y = y;
+                const auto src = land.tiles.find({x, y});
+                if (src != land.tiles.end()) {
+                    page.samples = src->second.samples;
+                    continue;
+                }
+                page.samples.fill(LandSample{domain->height, {0, 0, 127}});
+                // Never let an implicit page win a shared sample. Visit
+                // authored neighbours in reverse order so reconcile's
+                // lexicographically first owner also wins at corners.
+                for (int dx = 1; dx >= -1; --dx) for (int dy = 1; dy >= -1; --dy) {
+                    if (!dx && !dy) continue;
+                    const auto other = land.tiles.find({x + dx, y + dy});
+                    if (other == land.tiles.end()) continue;
+                    sharedSamples(dx, dy, [&](int here, int there) {
+                        page.samples[here] = other->second.samples[there];
+                    });
+                }
+            }
+        }
+    } else {
+        out.pages.reserve(land.tiles.size());
+        for (const auto& [coord, tile] : land.tiles)
+            out.pages.push_back({coord.first, coord.second, tile.samples});
+    }
     reconcile(out.pages, false);
     out.clusters = hierarchy(out.pages);
     return out;

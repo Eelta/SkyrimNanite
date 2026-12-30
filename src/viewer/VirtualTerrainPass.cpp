@@ -802,6 +802,17 @@ TerrainStats VirtualTerrainPass::Readback(ID3D11DeviceContext* context, std::vec
     }
     return stats;
 }
+std::vector<world::TerrainStitch> VirtualTerrainPass::ReadStitches(ID3D11DeviceContext* context) const {
+    const auto& s = *state_;
+    std::vector<world::TerrainStitch> rows(s.stats.stitches);
+    if (!rows.empty()) {
+        read(context, s.joins.buffer.Get(), rows.data(), UINT(rows.size() * sizeof(rows[0])));
+        if (!std::equal(rows.begin(), rows.end(), s.stitches.segments.begin()))
+            throw std::runtime_error("Stale terrain stitch buffer");
+    }
+    return rows;
+}
+
 std::vector<VirtualTerrainPass::Edges> VirtualTerrainPass::ReadEdges(ID3D11DeviceContext* context) const {
     auto& s = *state_;
     if (!view_.auditHalfWidth) throw std::logic_error("Terrain edge readback requires an audit view");

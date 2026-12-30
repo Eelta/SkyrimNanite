@@ -72,8 +72,11 @@ namespace snan::viewer
     }
 
     std::optional<std::vector<char>> CompileCommunityLighting(const std::filesystem::path& directory,
-        const std::filesystem::path& host, UINT& mipBiasRow, std::string* error, std::string* warnings)
+        const std::filesystem::path& host, UINT& mipBiasRow, std::string* error, std::string* warnings,
+        bool* outSnowCover, bool virtualTerrain, bool* usesPages)
     {
+        if (outSnowCover) *outSnowCover = false;
+        if (usesPages) *usesPages = false;
         auto fail = [&](std::string message) -> std::optional<std::vector<char>> {
             if (error) *error = std::move(message);
             return {};
@@ -145,6 +148,17 @@ namespace snan::viewer
         // CS 2.x can change its post-processing pipeline after startup. Compile
         // the available conversions and let b5 select the active one per frame.
         const std::string_view layout(shared->data(), shared->size());
+        if (virtualTerrain) {
+            macros.push_back({"SNAN_VIRTUAL_TERRAIN", "1"});
+            // The landscape channel was introduced after 1.9. Probe the installed interface
+            // independently of the color pipeline so backports keep their own layout.
+            if (const auto gbuffer = ReadFile(host / "Common/GBuffer.hlsli");
+                gbuffer && std::string_view(gbuffer->data(), gbuffer->size()).contains("float LandscapeMask ="))
+                macros.push_back({"SNAN_LANDSCAPE_MASK", "1"});
+            if (layout.contains("float LODTerrainGamma;") && layout.contains("float LODTerrainBrightness;") &&
+                layout.contains("LODBlendingSettings lodBlendingSettings;"))
+                feature("LODBlending", "SNAN_TERRAIN_LOD_BLEND", "Features/LODBlending.ini");
+        }
         // Open Shaders has a ColorManagement.hlsli too, but only as a thin adapter. Its Color.hlsli holds the
         // conversions and defines ENABLE_LL itself, as a setting in b5 that can change at any time.
         const auto color = ReadFile(host / "Common/Color.hlsli");
@@ -200,6 +214,40 @@ namespace snan::viewer
         if (const auto frame = ReadFile(host / "Common/FrameBuffer.hlsli");
             frame && std::string_view(frame->data(), frame->size()).contains("CameraView[1]"))
             macros.push_back({"SNAN_EYE_ARRAY", "1"});
+        const auto snowCover = ReadFile(host / "SnowCover/SnowCover.hlsli");
+        const std::string_view snowApi = snowCover ? std::string_view(snowCover->data(), snowCover->size()) : std::string_view{};
+        const bool snowCoverCandidate = enabled("SnowCover") && !snowApi.empty() &&
+            layout.contains("SnowCoverSettings snowCoverSettings") &&
+            snowApi.contains("ApplySnowBase(") && snowApi.contains("ApplySnowFoliage(");
+        if (snowCoverCandidate) {
+            macros.push_back({"SNAN_SNOW_COVER", "1"});
+            if (snowApi.contains("GetFireMelt(")) macros.push_back({"SNAN_SNOW_FIRE_MELT", "1"});
+            else if (snowApi.contains("GetFireAttenuation(")) macros.push_back({"SNAN_SNOW_FIRE_ATTEN", "1"});
+            if (snowApi.contains("out float2 uvDdx, out float2 uvDdy, out bool alt"))
+                macros.push_back({"SNAN_SNOW_BASE_STYLE", "2"});
+            else if (snowApi.contains("out bool alt, out float2 uvDdx, out float2 uvDdy"))
+                macros.push_back({"SNAN_SNOW_BASE_STYLE", "1"});
+            else
+                macros.push_back({"SNAN_SNOW_BASE_STYLE", "0"});
+            if (snowApi.contains("TransferFunctions::LinearToGamma22(")) macros.push_back({"SNAN_SNOW_GAMMA22", "1"});
+            if (snowApi.contains("SurfaceSnowAlbedo(")) macros.push_back({"SNAN_SNOW_SURFACE_ALBEDO", "1"});
+            if (colorApi.contains("LinearToSrgb(")) macros.push_back({"SNAN_SNOW_LINEAR_SRGB", "1"});
+            if (layout.contains("GetWaterData(")) macros.push_back({"SNAN_SNOW_WATER", "1"});
+        }
+        // The CS page layout is optional, even on newer color pipelines. Only include a
+        // compatible host header. A future change to a helper must leave our LAND resolve usable.
+        bool terrainPagesAttempted = false;
+        if (virtualTerrain && !dynamicLinear && enabled("ExtendedMaterials") && layout.contains("TonemapOwnerPostProcessingFallback")) {
+            if (const auto header = ReadFile(host / "ExtendedMaterials/ExtendedMaterialsTerrainVT.hlsli")) {
+                const std::string_view vt(header->data(), header->size());
+                if (vt.contains("TerrainVTPageTable : register(t23)") && vt.contains("TerrainVTPool : register(t105)") &&
+                    vt.contains("TerrainVTSampler : register(s7)") && vt.contains("EM_VT_MIPS 12") &&
+                    vt.contains("EM_VT_POOL_SIZE 9216") && vt.contains("float PbrShare(")) {
+                    macros.push_back({"SNAN_TERRAIN_PAGES", "1"});
+                    terrainPagesAttempted = true;
+                }
+            }
+        }
         macros.push_back({});
         ComPtr<ID3DBlob> code, errors;
         auto compile = [&] {
@@ -208,17 +256,48 @@ namespace snan::viewer
             return D3DCompile(source->data(), source->size(), "CommunityLighting.hlsl", macros.data(), &includes,
                 "Resolve", "ps_5_0", D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &errors);
         };
+        auto dropMacro = [&](std::string_view name) {
+            const auto it = std::find_if(macros.begin(), macros.end(), [name](const D3D_SHADER_MACRO& m) {
+                return m.Name && std::string_view(m.Name) == name;
+            });
+            if (it == macros.end()) return false;
+            macros.erase(it);
+            return true;
+        };
+        bool snowCoverIncluded = snowCoverCandidate;
+        bool terrainPagesIncluded = terrainPagesAttempted;
         if (FAILED(compile())) {
             const std::string firstError = errors ? static_cast<const char*>(errors->GetBufferPointer())
                                                   : "Community lighting compile failed";
-            const auto physSky = std::find_if(macros.begin(), macros.end(), [](const D3D_SHADER_MACRO& m) {
-                return m.Name && std::string_view(m.Name) == "PHYSICAL_SKY";
-            });
-            if (physSky == macros.end()) return fail(firstError);
-            macros.erase(physSky);
-            if (FAILED(compile())) return fail(firstError);
-            if (error) *error = "PhysicalSky skipped after shader compile error: " + firstError;
+            std::string skipped;
+            bool ok = false;
+            if (terrainPagesIncluded) {
+                dropMacro("SNAN_TERRAIN_PAGES");
+                terrainPagesIncluded = false;
+                skipped = "TerrainPages";
+                ok = SUCCEEDED(compile());
+            }
+            if (!ok && snowCoverIncluded) {
+                dropMacro("SNAN_SNOW_COVER");
+                dropMacro("SNAN_SNOW_FIRE_MELT");
+                dropMacro("SNAN_SNOW_FIRE_ATTEN");
+                dropMacro("SNAN_SNOW_BASE_STYLE");
+                dropMacro("SNAN_SNOW_GAMMA22");
+                dropMacro("SNAN_SNOW_SURFACE_ALBEDO");
+                dropMacro("SNAN_SNOW_LINEAR_SRGB");
+                dropMacro("SNAN_SNOW_WATER");
+                snowCoverIncluded = false;
+                skipped = skipped.empty() ? "SnowCover" : (skipped + "+SnowCover");
+                ok = SUCCEEDED(compile());
+            }
+            if (!ok && dropMacro("PHYSICAL_SKY")) {
+                skipped = skipped.empty() ? "PhysicalSky" : (skipped + "+PhysicalSky");
+                ok = SUCCEEDED(compile());
+            }
+            if (!ok) return fail(firstError);
+            if (error) *error = skipped + " skipped after shader compile error: " + firstError;
         }
+        if (outSnowCover) *outSnowCover = snowCoverIncluded;
         if (warnings) *warnings = errors ? static_cast<const char*>(errors->GetBufferPointer()) : "";
 
         // Locate MipBias in the installed b5. Its row differs across CS releases.
@@ -227,6 +306,14 @@ namespace snan::viewer
             return fail("cannot reflect installed shader layout");
         D3D11_SHADER_DESC desc{};
         reflection->GetDesc(&desc);
+        if (usesPages) {
+            D3D11_SHADER_INPUT_BIND_DESC table{}, pool{};
+            *usesPages = terrainPagesIncluded &&
+                SUCCEEDED(reflection->GetResourceBindingDescByName("TerrainVTPageTable", &table)) &&
+                table.BindPoint == 23 &&
+                SUCCEEDED(reflection->GetResourceBindingDescByName("TerrainVTPool", &pool)) &&
+                pool.BindPoint == 105;
+        }
         bool matched = false;
         for (UINT i = 0; i < desc.ConstantBuffers; ++i) {
             auto* cb = reflection->GetConstantBufferByIndex(i);
@@ -248,6 +335,15 @@ namespace snan::viewer
         return std::vector<char>(first, first + code->GetBufferSize());
     }
 
+    namespace community
+    {
+        std::optional<std::vector<char>> CompileLighting(const std::filesystem::path& directory,
+            const std::filesystem::path& host, bool virtualTerrain, UINT& mipBiasRow, std::string* error,
+            bool* usesPages)
+        {
+            return CompileCommunityLighting(directory, host, mipBiasRow, error, nullptr, nullptr, virtualTerrain, usesPages);
+        }
+    }
     namespace
     {
         std::uint64_t Fnv1a(const std::vector<char>& bytes)
@@ -256,6 +352,28 @@ namespace snan::viewer
             for (const char b : bytes) h = (h ^ static_cast<std::uint8_t>(b)) * 1099511628211ull;
             return h;
         }
+    }
+
+    // Terrain pages are only sampled when both views belong to the expected CS layout.
+    // Opaque draws can otherwise leave unrelated resources in the same slots.
+    bool NativeLightingInputs::HasTerrainPages() const noexcept
+    {
+        auto matches = [&](UINT slot, DXGI_FORMAT format, UINT side, UINT slices) {
+            if (!textures[slot]) return false;
+            D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+            textures[slot]->GetDesc(&view);
+            if (view.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2DARRAY || view.Format != format ||
+                view.Texture2DArray.FirstArraySlice || view.Texture2DArray.ArraySize != slices ||
+                view.Texture2DArray.MostDetailedMip || view.Texture2DArray.MipLevels != 1) return false;
+            ComPtr<ID3D11Resource> resource;
+            textures[slot]->GetResource(&resource);
+            ComPtr<ID3D11Texture2D> array;
+            if (!resource || FAILED(resource.As(&array))) return false;
+            D3D11_TEXTURE2D_DESC desc{};
+            array->GetDesc(&desc);
+            return desc.Width == side && desc.Height == side && desc.ArraySize == slices;
+        };
+        return matches(23, DXGI_FORMAT_R32_UINT, 64, 12) && matches(105, DXGI_FORMAT_BC3_UNORM, 9216, 4);
     }
 
     void NativeLightingInputs::Capture(ID3D11DeviceContext& context)
@@ -270,7 +388,8 @@ namespace snan::viewer
     }
 
     bool D3D11NaniteRenderer::LoadNativeLighting(const std::filesystem::path& directory,
-                                                 const std::filesystem::path& hostShaders, std::string* outError)
+                                                 const std::filesystem::path& hostShaders, std::string* outError,
+                                                 bool virtualTerrain)
     {
         if (outError) outError->clear();
         auto fail = [&](std::string why) {
@@ -279,12 +398,16 @@ namespace snan::viewer
         };
         m_native.resolve.Reset();
         m_native.grassResolve.Reset();
+        m_native.snowCoverCompiled = false;
+        m_native.snowCoverActive = false;
         if (!m_device) return fail("no device");
         auto code = ReadFile(directory / "NativeLighting.cso");
         m_native.combined = !code;
         m_native.mipBiasRow = 36;
+        m_native.terrainPages = false;
         if (m_native.combined) {
-            code = CompileCommunityLighting(directory, hostShaders, m_native.mipBiasRow, outError);
+            code = CompileCommunityLighting(directory, hostShaders, m_native.mipBiasRow, outError, nullptr,
+                                            &m_native.snowCoverCompiled, virtualTerrain, &m_native.terrainPages);
             if (!code) return false;
         } else {
             std::ifstream manifest(directory / "NativeLighting.txt");
@@ -381,11 +504,12 @@ namespace snan::viewer
         c.sunColor = p.sunColor;
         c.emissionScale = c.specularScale = 1.f;
         c.grassBrightnessScale = m_grassBrightness;
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        if (FAILED(m_context->Map(m_native.constants.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return;
-        std::memcpy(mapped.pData, &c, sizeof(c));
-        m_context->Unmap(m_native.constants.Get(), 0);
-
+        c.grassSaturationScale = m_grassSaturation;
+        c.treeBrightnessScale = m_treeBrightness;
+        c.treeSaturationScale = m_treeSaturation;
+        const bool snowReady = m_native.snowCoverCompiled && p.csSnowCover && in.textures[38] && in.textures[44];
+        c.snowCoverFlags = snowReady ? 1u : 0u;
+        m_native.snowCoverActive = snowReady;
         // The full range, so nothing from the geometry pass aliases a slot the installed shader reads.
         ID3D11ShaderResourceView* views[128]{};
         for (std::size_t i = 17; i < in.textures.size(); ++i) views[i] = in.textures[i].Get();
@@ -393,6 +517,14 @@ namespace snan::viewer
         views[5] = m_depthSrv.Get();
         // Private t6 is the PBR material target (roughness, metallic, AO, 2 + specular).
         views[6] = m_native.targets[5].srv.Get();
+        if (m_native.terrainPages) {
+            if (p.virtualTerrainGrid && in.HasTerrainPages()) c.terrainPages = 1;
+            else views[23] = views[105] = nullptr;
+        }
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(m_context->Map(m_native.constants.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return;
+        std::memcpy(mapped.pData, &c, sizeof(c));
+        m_context->Unmap(m_native.constants.Get(), 0);
         ID3D11Buffer* buffers[14]{};
         for (std::size_t i = 0; i < in.constants.size(); ++i) buffers[i] = in.constants[i].Get();
         buffers[0] = m_native.constants.Get();

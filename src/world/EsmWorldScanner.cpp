@@ -681,7 +681,16 @@ struct Scanner : LoadOrder {
         std::unordered_map<uint32_t, std::string> normal;
         std::unordered_map<uint32_t, std::optional<float>> water;
         std::optional<float> defaultWater, lodWater;
-        bool noWater{};
+        std::optional<float> defaultLand;
+        std::optional<LandCoord> minimum, maximum;
+        bool noWater{}, inheritedLand{};
+        static std::optional<LandCoord> bounds(Bytes v) {
+            if (v.size() != 8) return {};
+            const float x = field<float>(v) / 4096.f, y = field<float>(v, 4) / 4096.f;
+            if (!(x >= -128 && x <= 128 && y >= -128 && y <= 128) ||
+                std::trunc(x) != x || std::trunc(y) != y) return {};
+            return LandCoord{int(x), int(y)};
+        }
         static std::optional<float> height(Bytes v, size_t offset = 0) {
             if (v.size() != offset + 4) return {};
             const float h = field<float>(v, offset);
@@ -1260,6 +1269,10 @@ struct Scanner : LoadOrder {
             }
             if (!(flags & 0x20) && result.worldspaceFormId && key == result.worldspaceFormId) {
                 if (landInputs) {
+                    landInputs->defaultLand.reset();
+                    landInputs->minimum.reset();
+                    landInputs->maximum.reset();
+                    landInputs->inheritedLand = false;
                     landInputs->defaultWater.reset();
                     landInputs->lodWater.reset();
                     landInputs->noWater = false;
@@ -1270,7 +1283,13 @@ struct Scanner : LoadOrder {
                         if (!edid.empty()) result.worldspaceEditorId = std::move(edid);
                     }
                     if (!landInputs) return;
-                    if (sub == tag("DNAM")) landInputs->defaultWater = LandInputs::height(v, 4);
+                    if (sub == tag("DNAM")) {
+                        landInputs->defaultLand = v.size() == 8 ? LandInputs::height(v.first(4)) : std::nullopt;
+                        landInputs->defaultWater = LandInputs::height(v, 4);
+                    }
+                    if (sub == tag("NAM0")) landInputs->minimum = LandInputs::bounds(v);
+                    if (sub == tag("NAM9")) landInputs->maximum = LandInputs::bounds(v);
+                    if (sub == tag("PNAM")) landInputs->inheritedLand = v.size() != 2 || (v[0] & 1) != 0;
                     if (sub == tag("NAM4")) landInputs->lodWater = LandInputs::height(v);
                     if (sub == tag("DATA") && !v.empty()) landInputs->noWater = (v[0] & 8) != 0;
                 });
@@ -2123,7 +2142,18 @@ struct Scanner : LoadOrder {
         // Match the shadow grid's last-writer rule. Propagate each winner
         // to already processed neighbours, including diagonal corners.
         auto& tiles = landSurface->tiles;
-        if (landInputs) landSurface->materials.emplace();
+        if (landInputs) {
+            auto& materials = landSurface->materials.emplace();
+            const auto& in = *landInputs;
+            // DNAM is in world units, unlike VHGT offsets. A submerged
+            // background needs no mesh. Missing data keeps the sparse cut.
+            if (in.defaultLand && in.defaultWater && *in.defaultLand > *in.defaultWater &&
+                in.minimum && in.maximum && !in.inheritedLand && !in.noWater) {
+                const auto code = 32768 + std::lround(*in.defaultLand * .5f);
+                if (code > 0 && code <= 65535)
+                    materials.defaults = LandDefaults{*in.minimum, *in.maximum, uint16_t(code)};
+            }
+        }
         for (auto* land : sorted) {
             const auto& c = terrainCells.at(land->cell);
             if (c.x < -128 || c.x >= 128 || c.y < -128 || c.y >= 128) continue;

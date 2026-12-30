@@ -54,6 +54,15 @@ uint64_t grassId(const SgrsGrassCache &g)
     d.data(g.indices);
     d.data(g.cells);
     d.data(g.instances);
+    bool anyUncropped = false;
+    for (const auto &m : g.meshes)
+        if ((m.flags & kSgrsMeshUncroppedComplex) != 0u) { anyUncropped = true; break; }
+    if (anyUncropped)
+    {
+        d.number(0x554E4352u); // "UNCR"
+        for (uint32_t i = 0; i < g.meshes.size(); ++i)
+            if ((g.meshes[i].flags & kSgrsMeshUncroppedComplex) != 0u) d.number(i);
+    }
     return d.value;
 }
 

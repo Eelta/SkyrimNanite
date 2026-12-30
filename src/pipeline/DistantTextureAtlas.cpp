@@ -147,6 +147,11 @@ float4 grassDiffuse(Vertex v):SV_Target {
     float2 uv = float2(v.uv.x, min(v.uv.y * 0.5, 0.5 - 0.5 / h));
     return src.Sample(samp, uv);
 }
+float4 grassCorner(Vertex v):SV_Target {
+    uint w, h;
+    src.GetDimensions(w, h);
+    return src.Load(int3(0, int(h) - 1, 0));
+}
 float4 normalBC5(Vertex v):SV_Target {
     float2 xy=src.Sample(samp,v.uv).rg*2-1;
     return float4(xy*0.5+0.5,sqrt(saturate(1-dot(xy,xy)))*0.5+0.5,1);
@@ -729,6 +734,13 @@ std::vector<Texel> downsampleCutout(const std::vector<Texel> &src, unsigned size
     return dst;
 }
 
+// Community Shaders identifies complex grass by a unit normal at mip-0 texel (0, height - 1).
+bool isComplexCorner(const Texel &t)
+{
+    const float x = t[0] / 127.5f - 1.f, y = t[1] / 127.5f - 1.f, z = t[2] / 127.5f - 1.f;
+    return z > 0.f && std::abs(std::sqrt(x * x + y * y + z * z) - 1.f) < .03f;
+}
+
 // Narrow blades can disappear below the opaque cutoff when the uncropped DDS is
 // minified to a small slice. Inspect such stacks at the 512 preset's resolution.
 constexpr unsigned grassProbeSize = 512;
@@ -980,13 +992,15 @@ class Baker
     ComPtr<ID3D11Device> device_;
     ComPtr<ID3D11DeviceContext> context_;
     ComPtr<ID3D11VertexShader> vs_;
-    ComPtr<ID3D11PixelShader> ps_, grassDiffuse_, bc5_, signedBc5_;
+    ComPtr<ID3D11PixelShader> ps_, grassDiffuse_, grassCorner_, bc5_, signedBc5_;
     ComPtr<ID3D11ComputeShader> csBc3_;
     ComPtr<ID3D11SamplerState> sampler_;
     ComPtr<ID3D11Texture2D> target_, staging_;
     ComPtr<ID3D11RenderTargetView> rtv_;
     ComPtr<ID3D11Texture2D> grassProbe_, grassReadback_;
     ComPtr<ID3D11RenderTargetView> grassRtv_;
+    ComPtr<ID3D11Texture2D> grassCornerTex_, grassCornerReadback_;
+    ComPtr<ID3D11RenderTargetView> grassCornerRtv_;
     ComPtr<ID3D11ShaderResourceView> targetSrv_;
     ComPtr<ID3D11Buffer> bc3OutBuf_, bc3StagingBuf_;
     ComPtr<ID3D11UnorderedAccessView> bc3OutUav_;
@@ -1101,6 +1115,43 @@ class Baker
         desc.Usage = D3D11_USAGE_STAGING;
         desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
         check(device_->CreateTexture2D(&desc, nullptr, &grassReadback_), "Create grass probe readback");
+    }
+
+    void createGrassCorner()
+    {
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = desc.Height = 1;
+        desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+        check(device_->CreateTexture2D(&desc, nullptr, &grassCornerTex_), "Create grass corner target");
+        check(device_->CreateRenderTargetView(grassCornerTex_.Get(), nullptr, &grassCornerRtv_), "Create grass corner RTV");
+        desc.BindFlags = 0;
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        check(device_->CreateTexture2D(&desc, nullptr, &grassCornerReadback_), "Create grass corner readback");
+    }
+
+    Texel readCorner(ID3D11ShaderResourceView *source)
+    {
+        if (!grassCorner_) grassCorner_ = pixelShader("grassCorner");
+        if (!grassCornerTex_) createGrassCorner();
+        const D3D11_VIEWPORT vp{0, 0, 1, 1, 0, 1};
+        context_->RSSetViewports(1, &vp);
+        context_->PSSetShader(grassCorner_.Get(), nullptr, 0);
+        context_->OMSetRenderTargets(1, grassCornerRtv_.GetAddressOf(), nullptr);
+        context_->PSSetShaderResources(0, 1, &source);
+        context_->Draw(3, 0);
+        ID3D11ShaderResourceView *none{};
+        context_->PSSetShaderResources(0, 1, &none);
+        context_->OMSetRenderTargets(0, nullptr, nullptr);
+        context_->CopySubresourceRegion(grassCornerReadback_.Get(), 0, 0, 0, 0, grassCornerTex_.Get(), 0, nullptr);
+        D3D11_MAPPED_SUBRESOURCE map{};
+        check(context_->Map(grassCornerReadback_.Get(), 0, D3D11_MAP_READ, 0, &map), "Read grass corner");
+        Texel out{};
+        std::memcpy(out.data(), map.pData, sizeof(Texel));
+        context_->Unmap(grassCornerReadback_.Get(), 0);
+        return out;
     }
 
     std::vector<Texel> readBaseMip(bool probe = false)
@@ -1340,8 +1391,7 @@ class Baker
         context_->PSSetSamplers(0, 1, sampler_.GetAddressOf());
     }
 
-    // Offset the full-size blit so that only the first texel of the last row
-    // lands on the 1x1 target.
+    // Read exact mip-0 texel (0, height - 1) without mip downsampling or filtering.
     std::optional<Texel> cornerTexel(std::span<const uint8_t> bytes)
     {
         ComPtr<ID3D11ShaderResourceView> source;
@@ -1354,18 +1404,7 @@ class Baker
             check(device_->GetDeviceRemovedReason(), "Grass texture device");
             return {};
         }
-        D3D11_TEXTURE2D_DESC desc{};
-        tex->GetDesc(&desc);
-        const D3D11_VIEWPORT vp{0, 1.f - float(desc.Height), float(desc.Width), float(desc.Height), 0, 1};
-        context_->RSSetViewports(1, &vp);
-        context_->PSSetShader(ps_.Get(), nullptr, 0);
-        context_->OMSetRenderTargets(1, rtv_.GetAddressOf(), nullptr);
-        context_->PSSetShaderResources(0, 1, source.GetAddressOf());
-        context_->Draw(3, 0);
-        ID3D11ShaderResourceView *none{};
-        context_->PSSetShaderResources(0, 1, &none);
-        context_->OMSetRenderTargets(0, nullptr, nullptr);
-        return readBaseMip().front();
+        return readCorner(source.Get());
     }
 
     void FinishReadback() noexcept
@@ -1471,7 +1510,9 @@ class Baker
         if (!tail && options_.kind == AtlasKind::Diffuse && !fit.opaqueLandscape(grassCandidate))
         {
             auto mip = readBaseMip(probe);
-            const bool crop = candidate && stackedGrass(mip, fullHeight);
+            // Match Community Shaders RunGrass.hlsl by checking exact mip-0 texel (0, h - 1)
+            // before mip downsampling can blur or corrupt a 2K/4K sheet's normal marker.
+            const bool crop = candidate && (isComplexCorner(readCorner(source.Get())) || stackedGrass(mip, fullHeight));
             if (probe || crop)
             {
                 // Re-sample the source, so the crop uses the full output resolution.
@@ -1654,8 +1695,7 @@ std::vector<bool> FindComplexGrass(const world::VirtualFileSystem &vfs, std::spa
         if (found == sheets.end() || found->second.empty()) continue;
         const auto t = baker.cornerTexel(found->second);
         if (!t) continue;
-        const float x = (*t)[0] / 127.5f - 1, y = (*t)[1] / 127.5f - 1, z = (*t)[2] / 127.5f - 1;
-        result[i] = z > 0 && std::abs(std::sqrt(x*x + y*y + z*z) - 1) < .03f;
+        result[i] = isComplexCorner(*t);
     }
     return result;
 }
@@ -1941,8 +1981,8 @@ SnanTextureAtlas BakeDistantTextureAtlas(const world::VirtualFileSystem &vfs, st
             // Bind the optional crop policy to the mip chain and source hash. Switching a
             // path between ordinary and grass-only consumers also invalidates fast reuse.
             const uint64_t grassRecipe = options.sliceSize < grassProbeSize ?
-                (job.fullHeight ? 0x4752415353000008ull : 0x4752415353000018ull) :
-                (job.fullHeight ? 0x4752415353000007ull : 0x4752415353000017ull);
+                (job.fullHeight ? 0x475241535300000aull : 0x475241535300001aull) :
+                (job.fullHeight ? 0x4752415353000009ull : 0x4752415353000019ull);
             if (const auto found = fits.find(path); found != fits.end()) job.fit = found->second;
             const auto &fit = job.fit;
             // Keep both reuse paths byte-identical for all unaffected slices.

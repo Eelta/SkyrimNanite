@@ -94,6 +94,8 @@ namespace snan::viewer
         double turned = never; // when the current map began to replace the previous one
         float blend = 1.0f;    // from the previous map to the current one
         bool hasProjection{}, valid{}, failed{}; // Caster changes invalidate depth only.
+        HRESULT failHr = S_OK;
+        const char* failStage = nullptr;
         enum class Casters : std::uint8_t { Distant, Overlap, All, Parent } casters{};
         std::uint64_t refreshes{};
     };

@@ -37,6 +37,11 @@ std::vector<std::string> FullHeightGrassTextures(const SgrsGrassCache &grass,
 // Every diffuse used by grass and by no object, whatever its UV range.
 std::vector<std::string> GrassOnlyTextures(const SgrsGrassCache &grass, std::span<const std::string> objectTextures);
 
+// Marks complex grass meshes whose diffuse sheet is shared with a world object
+// (so diffuse.satl keeps full height) with kSgrsMeshUncroppedComplex. Returns the
+// number of meshes whose flag changed.
+size_t MarkUncroppedComplexGrass(SgrsGrassCache &grass, std::span<const std::string> objectTextures);
+
 // An empty grassDir selects the winning loose grass files in the mounted MO2 VFS.
 // Throws on invalid options or corrupt cell data. Output is replaced on success.
 void BuildDistantGrassCache(const std::filesystem::path &grassDir, std::string_view worldspaceName,

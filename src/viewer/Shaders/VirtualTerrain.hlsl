@@ -580,7 +580,8 @@ TerrainMaterialOutput PSTerrainNative(Surface v)
     float drop;
     float3 rgb = SampleTerrainGridMaterial(v, length(v.world - CameraPos), n, drop);
     TerrainMaterialOutput o;
-    o.albedo = float4(saturate(rgb), 1);
+    // Private UNORM material class 242. This is above all grass classes and below objects.
+    o.albedo = float4(saturate(rgb), 242.f / 255.f);
     o.normals = float4(EncodeOctahedral(n), EncodeOctahedral(vertexNormal));
     o.emission = 0;
     // TerrainMaterial already includes VCLR.

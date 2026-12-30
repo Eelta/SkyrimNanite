@@ -76,6 +76,8 @@ public:
     [[nodiscard]] Uploads LastUploads() const noexcept;
     // Standalone audits and explicit capture requests only. Never map output in the render loop.
     TerrainStats Readback(ID3D11DeviceContext* context, std::vector<world::TerrainCluster>* flatCut = nullptr) const;
+    // Standalone readback of the exact rows consumed by the last stitch draw.
+    std::vector<world::TerrainStitch> ReadStitches(ID3D11DeviceContext* context) const;
     using Edges = std::array<DirectX::XMFLOAT3, 36>;
     std::vector<Edges> ReadEdges(ID3D11DeviceContext* context) const;
 private:

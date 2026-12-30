@@ -213,8 +213,14 @@ struct Config {
     bool enableDirectionalSnow = true;
     float directionalSnowStrength = 1.f;
     float treeCanopyFadeDistance = 0.f;
+    bool treeSway = true;
+    float treeSwayStrength = 1.0f;
+    bool csSnowCover = true;
     float grassMaxDistance = 36000.0f;
     float grassBrightness = 1.0f;
+    float grassSaturation = 1.0f;
+    float treeBrightness = 1.0f;
+    float treeSaturation = 1.0f;
     bool autoNativeGrassLimit = true;
     float nativeGrassLimit = 0.0f; // Explicit limit or the live upper bound in auto mode. Zero excludes loaded cells.
     float nativeGrassFadeRange = 0.0f; // Only auto mode adjusts the upper bound for each mesh's alpha test.

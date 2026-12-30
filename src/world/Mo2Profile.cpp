@@ -211,7 +211,8 @@ std::vector<std::string> selectFiles(Mo2Profile& result, const Mo2Options& o, co
                                      const std::vector<fs::path>& roots,
                                      const std::unordered_map<std::string, fs::path>& files) {
     const bool plain = !o.gameData.empty();
-    auto trimEnd = [](std::string_view s) {
+    auto trim = [](std::string_view s) {
+        while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
         while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.remove_suffix(1);
         return s;
     };
@@ -243,41 +244,42 @@ std::vector<std::string> selectFiles(Mo2Profile& result, const Mo2Options& o, co
         if (!key.contains('\\') && (key.ends_with(".esm") || key.ends_with(".esp") || key.ends_with(".esl")))
             pluginNames.Add(key);
     std::unordered_set<std::string> active;
+    std::vector<std::string> baseEsms;
     std::vector<std::string> fallback;
     std::unordered_map<std::string, std::string> rawNames;
     for (auto name : {"skyrim.esm", "update.esm", "dawnguard.esm", "hearthfires.esm", "dragonborn.esm"}) {
-        if (resolvePlugin(name)) { active.insert(name); fallback.emplace_back(name); }
+        if (resolvePlugin(name)) { active.insert(name); baseEsms.emplace_back(name); fallback.emplace_back(name); }
     }
     // MO2 keeps loadorder.txt in step with the game. Elsewhere it may be left over from another tool,
     // so the Creation Club list and plugins.txt decide, as they do in the game.
     const auto orderFile = plain ? o.gameData.parent_path() / "Skyrim.ccc" : profile / "loadorder.txt";
     auto order = fs::exists(orderFile) ? lines(orderFile) : std::vector<std::string>{};
     std::unordered_set<std::string> cccPlugins;
+    std::vector<std::string> cccOrder;
     if (!plain && !roots.empty()) {
         const auto cccFile = roots.back().parent_path() / "Skyrim.ccc";
         if (fs::exists(cccFile)) {
             for (const auto& rawLine : lines(cccFile)) {
-                const auto raw = trimEnd(rawLine);
+                const auto raw = trim(rawLine);
                 auto name = pluginNames.Match(raw);
                 if (!isPluginName(name)) continue;
                 rawNames.try_emplace(name, std::string(raw));
                 if (resolvePlugin(name, raw)) {
-                    cccPlugins.insert(name);
+                    if (cccPlugins.insert(name).second) cccOrder.push_back(name);
                     active.insert(name);
-                    fallback.push_back(name);
                 }
             }
         }
     }
-    if (plain) order.insert(order.begin(), fallback.begin(), fallback.end());
     for (auto& line : order) {
-        const auto raw = std::string(trimEnd(line));
+        const auto raw = std::string(trim(line));
         line = pluginNames.Match(raw);
         if (!raw.empty() && isPluginName(line)) rawNames.try_emplace(line, raw);
         if (plain) {
             if (!isPluginName(line) || !resolvePlugin(line, raw)) continue;
             // Skyrim loads every existing plugin listed in Skyrim.ccc unconditionally,
-            // regardless of filename prefix, and MO2 omits those entries from plugins.txt.
+            // regardless of filename prefix or ESM header flag, and MO2 omits them from plugins.txt.
+            cccPlugins.insert(line);
             active.insert(line);
         } else if (cccPlugins.contains(line) ||
                    (line.starts_with("cc") && (line.ends_with(".esm") || line.ends_with(".esl"))) ||
@@ -285,16 +287,42 @@ std::vector<std::string> selectFiles(Mo2Profile& result, const Mo2Options& o, co
             active.insert(line);
         }
     }
+    if (plain) {
+        order.insert(order.begin(), baseEsms.begin(), baseEsms.end());
+    } else if (!cccOrder.empty()) {
+        // Ensure base ESMs sit at the front even if loadorder.txt is empty/missing, then place
+        // missing Skyrim.ccc entries immediately after them instead of after non-master ESPs.
+        std::unordered_set<std::string> baseSet(baseEsms.begin(), baseEsms.end());
+        std::unordered_set<std::string> inLoadOrder(order.begin(), order.end());
+        std::vector<std::string> missingBase;
+        for (const auto& name : baseEsms) {
+            if (!inLoadOrder.contains(name)) {
+                missingBase.push_back(name);
+                inLoadOrder.insert(name);
+            }
+        }
+        if (!missingBase.empty())
+            order.insert(order.begin(), missingBase.begin(), missingBase.end());
+        std::vector<std::string> missingCcc;
+        for (const auto& name : cccOrder)
+            if (!inLoadOrder.contains(name)) missingCcc.push_back(name);
+        if (!missingCcc.empty()) {
+            auto insertAt = order.begin();
+            while (insertAt != order.end() && baseSet.contains(*insertAt)) ++insertAt;
+            order.insert(insertAt, missingCcc.begin(), missingCcc.end());
+        }
+    }
     for (const auto& line : lines(profile / "plugins.txt")) {
-        const bool enabled = line.starts_with('*');
-        const auto raw = trimEnd(enabled ? std::string_view(line).substr(1) : std::string_view(line));
+        const auto trimmed = trim(line);
+        const bool enabled = trimmed.starts_with('*');
+        const auto raw = trim(enabled ? trimmed.substr(1) : trimmed);
         auto name = pluginNames.Match(raw);
         if (!isPluginName(name)) {
             if (!enabled) continue;
             if (o.lenient) { result.skipped.push_back("Invalid active plugin: " + line); continue; }
             throw std::runtime_error("Invalid active plugin: " + line);
         }
-        if (!raw.empty()) rawNames.try_emplace(name, raw);
+        if (!raw.empty()) rawNames.try_emplace(name, std::string(raw));
         if (enabled) active.insert(name);
         // Preserve relative order of non-'*' lines in case an active plugin implicitly activates one as a master.
         fallback.push_back(name);
@@ -314,7 +342,7 @@ std::vector<std::string> selectFiles(Mo2Profile& result, const Mo2Options& o, co
         const auto* path = resolvePlugin(plugin, rawIt != rawNames.end() ? std::string_view(rawIt->second) : std::string_view{});
         if (!path) continue;
         for (const auto& mastEntry : readPluginMasters(*path)) {
-            const auto mastRaw = trimEnd(mastEntry);
+            const auto mastRaw = trim(mastEntry);
             const auto mast = pluginNames.Match(mastRaw);
             if (!isPluginName(mast) || mast == plugin) continue;
             if (!resolvePlugin(mast, mastRaw)) continue; // Keep truly absent masters absent so scanner logs them.

@@ -303,9 +303,12 @@ std::vector<uint8_t> bake(const GrassLod::Entry &entry, const SnanTextureAtlas &
         {
             const auto &v = vertices[i];
             const auto uv = UnpackHalf2(v.uvHalf);
+            const float vCoord = (m.flags & kSgrsMeshUncroppedComplex)
+                ? std::clamp(uv[1] * 0.5f, 0.004f, 0.496f)
+                : uv[1];
             pts[i] = {raster * .5f * (1 + (c * v.pos[1] - s * v.pos[0]) / radius),
                       raster * .5f * (1 + (entry.zCenter - v.pos[2]) / radius), (c * v.pos[0] + s * v.pos[1]) / radius,
-                      uv[0], uv[1]};
+                      uv[0], vCoord};
         }
         std::fill(hits.begin(), hits.end(), Hit{});
         for (size_t i = 0; i < indices.size(); i += 3)

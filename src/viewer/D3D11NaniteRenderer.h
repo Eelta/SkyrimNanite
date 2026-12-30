@@ -182,6 +182,7 @@ namespace snan::viewer
         kInstanceFlagAnimated = 1u << 3u,
         kInstanceFlagFullLod = 1u << 4u,
         kInstanceFlagShadowOverlap = 1u << 5u, // Eligible for a shadow-only copy just inside the grid.
+        kInstanceFlagTreeSway = 1u << 6u,      // Any TREE placement, including bare/winter trees.
         kInstanceFlagEmittanceShift = 8u
     };
 
@@ -314,9 +315,11 @@ namespace snan::viewer
         float distantSunBlend;        // from distantSunPrevious to distantSun, 1 = only the current map
         float pad;
         DistantSun::Projection distantSunPrevious;
+        DirectX::XMFLOAT4 treeWind;      // xy = normalized wind dir, z = amplitude (world units, 0 = off), w = time (s)
+        DirectX::XMFLOAT4 foliageColorAdjust{ 1.f, 1.f, 1.f, 1.f }; // x = treeBright, y = treeSat, z = grassBright, w = grassSat
     };
     static_assert(sizeof(NaniteFrameConstants) % 16 == 0);
-    static_assert(sizeof(NaniteFrameConstants) == 688);
+    static_assert(sizeof(NaniteFrameConstants) == 720);
 
     // Captured from the same frame's unmodified BSFogProperty and standard-Z
     // projection. Inputs only live across the synchronous late draw.
@@ -349,7 +352,7 @@ namespace snan::viewer
         float minDepth;
         DirectX::XMFLOAT4 lodWaterDepth; // depth at NDC (x,y,1), tolerance in w or 0 if unknown
         std::uint32_t grassOnly;
-        std::uint32_t padding[3];
+        std::uint32_t padding[3]; // padding[0]: 1 when main target is DXGI_FORMAT_R11G11B10_FLOAT
         DirectX::XMFLOAT4 screenShade;  // sun shadow strength, occlusion exponent, scene depth a and b
         DirectX::XMFLOAT4 screenSun;    // towards the sun, pixels per unit at view depth 1
         DirectX::XMFLOAT4 privateDepth; // private depth a and b, z = 1 with the sun map
@@ -396,10 +399,12 @@ namespace snan::viewer
         std::uint32_t leavingCount;
         std::uint32_t mipBiasRow;
         std::uint32_t leaving[kMaxGrassLeaving]; // cell << 16 | share of its plants still drawn, 16 bit
-        float brightnessScale;
-        float pad[3];
+        float brightnessScale = 1.f;
+        float saturationScale = 1.f;
+        float pad[2]{};
     };
     static_assert(offsetof(GrassConstants, brightnessScale) == 192);
+    static_assert(offsetof(GrassConstants, saturationScale) == 196);
     static_assert(sizeof(GrassConstants) == 208);
 
     enum GrassStatIndex : std::uint32_t
@@ -647,6 +652,7 @@ namespace snan::viewer
         // When null, slot 0 receives windowGlowColor for backwards compatibility.
         const std::array<DirectX::XMFLOAT4, 256>* emittancePalette = nullptr;
         float animationTimeSeconds = 0.0f;      // Elapsed seconds for rigid cyclic distant animations
+        DirectX::XMFLOAT4 treeWind{ 0.0f, 0.0f, 0.0f, 0.0f }; // xy = wind dir, z = sway amplitude (0 = off), w = time
         bool enableDistantFx = true;
     };
 
@@ -889,11 +895,13 @@ namespace snan::viewer
         bool finerNeedles = false;
         const PhotoTextureDraw* photoTextures = nullptr;   // borrowed for this main view only
         float animationTimeSeconds = 0.0f;                 // elapsed seconds for rigid cyclic animations
+        DirectX::XMFLOAT4 treeWind{ 0.0f, 0.0f, 0.0f, 0.0f }; // xy = wind dir, z = sway amplitude (0 = off), w = time
         bool enableDistantFx = true;
         // Main view only. Draw the grass of one section per frame and move the rest to the new camera (DistantReuse.h).
         bool reuseGrass = false;
         // Main view only. Light the scene with the installed renderer's own shader, into its G-buffer.
         const NativeLightingInputs* nativeLighting = nullptr;
+        bool csSnowCover = true;                           // Apply CS Snow Cover when compiled and SRVs are bound.
     };
 
     struct SceneGpuSummary
@@ -1072,6 +1080,8 @@ namespace snan::viewer
         [[nodiscard]] bool DistantSunReady() const noexcept { return m_frame.hasDistantSun != 0u; }
         [[nodiscard]] const DistantSun& SunMap() const noexcept { return m_distantSun; }
         [[nodiscard]] bool DistantSunFailed() const noexcept { return m_distantSun.failed; }
+        [[nodiscard]] HRESULT DistantSunFailHr() const noexcept { return m_distantSun.failHr; }
+        [[nodiscard]] const char* DistantSunFailStage() const noexcept { return m_distantSun.failStage; }
         [[nodiscard]] std::uint64_t DistantSunRefreshes() const noexcept { return m_distantSun.refreshes; }
         // Darken the red channel of the game's shadow mask where only distant objects cast.
         // Call after the game filled it and before it lights the world. Uses the last sun map.
@@ -1135,6 +1145,8 @@ namespace snan::viewer
         void SetDistantGrass(bool enabled, float maxDistance, float nativeLimit = 0.0f, float fullDistance = 0.0f);
         void SetGrassLod(bool enabled) noexcept { m_useGrassLod = enabled; }
         void SetGrassBrightness(float scale) noexcept;
+        void SetFoliageColorAdjust(float grassBrightness, float grassSaturation,
+                                    float treeBrightness, float treeSaturation) noexcept;
         void SetGrassThinning(float pixels) noexcept { m_grassThinPixels = pixels; }
         [[nodiscard]] bool HasGrass() const noexcept { return m_grass.loaded; }
         [[nodiscard]] const GrassSummary& GrassInfo() const noexcept { return m_grassSummary; }
@@ -1149,10 +1161,12 @@ namespace snan::viewer
         bool RenderIntoExternalTargets(const ExternalRenderParams& params);
         // Verify and load the locally compiled copy of the host's lighting shader. False leaves it unavailable.
         bool LoadNativeLighting(const std::filesystem::path& directory, const std::filesystem::path& hostShaders,
-                                std::string* outError);
+                                std::string* outError, bool virtualTerrain = false);
         [[nodiscard]] bool NativeLightingLoaded() const noexcept { return m_native.resolve != nullptr; }
         // True when the last main pass wrote the host's G-buffer instead of its final colour.
         [[nodiscard]] bool NativeLightingResolved() const noexcept { return m_native.resolved; }
+        [[nodiscard]] bool NativeSnowCoverCompiled() const noexcept { return m_native.snowCoverCompiled; }
+        [[nodiscard]] bool NativeSnowCoverActive() const noexcept { return m_native.snowCoverActive; }
         // Grass and effects over the finished host image. Only once, after a resolved main pass in the same frame.
         bool RenderOverlays(const ExternalRenderParams& params);
         // Draw only the matching main view, after the host has finished shading and grading.
@@ -1182,6 +1196,7 @@ namespace snan::viewer
         // True when triangles whose cross(b - a, c - a) normal faces the eye project counter-clockwise.
         [[nodiscard]] static bool ProjectionKeepsCounterClockwise(const DirectX::XMFLOAT4X4& viewProj, const DirectX::XMFLOAT3& eye);
         void Present(bool vsync);
+        [[nodiscard]] bool FrameHasHiZHistory() const noexcept { return m_frame.prevHiZValid != 0; }
         void InvalidateHiZHistory() noexcept { m_prevHiZValid = false; m_reuseStale = true; }
         // Main views since the start that used older grass, and how many of those drew all of it.
         [[nodiscard]] std::pair<std::uint64_t, std::uint64_t> ReuseCounts() const noexcept;
@@ -1616,7 +1631,7 @@ namespace snan::viewer
             NaniteFrameConstants frame{};
             DirectX::XMFLOAT4X4 viewProjRel{};
             UINT mipBiasRow = 36; // Developer shaders require c36.w.
-            bool resolved{}, grass{}, overlays{}, combined{};
+            bool resolved{}, grass{}, overlays{}, combined{}, terrainPages{}, snowCoverCompiled{}, snowCoverActive{};
             ComPtr<ID3D11Texture2D> sceneDepth, hostCopy; // the textures the views below belong to
             ComPtr<ID3D11ShaderResourceView> sceneDepthSrv;
             ComPtr<ID3D11UnorderedAccessView> hostCopyUav;
@@ -1662,6 +1677,7 @@ namespace snan::viewer
         ComPtr<ID3D11RenderTargetView> m_lateColor, m_capturedColor;
         ComPtr<ID3D11Texture2D> m_beforeFog;
         ComPtr<ID3D11ShaderResourceView> m_beforeFogSrv;
+        DXGI_FORMAT m_beforeFogFormat = DXGI_FORMAT_UNKNOWN;
         UINT m_ownedWidth{}, m_ownedHeight{};
         void BeginReuse(const ExternalRenderParams& params, bool fullView);
         bool PrepareOwnership(const ExternalRenderParams& params);
@@ -1724,8 +1740,7 @@ namespace snan::viewer
         ComPtr<ID3D11ShaderResourceView> m_fallbackGlowSrv;
         ComPtr<ID3D11Texture2D> m_ownedGlowTex;
         ComPtr<ID3D11ShaderResourceView> m_glowAtlasSrv;
-        ComPtr<ID3D11PixelShader> m_psGlowBlit;
-        ComPtr<ID3D11ComputeShader> m_csGlowEncode;
+        ComPtr<ID3D11PixelShader> m_psGlowBlit[2]; // [0] = 256x256 (>16 maps), [1] = 512x512 (<=16 maps)
         ComPtr<ID3D11ShaderResourceView> m_diffuseAtlasSrv, m_overflowAtlasSrv;
         ComPtr<ID3D11ShaderResourceView> m_normalAtlasSrv, m_normalOverflowSrv;
         ComPtr<ID3D11ShaderResourceView> m_rmaosAtlasSrv, m_rmaosOverflowSrv;
@@ -1838,6 +1853,9 @@ namespace snan::viewer
         bool m_useGrassLod = true; // Standalone callers opt in by passing the companion at upload.
         float m_grassThinPixels = 5.f;
         float m_grassBrightness = 1.f;
+        float m_grassSaturation = 1.f;
+        float m_treeBrightness = 1.f;
+        float m_treeSaturation = 1.f;
         GrassSummary m_grassSummary{};
         GpuBuffer m_grassVertices;
         GpuBuffer m_grassIndices;

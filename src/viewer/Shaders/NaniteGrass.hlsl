@@ -94,6 +94,7 @@ cbuffer GrassCB : register(b3)
     uint   GrassMipBiasRow;
     uint4  GrassLeaving[8];   // cell << 16 | share of its plants still drawn
     float  GrassBrightnessScale;
+    float  GrassSaturationScale;
 };
 
 // Optional SKSE NativeGrassBuffer. The viewer, replay, photo comparisons and
@@ -564,6 +565,10 @@ GrassVSOut TransformGrassVertex(GrassInstance inst, GrassMesh mesh, uint index)
     const float3 worldPos = inst.pos + float3(c * local.x - s * local.y, s * local.x + c * local.y, local.z);
     o.position = mul(float4(worldPos, 1.0f), ViewProj);
     o.uv = UnpackHalf2(v.uvHalf);
+    // When a complex grass sheet is shared with a world object, diffuse.satl keeps full height;
+    // sample strictly inside the upper diffuse half so LinearWrap never bleeds the normal half.
+    if ((mesh.materialFlags & 4u) != 0u)
+        o.uv.y = clamp(o.uv.y * 0.5f, 0.004f, 0.496f);
     o.mat = uint2(mesh.diffuseSlice | (inst.packed & 0xff000000u), asuint(mesh.alphaThreshold));
     o.color = UnpackRgba8(v.color);
 #if !GRASS_MATERIAL
@@ -696,7 +701,8 @@ static const float3 kGrassMeanPaint = float3(0.68f, 0.66f, 0.58f);
 // diffuse is linear, paint the plant's painted vertex color in linear light.
 GrassPSOut ShadeGrass(float3 diffuse, float3 paint, uint packed, float4 position)
 {
-    const float3 albedo = diffuse * paint * GrassBrightness(packed) * GrassBrightnessScale;
+    const float3 albedo = AdjustFoliageColor(diffuse * paint * GrassBrightness(packed),
+                                             GrassBrightnessScale, GrassSaturationScale);
     const float3 offset = GrassPixelOffset(position);
     const float3 ground = GrassGround(offset);
     // Short blades need a contact transition near the actual horizon.
@@ -727,7 +733,7 @@ GrassPSOut ShadeGrass(float3 diffuse, float3 paint, uint packed, float4 position
 // Layout read by tools/native_lighting/NativeGrass.hlsl. The emission target stays clear.
 struct GrassMaterialOut
 {
-    float4 albedo   : SV_Target0; // sheet color, 0.25 marks grass, 0.5 complex, 0.75 sphere normals
+    float4 albedo   : SV_Target0; // sheet color; A class: 0.25 basic, 0.50 complex, 0.65 complex+sphere, 0.80 basic+sphere
     float4 normals  : SV_Target1; // octahedral vertex and clump normals
     float4 emission : SV_Target2;
     float4 vertex   : SV_Target3; // painted color, height within the clump
@@ -749,10 +755,11 @@ GrassMaterialOut PSGrassMaterial(GrassVSOut input, bool frontFace : SV_IsFrontFa
     if (tex.a < asfloat(input.mat.y)) discard;
     const uint weight = (input.mat.x >> 16) & 255u;
     if (weight != 0u && UseFarSample(input.position.xy, weight)) discard;
+    const bool complex = (input.flags & 1u) != 0u;
     const bool sphere = (input.flags & 2u) != 0u;
     const float3 n = normalize(input.normal);
     GrassMaterialOut o;
-    o.albedo = float4(tex.rgb, sphere ? 0.75f : (input.flags & 1u) ? 0.5f : 0.25f);
+    o.albedo = float4(tex.rgb, sphere ? (complex ? 0.65f : 0.80f) : (complex ? 0.50f : 0.25f));
     o.normals = float4(EncodeOctahedral(sphere || frontFace ? n : -n),
                        EncodeOctahedral(normalize(input.clump)));
     o.emission = 0.0f;
@@ -834,7 +841,8 @@ GrassLodVSOut VSGrassLod(uint vertexId : SV_VertexID, uint instanceId : SV_Insta
     const float2 rank = float2(threshold, alternate);
     const float2 cutoff = rank * lerp(0.55f, rank, farMix) * (1.0f + 0.26f * farMix);
     o.parameters = float4(blend, 16.0f * invRadius / scale, max(1e-6f, cutoff));
-    o.material = uint2(((mesh.lodSlice - 1u) & 255u) | (inst.packed & 0xff000000u), tile | ((rec >> 24) << 8));
+    o.material = uint2(((mesh.lodSlice - 1u) & 255u) | (inst.packed & 0xff000000u),
+                       tile | ((rec >> 24) << 8) | ((mesh.materialFlags & 1u) << 16));
 
     // W at a covered point lies between the vertex extrema. Each linear ramp
     // is a lower bound for the corresponding log2 filter weight by concavity.
@@ -856,7 +864,7 @@ GrassPSOut PSGrassLod(GrassLodVSOut input)
 {
     // At weight 255 every pixel selects the far representation. Within the
     // fade, reject source pixels before the two explicit-LOD atlas samples.
-    const uint weight = input.material.y >> 8;
+    const uint weight = (input.material.y >> 8) & 255u;
     [branch] if (weight != 255u)
     {
         if (!UseFarSample(input.position.xy, weight)) discard;
@@ -885,7 +893,7 @@ GrassPSOut PSGrassLod(GrassLodVSOut input)
 #if GRASS_MATERIAL
     GrassMaterialOut o = (GrassMaterialOut)0;
     const float2 ground = EncodeOctahedral(GrassGround(GrassPixelOffset(input.position)));
-    o.albedo = float4(diffuse, 0.25f);
+    o.albedo = float4(diffuse, (input.material.y & 0x10000u) != 0u ? 0.50f : 0.25f);
     o.normals = ground.xyxy;
     // Cards have no per-blade paint. Supply the same mean as forward grass, in authored space.
     o.vertex = float4(pow(kGrassMeanPaint, 1.0f / 2.2f), 1);

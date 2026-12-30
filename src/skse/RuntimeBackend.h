@@ -61,6 +61,8 @@ struct SkyrimFrameSnapshot {
     float fogNear{}, fogFar{}, fogPower{}, fogClamp{};
     float gameHour{-1.f};
     float windowGlowScale{1.f};
+    DirectX::XMFLOAT2 windDir{0.70710678f, 0.70710678f};
+    float windSpeed{0.25f};
     float nativeShadowRange{};  // The game's own sun shadows end here. Zero if unknown.
     bool blendNearFog{};  // Possible deferred ENB match. The image pass checks the actual inputs.
     bool isWaterReflectionPass{}, hasWaterReflectPlane{};
@@ -239,6 +241,7 @@ class IRuntimeNaniteBackend {
     // owes the grass and effects that belong on top of the finished image.
     virtual bool NativeLightingLoaded() const { return false; }
     virtual bool NativeLightingResolved() const { return false; }
+    virtual bool NativeSnowCoverCompiled() const { return false; }
     virtual const char* RasterMode() const { return "HW"; }
     virtual void OnRenderOverlays(const SkyrimFrameSnapshot&) {}
     virtual void OnInspect(ID3D11RenderTargetView*, std::uint64_t) {}

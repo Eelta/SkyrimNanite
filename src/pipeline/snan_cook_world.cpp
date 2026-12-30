@@ -19,6 +19,7 @@
 #include "world/StockObjectLod.h"
 #include "world/TerrainShadow.h"
 #include "world/LandSurface.h"
+#include "world/SeasonSwaps.h"
 #include "world/VirtualTerrain.h"
 #include "pipeline/VirtualTerrainMaterials.h"
 #include <meshoptimizer.h>
@@ -29,6 +30,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <format>
+#include <fstream>
 #include <future>
 #include <iomanip>
 #include <iostream>
@@ -64,6 +66,8 @@ void publishAlias(const fs::path &source, const fs::path &alias)
 void usage()
 {
     std::cout << "snan_cook_world --check-profile CACHE --mo2-dir DIR --mo2-profile NAME [--stock-data DIR]\n"
+                 "snan_cook_world --grass-lod CACHE_DIR [--layers 2|4]\n"
+                 "snan_cook_world --add-season WORLD_DIR SEASONAL_WORLD_DIR win|spr|sum|aut\n"
                  "snan_cook_world --virtual-terrain-only --mo2-dir DIR --mo2-profile NAME --out DIR [--world FORM]\n"
                  "  --virtual-terrain adds world.svt, world.svm, terrain textures and shadows to an integrated cook.\n"
                  "  Add --terrain-geometry-only to either mode to skip the material bake.\n"
@@ -218,11 +222,121 @@ bool roomy()
 }
 int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err, bool seasonal);
 void addSeason(const fs::path &world, const fs::path &work, const std::string &season, std::ostream &log);
+
+bool sameBinaryFile(const fs::path &a, const fs::path &b)
+{
+    if (!fs::exists(b) || fs::file_size(a) != fs::file_size(b)) return false;
+    std::vector<char> x(size_t(fs::file_size(a))), y(x.size());
+    std::ifstream(a, std::ios::binary).read(x.data(), std::streamsize(x.size()));
+    std::ifstream(b, std::ios::binary).read(y.data(), std::streamsize(y.size()));
+    return x == y;
+}
+
+int runGrassLod(int argc, wchar_t **argv)
+try
+{
+    uint32_t layers = 4;
+    if (argc == 4 && std::wstring_view(argv[2]) == L"--layers" &&
+        (std::wstring_view(argv[3]) == L"2" || std::wstring_view(argv[3]) == L"4"))
+        layers = std::wstring_view(argv[3]) == L"2" ? 2u : 4u;
+    else if (argc != 2)
+        throw std::runtime_error("Usage: snan_cook_world --grass-lod <cache directory> [--layers 2|4]");
+    const fs::path dir(argv[1]);
+    const auto start = std::chrono::steady_clock::now();
+    SgrsGrassCache grass;
+    std::string error;
+    if (!LoadSgrsFile(dir / "grass.sgrs", grass, &error))
+        throw std::runtime_error(error);
+    const auto atlas = SnanTextureAtlas::Load(dir / "diffuse.satl");
+    const auto lod = BakeGrassLod(grass, atlas, layers);
+    SaveGrassLod(dir / "grass.slod", grass, atlas, lod);
+    std::cout << "grass.slod meshes=" << lod.entries.size() << "/" << grass.meshes.size() << " bytes=" << lod.rgba.size()
+              << " layers=" << lod.layerCount << " seconds="
+              << std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() << '\n';
+    for (const auto &entry : lod.entries)
+        std::cout << "  " << entry.mesh << " " << grass.meshes[entry.mesh].nifPath << '\n';
+    return 0;
+}
+catch (const std::exception &e)
+{
+    std::cerr << e.what() << '\n';
+    return 1;
+}
+
+int runAddSeason(int argc, wchar_t **argv)
+try
+{
+    if (argc != 4)
+    {
+        std::cerr << "Usage: snan_cook_world --add-season <world folder> <seasonal bake's world folder> win|spr|sum|aut\n";
+        return 2;
+    }
+    const fs::path world = argv[1], from = argv[2], season = argv[3];
+    if (!world::IsSeason(season.string())) throw std::runtime_error("The season must be win, spr, sum or aut");
+    const auto base = LoadProfileSources(world / "world.ssrc"), extra = LoadProfileSources(from / "world.ssrc");
+    if (base.world != extra.world || base.full != extra.full || base.light != extra.light ||
+        base.plugins != extra.plugins || base.archives != extra.archives)
+        throw std::runtime_error("The two bakes come from different worlds or load orders");
+    const auto target = world / season;
+    if (fs::exists(target)) throw std::runtime_error("This world already has that season: " + target.string());
+    const auto work = world / (season.wstring() + L".tmp");
+    fs::remove_all(work);
+    fs::create_directories(work / "meshes");
+    try
+    {
+        uintmax_t bytes = 0;
+        for (const auto *name : {"world.swld", "world.sman", "world.ssrc", "world.smtl", "world.spar", "world.semi",
+                                 "world.sani", "world.sfx", "world.slit", "world.land", "land.satl", "terrain.sthf",
+                                 "world.svt", "world.svm", "terrain-diffuse.satl", "terrain-normal.satl",
+                                 "mountains.sthf", "grass.sgrs", "grass.slod", "city-buildings.txt", "build.json"})
+        {
+            if (!fs::exists(from / name)) continue;
+            fs::copy_file(from / name, work / name);
+            bytes += fs::file_size(work / name);
+        }
+        for (const auto *name : {"diffuse.satl", "normal.satl"})
+        {
+            if (!fs::exists(from / name)) continue;
+            const auto atlas = SnanTextureAtlas::Load(from / name);
+            const auto own = atlas.SaveShared(work / name);
+            bytes += fs::file_size(work / name);
+            std::cout << name << ": " << own << " of " << atlas.paths.size() << " slices are new\n";
+        }
+        size_t added = 0;
+        for (const auto &e : fs::directory_iterator(from / "meshes"))
+        {
+            if (e.path().extension() != ".snan") continue;
+            if (sameBinaryFile(e.path(), world / "meshes" / e.path().filename())) continue;
+            fs::copy_file(e.path(), work / "meshes" / e.path().filename());
+            bytes += e.file_size();
+            ++added;
+        }
+        (void)LoadProfileSources(work / "world.ssrc");
+        fs::rename(work, target);
+        std::cout << season.string() << ": " << added << " new meshes, " << bytes / 1000000 << " MB added\n";
+    }
+    catch (...)
+    {
+        std::error_code ec;
+        fs::remove_all(work, ec);
+        throw;
+    }
+    return 0;
+}
+catch (const std::exception &e)
+{
+    std::cerr << e.what() << '\n';
+    return 1;
+}
 } // namespace
 int wmain(int argc, wchar_t **argv)
 try
 {
     const WholeLines lines[]{{std::cout, 0}, {std::cerr, 1}, {std::clog, 2}};
+    if (argc >= 2 && std::wstring_view(argv[1]) == L"--grass-lod")
+        return runGrassLod(argc - 1, argv + 1);
+    if (argc >= 2 && std::wstring_view(argv[1]) == L"--add-season")
+        return runAddSeason(argc - 1, argv + 1);
     Settings settings;
     auto &[swld, data, extra, out, grassDir, checkProfile, grassWorld, worldSpec, grassOpts, mo2, landSurface, staticLights,
            lightsOnly, opts, trackParents, questTree, landscapeTextures, mountainShadows, projectedSnow, fastReuse, cityBuildings,
@@ -605,7 +719,8 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
                 shared.sources = BeginProfileSources(found); // Before anything reads the plugins.
                 shared.swaps = found.swaps;
                 world::WorldScanOptions wanted{outputs};
-                wanted.landMaterials = virtualTerrain && !geometryOnly;
+                // Geometry-only cooks need the same WRLD default heights as textured ones.
+                wanted.landMaterials = virtualTerrain;
                 wanted.landscapeTextures = landscapeTextures;
                 wanted.collectTerrainStatics = mountainShadows;
                 wanted.collectStaticLights = staticLights;
@@ -724,6 +839,9 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
                                    dag.world, dag.order, dag.pages.size(), dag.clusters.size(), dag.pages.size() * 2048,
                                    fs::file_size(path), std::chrono::duration<double, std::milli>(
                                        std::chrono::steady_clock::now() - start).count());
+                if (dag.pages.size() > surface.tiles.size())
+                    log << std::format("world.svt domain: authored={} defaultCells={}\n",
+                                       surface.tiles.size(), dag.pages.size() - surface.tiles.size());
                 timer.Mark("virtual terrain");
                 if (!geometryOnly) {
                     TerrainMaterialStats stats;
@@ -1019,6 +1137,26 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
     {
         grassCandidates = FullHeightGrassTextures(grass, manifest.diffusePaths);
         grassOnly = GrassOnlyTextures(grass, manifest.diffusePaths);
+        if (MarkUncroppedComplexGrass(grass, manifest.diffusePaths) > 0)
+        {
+            if (grass.instances.empty())
+            {
+                std::string error;
+                if (!LoadSgrsFile(out / "grass.sgrs", grass, &error, true))
+                    throw std::runtime_error(error);
+                MarkUncroppedComplexGrass(grass, manifest.diffusePaths);
+            }
+            io::PendingFile file(out / "grass.sgrs");
+            std::string error;
+            if (!SaveSgrsFile(file.temporary, grass, &error)) throw std::runtime_error(error);
+            file.publish();
+            if (opts.package && grassDir.empty())
+                SaveGrassIndex(out, grassWorld, meshes, grassOpts, grass, grassStats, shared.sources.started);
+            const auto sharedCount = std::ranges::count_if(grass.meshes, [](const auto &m) {
+                return (m.flags & kSgrsMeshUncroppedComplex) != 0u;
+            });
+            log << "grass.sgrs: " << sharedCount << " shared complex grass mesh(es) flagged for uncropped atlas UV\n";
+        }
         // SGRS shaders always test this value, independently of stacked-DDS cropping.
         for (const auto &m : grass.meshes) diffuseTests.emplace_back(m.diffusePath, m.alphaThreshold);
         if (!keepGrass) grass = {};

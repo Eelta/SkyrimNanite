@@ -22,7 +22,10 @@ int Edge(int2 ab, int2 ap)
 
 float3 ProjectSample(NaniteInstance inst, uint vertex)
 {
-    const float4 clip = ObjectClip(TransformPoint(inst, Vertices[vertex].pos));
+    float3 wp = TransformPoint(inst, Vertices[vertex].pos);
+    if ((inst.flags & INSTANCE_FLAG_TREE_SWAY) != 0u && TreeWind.z > 0.0f)
+        wp = ApplyTreeSway(inst, wp, 0.0f, false);
+    const float4 clip = ObjectClip(wp);
     // Match the rasterizer's multiply by 1/w. A direct divide can
     // shift a constant-depth plane by one D32 value on WARP.
     const float3 ndc = clip.xyz * rcp(clip.w);
