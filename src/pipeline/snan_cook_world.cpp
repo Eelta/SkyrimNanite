@@ -1321,11 +1321,13 @@ int cook(Settings settings, Shared &shared, std::ostream &log, std::ostream &err
                     if (!source.empty() && !source.starts_with("textures\\")) source.insert(0, "textures\\");
                     if (!source.empty() && meshes.ReadFile(source, dds)) snowColor = ReadDiffuseTail(dds);
                 }
-                if (!snowColor && projectedSnow && world.plainSnowProjector &&
+                if (!snowColor && projectedSnow && world.snowProjectorTint &&
                     meshes.ReadFile(snan::world::projectedDiffusePath, dds))
                 {
                     source = snan::world::projectedDiffusePath;
-                    snowColor = ReadOpaqueDiffuseTail(dds);
+                    // Skyrim's projected snow shader samples projecteddiffuse.dds .xyz only;
+                    // parallax snow mods store height/mask data in alpha (not opacity).
+                    snowColor = ScaleDiffuseTail(ReadDiffuseTail(dds), *world.snowProjectorTint);
                 }
                 log << "Projected snow: " << (snowColor ? source : "legacy approximation");
                 if (snowColor)

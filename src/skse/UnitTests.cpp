@@ -254,6 +254,331 @@ TEST_CASE("Open Shaders keeps its runtime switch for linear lighting and compile
     CHECK(community);
 }
 
+TEST_CASE("Community Shaders 1.0.0 headers compile cleanly without MipBias or newer Color helpers", "[community-lighting]") {
+    namespace fs = std::filesystem;
+    struct Folder {
+        fs::path path = fs::current_path() / ("cs-100-" + std::to_string(GetCurrentProcessId()));
+        ~Folder() { std::error_code ec; fs::remove_all(path, ec); }
+    } folder;
+    const auto host = folder.path / "Shaders", common = host / "Common", plugin = folder.path / "SKSE/SkyrimNanite";
+    const auto settings = folder.path / "SKSE/CommunityShaders/SettingsUser.json";
+    const auto shaders = fs::path(PROJECT_ROOT) / "src/viewer/Shaders";
+    fs::create_directories(common);
+    fs::create_directories(host / "TerrainShadows");
+    fs::create_directories(host / "CloudShadows");
+    fs::create_directories(host / "Features");
+    fs::create_directories(plugin / "Shaders");
+    fs::create_directories(settings.parent_path());
+    fs::copy_file(shaders / "NativeSurface.hlsli", plugin / "Shaders/NativeSurface.hlsli");
+
+    // Faithful CS v1.0.0 header contract: no ColorManagement.hlsli, no Color::Diffuse/Ambient/RGBToYCoCg,
+    // no SharedData::GetAmbient or MipBias, no ShadowSampling::GetDirectionalLighting, 4-arg GetWorldShadow
+    // calling TerrainShadows/CloudShadows WITHOUT including them (and unguarded feature headers!),
+    // plus CameraView[1] eye-array FrameBuffer.
+    std::ofstream(common / "Permutation.hlsli") << '\n';
+    std::ofstream(common / "FrameBuffer.hlsli") << R"(
+#ifndef __FRAMEBUFFER_DEPENDENCY_HLSL__
+#define __FRAMEBUFFER_DEPENDENCY_HLSL__
+namespace FrameBuffer {
+    cbuffer PerFrame : register(b12) {
+        row_major float4x4 CameraView[1];
+        float4 CameraPosAdjust[1];
+        float4 CameraPreviousPosAdjust[1];
+    };
+}
+#endif
+)";
+    std::ofstream(common / "SharedData.hlsli") << R"(
+#ifndef __SHARED_DATA_DEPENDENCY_HLSL__
+#define __SHARED_DATA_DEPENDENCY_HLSL__
+#include "Common/FrameBuffer.hlsli"
+namespace SharedData {
+    cbuffer SharedData : register(b5) {
+        float4 WaterData[25];
+        row_major float3x4 DirectionalAmbient;
+        float4 DirLightDirection;
+        float4 DirLightColor;
+        float4 CameraData;
+        float4 BufferDim;
+        float Timer;
+        uint FrameCount;
+        uint FrameCountAlwaysActive;
+        bool InInterior;
+        bool InMapMenu;
+    };
+    struct GrassLightingSettings {
+        float Glossiness;
+        float SpecularStrength;
+        float SubsurfaceScatteringAmount;
+        bool OverrideComplexGrassSettings;
+        float BasicGrassBrightness;
+        float3 pad0;
+    };
+    struct TerraOccSettings {
+        bool EnableTerrainShadow;
+        float3 Scale;
+        float2 ZRange;
+        float2 Offset;
+    };
+    cbuffer FeatureData : register(b6) {
+        GrassLightingSettings grassLightingSettings;
+        TerraOccSettings terraOccSettings;
+    };
+}
+#endif
+)";
+    std::ofstream(common / "Color.hlsli") << R"(
+namespace Color {
+    float RGBToLuminance(float3 color) { return dot(color, float3(0.2125, 0.7154, 0.0721)); }
+    float3 GammaToLinear(float3 color) { return pow(abs(color), 2.2); }
+    float3 LinearToGamma(float3 color) { return pow(abs(color), 1.0 / 2.2); }
+}
+)";
+    // Intentionally NO include guards, matching real CS v1.0.0 feature headers.
+    std::ofstream(host / "TerrainShadows/TerrainShadows.hlsli") << R"(
+namespace TerrainShadows {
+    Texture2D<float2> ShadowHeightTexture : register(t60);
+    float GetTerrainShadow(const float3 worldPos, SamplerState samp) {
+        return SharedData::terraOccSettings.EnableTerrainShadow ? saturate(ShadowHeightTexture.SampleLevel(samp, worldPos.xy * 0.0, 0).x) : 1.0;
+    }
+}
+)";
+    std::ofstream(host / "CloudShadows/CloudShadows.hlsli") << R"(
+namespace CloudShadows {
+    TextureCube<float4> CloudShadowsTexture : register(t25);
+    float GetCloudShadowMult(float3 worldPosition, SamplerState samp) {
+        return 1.0 - saturate(CloudShadowsTexture.SampleLevel(samp, worldPosition, 0).w);
+    }
+}
+)";
+    std::ofstream(common / "ShadowSampling.hlsli") << R"(
+#include "Common/SharedData.hlsli"
+namespace ShadowSampling {
+    float GetWorldShadow(float3 positionWS, float depth, float3 offset, uint eyeIndex) {
+        float worldShadow = 1.0 + depth * 0.0;
+#if defined(TERRAIN_SHADOWS)
+        worldShadow = TerrainShadows::GetTerrainShadow(positionWS + offset + FrameBuffer::CameraPosAdjust[eyeIndex].xyz, LinearSampler);
+        if (worldShadow == 0.0) return 0.0;
+#endif
+#if defined(CLOUD_SHADOWS)
+        worldShadow *= CloudShadows::GetCloudShadowMult(positionWS + offset, LinearSampler);
+#endif
+        return worldShadow;
+    }
+}
+)";
+    std::ofstream(common / "MotionBlur.hlsli") << R"(
+namespace MotionBlur {
+    float2 GetSSMotionVector(float4 a_wsPosition, float4 a_previousWSPosition, uint a_eyeIndex = 0) {
+        return (a_wsPosition.xy - a_previousWSPosition.xy) * 0.0 + float(a_eyeIndex) * 0.0;
+    }
+}
+)";
+    std::ofstream(common / "GBuffer.hlsli") << R"(
+namespace GBuffer {
+    half2 EncodeNormal(half3 n) { return n.xy; }
+}
+)";
+    std::ofstream(host / "AmbientCompositeCS.hlsl") << "// CS 1.0.0 SSGI ambient composite\n";
+    std::ofstream(host / "Features/ScreenSpaceGI.ini") << "[Info]\nVersion = 1-0-0\n";
+
+    constexpr auto contract = R"(
+#if !defined(SNAN_LEGACY_CS_DIFFUSE) || !defined(SNAN_LEGACY_CS_NORM) || !defined(SNAN_LEGACY_CS_AMBIENT_COLOR) || !defined(SNAN_NO_YCOCG) || !defined(SNAN_LEGACY_CS_AMBIENT) || !defined(SNAN_LEGACY_CS_DIR_LIGHT) || !defined(SNAN_WORLD_SHADOW_4ARG) || !defined(SNAN_EYE_ARRAY) || !defined(TERRAIN_SHADOWS) || !defined(CLOUD_SHADOWS) || !defined(SNAN_INCLUDE_TERRAIN_SHADOWS) || !defined(SNAN_INCLUDE_CLOUD_SHADOWS) || !defined(SNAN_LEGACY_SSGI)
+#error Expected Community Shaders 1.0.0 compatibility macros (with TerrainShadows, CloudShadows, and legacy SSGI)
+#endif
+#if defined(SNAN_DYNAMIC_LL) || defined(SNAN_COLOR_MANAGEMENT) || defined(ENABLE_LL)
+#error Unexpected modern color pipeline macros on CS 1.0.0
+#endif)";
+    std::ofstream(plugin / "Shaders/CommunityLighting.hlsl")
+        << contract << '\n' << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
+
+    std::string error, warnings;
+    UINT mipBiasRow = 36;
+    const auto compiled = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    INFO(error);
+    REQUIRE(compiled.has_value());
+    CHECK(error.empty());
+    CHECK(warnings.empty());
+    CHECK(mipBiasRow == UINT_MAX);
+
+    // Disabling ScreenSpaceGI at boot must turn off SNAN_LEGACY_SSGI.
+    std::ofstream(settings) << R"({"Disable at Boot":{"ScreenSpaceGI":true}})";
+    std::ofstream(plugin / "Shaders/CommunityLighting.hlsl")
+        << "#ifdef SNAN_LEGACY_SSGI\n#error Expected legacy SSGI disabled at boot\n#endif\n"
+        << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
+    error.clear();
+    warnings.clear();
+    const auto noSsgi = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    INFO(error);
+    REQUIRE(noSsgi.has_value());
+    CHECK(warnings.empty());
+
+    // CS 1.2.0–1.4.7: Color::Diffuse exists without VanillaNormalization.
+    std::ofstream(common / "Color.hlsli") << R"(
+namespace Color {
+    float3 Diffuse(float3 v) { return v; }
+    float3 Saturation(float3 color, float saturation) { return color * saturation; }
+    float RGBToLuminance(float3 color) { return dot(color, float3(0.2125, 0.7154, 0.0721)); }
+}
+)";
+    std::ofstream(plugin / "Shaders/CommunityLighting.hlsl")
+        << "#if defined(SNAN_LEGACY_CS_DIFFUSE) || !defined(SNAN_LEGACY_CS_NORM)\n#error Expected CS 1.2 diffuse + legacy norm\n#endif\n"
+        << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
+    error.clear();
+    warnings.clear();
+    const auto cs12 = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    INFO(error);
+    REQUIRE(cs12.has_value());
+    CHECK(warnings.empty());
+
+    // CS 1.3.0–1.4.11: legacy IBL uses EnableDiffuseIBL + 1-arg GetDiffuseIBL (v1.3) or GetIBLColor (v1.4).
+    fs::create_directories(host / "IBL");
+    std::ofstream(common / "SharedData.hlsli") << R"(
+#ifndef __SHARED_DATA_DEPENDENCY_HLSL__
+#define __SHARED_DATA_DEPENDENCY_HLSL__
+#include "Common/FrameBuffer.hlsli"
+namespace SharedData {
+    cbuffer SharedData : register(b5) {
+        row_major float3x4 DirectionalAmbient;
+        float4 DirLightDirection;
+        float4 DirLightColor;
+        float3 padMip;
+        float MipBias;
+    };
+    struct GrassLightingSettings { bool OverrideComplexGrassSettings; float BasicGrassBrightness; float2 pad0; };
+    struct TerraOccSettings { bool EnableTerrainShadow; float3 Scale; float2 ZRange; float2 Offset; };
+    struct IBLSettings { uint EnableDiffuseIBL; float DiffuseIBLScale; float DALCAmount; float IBLSaturation; };
+    cbuffer FeatureData : register(b6) {
+        GrassLightingSettings grassLightingSettings;
+        TerraOccSettings terraOccSettings;
+        IBLSettings iblSettings;
+    };
+}
+#endif
+)";
+    std::ofstream(host / "IBL/IBL.hlsli") << R"(
+#ifndef __IBL_HLSLI__
+#define __IBL_HLSLI__
+namespace ImageBasedLighting {
+    float3 GetDiffuseIBL(float3 rayDir) { return abs(rayDir) * 0.25; }
+}
+#endif
+)";
+    std::ofstream(plugin / "Shaders/CommunityLighting.hlsl")
+        << "#if !defined(IBL) || !defined(SNAN_LEGACY_IBL) || SNAN_LEGACY_IBL != 1\n#error Expected CS 1.3 legacy IBL level 1\n#endif\n"
+        << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
+    error.clear();
+    warnings.clear();
+    mipBiasRow = 36;
+    const auto cs13Ibl = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    INFO(error);
+    REQUIRE(cs13Ibl.has_value());
+    CHECK(warnings.empty());
+    CHECK(mipBiasRow == 5);
+
+    std::ofstream(host / "IBL/IBL.hlsli") << R"(
+#ifndef __IBL_HLSLI__
+#define __IBL_HLSLI__
+namespace ImageBasedLighting {
+    float3 GetDiffuseIBL(float3 rayDir) { return abs(rayDir) * 0.25; }
+    float3 GetIBLColor(float3 rayDir) { return abs(rayDir) * 0.5; }
+}
+#endif
+)";
+    // CS 1.4.0–1.4.6 (level 2): must call Color::LinearToGamma (fails if LinearToGamma is absent).
+    std::ofstream(plugin / "Shaders/CommunityLighting.hlsl")
+        << "#if !defined(IBL) || !defined(SNAN_LEGACY_IBL) || SNAN_LEGACY_IBL != 2\n#error Expected CS 1.4.0-1.4.6 legacy IBL level 2\n#endif\n"
+        << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
+    error.clear();
+    warnings.clear();
+    CHECK_FALSE(snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings).has_value());
+    CHECK(error.contains("LinearToGamma"));
+
+    std::ofstream(common / "Color.hlsli") << R"(
+namespace Color {
+    float3 Diffuse(float3 v) { return v; }
+    float3 Saturation(float3 color, float saturation) { return color * saturation; }
+    float3 LinearToGamma(float3 color) { return pow(abs(color), 1.0 / 1.8); }
+    float RGBToLuminance(float3 color) { return dot(color, float3(0.2125, 0.7154, 0.0721)); }
+}
+)";
+    error.clear();
+    warnings.clear();
+    const auto cs140Ibl = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    INFO(error);
+    REQUIRE(cs140Ibl.has_value());
+    CHECK(warnings.empty());
+
+    // CS 1.4.7–1.4.11 (level 3): must call Color::IrradianceToGamma (LinearToGamma intentionally absent).
+    std::ofstream(common / "Color.hlsli") << R"(
+namespace Color {
+    float3 Diffuse(float3 v) { return v; }
+    float3 Saturation(float3 color, float saturation) { return color * saturation; }
+    float3 IrradianceToGamma(float3 color) { return pow(abs(color), 1.0 / 1.6); }
+    float RGBToLuminance(float3 color) { return dot(color, float3(0.2125, 0.7154, 0.0721)); }
+}
+)";
+    std::ofstream(plugin / "Shaders/CommunityLighting.hlsl")
+        << "#if !defined(IBL) || !defined(SNAN_LEGACY_IBL) || SNAN_LEGACY_IBL != 3\n#error Expected CS 1.4.7-1.4.11 legacy IBL level 3\n#endif\n"
+        << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
+    error.clear();
+    warnings.clear();
+    const auto cs147Ibl = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    INFO(error);
+    REQUIRE(cs147Ibl.has_value());
+    CHECK(warnings.empty());
+    fs::remove_all(host / "IBL");
+
+    // CS 2.x / Bottled: Color::Ambient lives only in Common/ColorManagement.hlsli (not Color.hlsli or SharedData.hlsli).
+    std::ofstream(common / "Color.hlsli") << "namespace Color { float3 Albedo(float3 v) { return v; } float3 RGBToYCoCg(float3 v) { return v; } static const float BRDFScale = 1.0; }\n";
+    std::ofstream(common / "ColorManagement.hlsli") << R"(
+#include "Common/Color.hlsli"
+namespace Color { float3 Ambient(float3 v) { return v; } }
+namespace ColorManagement { float3 DiffuseToWorking(float3 v) { return v; } float3 SRGBToWorking(float3 v) { return v; } }
+)";
+    std::ofstream(plugin / "Shaders/CommunityLighting.hlsl")
+        << "#ifdef SNAN_LEGACY_CS_AMBIENT_COLOR\n#error Expected Color::Ambient detected in ColorManagement.hlsli\n#endif\n"
+        << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
+    error.clear();
+    warnings.clear();
+    const auto bottled = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    INFO(error);
+    REQUIRE(bottled.has_value());
+    CHECK(warnings.empty());
+
+    // An unrelated b5 layout with neither MipBias nor DirectionalAmbient must still be rejected.
+    fs::remove(common / "ColorManagement.hlsli");
+    std::ofstream(common / "Color.hlsli") << "namespace Color { float RGBToLuminance(float3 c) { return c.x; } }\n";
+    std::ofstream(common / "SharedData.hlsli") << R"(
+#ifndef __SHARED_DATA_DEPENDENCY_HLSL__
+#define __SHARED_DATA_DEPENDENCY_HLSL__
+#include "Common/FrameBuffer.hlsli"
+namespace SharedData {
+    cbuffer SharedData : register(b5) {
+        float4 DirLightDirection;
+        float4 DirLightColor;
+    };
+    struct GrassLightingSettings { bool OverrideComplexGrassSettings; float BasicGrassBrightness; float2 pad0; };
+    struct TerraOccSettings { bool EnableTerrainShadow; float3 Scale; float2 ZRange; float2 Offset; };
+    cbuffer FeatureData : register(b6) { GrassLightingSettings grassLightingSettings; TerraOccSettings terraOccSettings; };
+    float3 GetAmbient(float3 n) { return float3(0.5, 0.5, 0.5) + DirLightColor.xyz * 0.0; }
+}
+#endif
+)";
+    {
+        std::ofstream out(plugin / "Shaders/CommunityLighting.hlsl");
+        std::ifstream in(shaders / "CommunityLighting.hlsl");
+        out << in.rdbuf();
+    }
+    error.clear();
+    warnings.clear();
+    mipBiasRow = 36;
+    const auto rejected = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    INFO(error);
+    CHECK_FALSE(rejected.has_value());
+    CHECK(error.contains("unrecognized SharedData layout for grass"));
+}
+
 TEST_CASE("Session support block contains the selected renderer and excludes profile paths", "[stability]") {
     diagnostics::Session session;
     session.runtime = "1.6.1170.0 (AE)";

@@ -1614,9 +1614,9 @@ namespace snan::viewer
             DirectX::XMFLOAT4X4 viewProjRel{};
             UINT mipBiasRow = 36; // Developer shaders require c36.w.
             bool resolved{}, grass{}, overlays{}, combined{}, terrainPages{}, snowCoverCompiled{}, snowCoverActive{};
-            ComPtr<ID3D11Texture2D> sceneDepth, hostCopy; // the textures the views below belong to
+            ComPtr<ID3D11Texture2D> sceneDepth, hostCopy, hostCopy16; // the textures the views below belong to
             ComPtr<ID3D11ShaderResourceView> sceneDepthSrv;
-            ComPtr<ID3D11UnorderedAccessView> hostCopyUav;
+            ComPtr<ID3D11UnorderedAccessView> hostCopyUav, hostCopy16Uav;
         } m_native;
         ComPtr<ID3D11ComputeShader> m_csNativeDepth[2]; // [reversedSceneDepth]
         // [gbuffer][alphaTest]

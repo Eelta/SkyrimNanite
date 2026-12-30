@@ -9886,3 +9886,457 @@ TEST_CASE("NativeDepthCS preserves closer host depth while merging distant Nanit
     }
     CHECK(r.DrainDebugMessages().empty());
 }
+
+// Upstream Standard-Z Community Shaders with Terrain Blending binds its R16_UNORM blendedDepthTexture16 to PS t17
+// while installing its R32_FLOAT blendedDepthTexture on kPOST_ZPREPASS_COPY/kMAIN (read by ISSAOCompositeFog and
+// deferred passes). Verify UpdateHostDepthCopy merges distant Nanite depth into BOTH textures while preserving
+// closer foreground terrain depth, and keeps far-horizon peaks below 1.0 (65535) sky in the 16-bit copy.
+TEST_CASE("NativeDepthCS updates both R32 and R16 CS TerrainBlending depth copies on standard-Z",
+          "[stage1][gpu][native-lighting][terrain-blending]")
+{
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    test::MakeDevice(device, context);
+    auto* dev = device.Get();
+    auto* ctx = context.Get();
+    constexpr UINT w = 128, h = 128;
+
+    RendererConfig cfg;
+    cfg.width = w;
+    cfg.height = h;
+    cfg.enableTimestamps = false;
+    D3D11NaniteRenderer r;
+    std::string error;
+    REQUIRE(r.InitializeExternal(dev, ctx, cfg, StandaloneShaders(SNAN_SHADER_DIR), &error));
+
+    const auto makeWallScene = [](float dist, float halfSize) {
+        Scene sc;
+        SnanAsset wall{};
+        auto& mat = wall.materials.emplace_back();
+        mat.flags = kMaterialFlagDoubleSided;
+        mat.baseColor[0] = 0.6f; mat.baseColor[1] = 0.6f; mat.baseColor[2] = 0.6f; mat.baseColor[3] = 1.f;
+        const auto addV = [&](float x, float z) {
+            SnanGpuVertex v{};
+            v.pos[0] = x; v.pos[1] = 0.f; v.pos[2] = z;
+            v.octNormal = EncodeOctahedralSnorm16(0.f, -1.f, 0.f);
+            v.octTangent = EncodeOctahedralSnorm16(1.f, 0.f, 0.f);
+            v.uvHalf = PackHalf2(0.5f, 0.5f);
+            v.colorRgba8 = 0xffffffffu;
+            wall.vertices.push_back(v);
+        };
+        addV(-halfSize, -halfSize); addV(halfSize, -halfSize); addV(halfSize, halfSize); addV(-halfSize, halfSize);
+        wall.packedTriangles = {0u | (1u << 8) | (2u << 16), 0u | (2u << 8) | (3u << 16)};
+
+        const float radius = halfSize * 1.5f;
+        SnanGpuGroup g{};
+        g.radius = radius;
+        g.error = FLT_MAX;
+        g.clusterCount = 1u;
+        wall.groups.push_back(g);
+
+        SnanGpuCluster c{};
+        c.radius = radius;
+        c.aabbMin[0] = -halfSize; c.aabbMin[1] = -1.f; c.aabbMin[2] = -halfSize;
+        c.aabbMax[0] =  halfSize; c.aabbMax[1] =  1.f; c.aabbMax[2] =  halfSize;
+        c.refinedGroup = -1;
+        c.packedCounts = PackClusterCounts(4u, 2u);
+        c.packedMeta = PackClusterMeta(0u, 0u, kClusterFlagDoubleSided);
+        c.packedCone = 0x7F000000u;
+        wall.clusters.push_back(c);
+
+        SnanSubmeshRecord sub{};
+        sub.groupCount = 1u;
+        sub.clusterCount = 1u;
+        sub.levelCount = 1u;
+        std::memcpy(sub.aabbMin, c.aabbMin, sizeof(c.aabbMin));
+        std::memcpy(sub.aabbMax, c.aabbMax, sizeof(c.aabbMax));
+        wall.submeshes.push_back(sub);
+        std::memcpy(wall.aabbMin, c.aabbMin, sizeof(c.aabbMin));
+        std::memcpy(wall.aabbMax, c.aabbMax, sizeof(c.aabbMax));
+        wall.boundingSphere[3] = radius;
+        sc.assets.push_back(std::move(wall));
+
+        SceneInstance inst{};
+        inst.assetIndex = 0;
+        XMStoreFloat4x4(&inst.world, XMMatrixTranslation(0.f, dist, 0.f));
+        sc.instances.push_back(inst);
+        return sc;
+    };
+
+    TempDir host("snan_cs_terrain_blending_r16_r32");
+    WriteTestHostShaders(host.path / "Common");
+    REQUIRE(r.LoadNativeLighting(std::filesystem::path(PROJECT_ROOT) / "src/viewer", host.path, &error));
+
+    const auto color = MakeColorTarget(dev, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    SimTarget surface[7];
+    NativeLightingInputs native;
+    native.targets[0] = color.rtv.Get();
+    for (int i = 0; i < 7; ++i) {
+        surface[i] = MakeColorTarget(dev, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        native.targets[i + 1] = surface[i].rtv.Get();
+    }
+    const float shared[37 * 4]{};
+    const D3D11_BUFFER_DESC cbd{sizeof(shared), D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    const D3D11_SUBRESOURCE_DATA initCb{shared, 0, 0};
+    REQUIRE(SUCCEEDED(dev->CreateBuffer(&cbd, &initCb, &native.constants[5])));
+
+    // Upstream Standard-Z CS layout: t17 is R16_UNORM (blendedDepthTexture16), while
+    // kPOST_ZPREPASS_COPY/kMAIN depthSRVs point to R32_FLOAT (blendedDepthTexture).
+    const CD3D11_TEXTURE2D_DESC hd32(DXGI_FORMAT_R32_FLOAT, w, h, 1, 1, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+    const CD3D11_TEXTURE2D_DESC hd16(DXGI_FORMAT_R16_UNORM, w, h, 1, 1, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+    SimTarget hostDepth32, hostDepth16;
+    REQUIRE(SUCCEEDED(dev->CreateTexture2D(&hd32, nullptr, &hostDepth32.tex)));
+    REQUIRE(SUCCEEDED(dev->CreateShaderResourceView(hostDepth32.tex.Get(), nullptr, &hostDepth32.srv)));
+    REQUIRE(SUCCEEDED(dev->CreateTexture2D(&hd16, nullptr, &hostDepth16.tex)));
+    REQUIRE(SUCCEEDED(dev->CreateShaderResourceView(hostDepth16.tex.Get(), nullptr, &hostDepth16.srv)));
+    native.textures[17] = hostDepth16.srv;
+    native.hostDepthPostZ = hostDepth32.srv;
+    native.hostDepthMain = hostDepth32.srv;
+
+    const auto readTexels16 = [&](ID3D11Texture2D* tex) {
+        D3D11_TEXTURE2D_DESC d{};
+        tex->GetDesc(&d);
+        d.BindFlags = 0;
+        d.Usage = D3D11_USAGE_STAGING;
+        d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ComPtr<ID3D11Texture2D> staging;
+        REQUIRE(SUCCEEDED(dev->CreateTexture2D(&d, nullptr, &staging)));
+        ctx->CopyResource(staging.Get(), tex);
+        D3D11_MAPPED_SUBRESOURCE m{};
+        REQUIRE(SUCCEEDED(ctx->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &m)));
+        std::vector<std::uint16_t> out(std::size_t(d.Width) * d.Height);
+        for (UINT y = 0; y < d.Height; ++y) {
+            std::memcpy(out.data() + std::size_t(y) * d.Width,
+                        static_cast<const std::uint8_t*>(m.pData) + y * m.RowPitch,
+                        std::size_t(d.Width) * sizeof(std::uint16_t));
+        }
+        ctx->Unmap(staging.Get(), 0);
+        return out;
+    };
+
+    const char* vsSrc =
+        "float4 main(uint id : SV_VertexID) : SV_Position {"
+        " return float4(id == 2 ? 3.0 : -1.0, id == 1 ? 3.0 : -1.0, 0.0, 1.0); }";
+    ComPtr<ID3DBlob> vsBlob;
+    REQUIRE(SUCCEEDED(D3DCompile(vsSrc, std::strlen(vsSrc), nullptr, nullptr, nullptr, "main", "vs_5_0", 0, 0, &vsBlob, nullptr)));
+    ComPtr<ID3D11VertexShader> stampVs;
+    REQUIRE(SUCCEEDED(dev->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &stampVs)));
+    D3D11_DEPTH_STENCIL_DESC alwaysDesc{};
+    alwaysDesc.DepthEnable = TRUE;
+    alwaysDesc.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+    alwaysDesc.DepthFunc = D3D11_COMPARISON_ALWAYS;
+    ComPtr<ID3D11DepthStencilState> dsAlways;
+    REQUIRE(SUCCEEDED(dev->CreateDepthStencilState(&alwaysDesc, &dsAlways)));
+
+    const auto depth = MakeDepthTarget(dev, w, h, false);
+    const auto readFloat = [](std::uint32_t bits) {
+        float f{};
+        std::memcpy(&f, &bits, sizeof(f));
+        return f;
+    };
+
+    // Case 1: Mid-distance mountain peak (y = 600) with TerrainBlending active on the left half and open sky on the right.
+    {
+        REQUIRE(UploadScene(r, makeWallScene(600.f, 400.f), &error));
+        constexpr float zOffset = 0.75f;
+        constexpr float zTrue = 0.65f;
+        constexpr std::uint16_t zTrue16 = static_cast<std::uint16_t>(zTrue * 65535.0f + 0.5f);
+
+        const float clear[4]{};
+        ctx->ClearRenderTargetView(color.rtv.Get(), clear);
+        for (auto& s : surface) ctx->ClearRenderTargetView(s.rtv.Get(), clear);
+        ctx->ClearDepthStencilView(depth.dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.f, 0);
+
+        const D3D11_VIEWPORT leftVp{0.f, 0.f, float(w / 2), float(h), zOffset, zOffset};
+        ctx->OMSetRenderTargets(0, nullptr, depth.dsv.Get());
+        ctx->OMSetDepthStencilState(dsAlways.Get(), 0);
+        ctx->RSSetViewports(1, &leftVp);
+        ctx->RSSetState(nullptr);
+        ctx->IASetInputLayout(nullptr);
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->VSSetShader(stampVs.Get(), nullptr, 0);
+        ctx->PSSetShader(nullptr, nullptr, 0);
+        ctx->Draw(3, 0);
+        ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        ctx->OMSetDepthStencilState(nullptr, 0);
+        ctx->VSSetShader(nullptr, nullptr, 0);
+
+        std::vector<float> init32(std::size_t(w) * h, 1.f);
+        std::vector<std::uint16_t> init16(std::size_t(w) * h, 65535u);
+        for (UINT y = 0; y < h; ++y) {
+            for (UINT x = 0; x < w / 2; ++x) {
+                init32[std::size_t(y) * w + x] = zTrue;
+                init16[std::size_t(y) * w + x] = zTrue16;
+            }
+        }
+        ctx->UpdateSubresource(hostDepth32.tex.Get(), 0, nullptr, init32.data(), w * static_cast<UINT>(sizeof(float)), 0);
+        ctx->UpdateSubresource(hostDepth16.tex.Get(), 0, nullptr, init16.data(), w * static_cast<UINT>(sizeof(std::uint16_t)), 0);
+
+        ExternalRenderParams p{};
+        p.mainFrameNumber = 1;
+        p.rtWidth = w;
+        p.rtHeight = h;
+        p.viewport = {0.f, 0.f, float(w), float(h), 0.f, 1.f};
+        const auto view = XMMatrixLookToRH(XMVectorZero(), XMVectorSet(0, 1, 0, 0), XMVectorSet(0, 0, 1, 0));
+        const auto proj = XMMatrixPerspectiveFovRH(.7f, 1.f, 15.f, 20000.f);
+        p.view = Store(view);
+        p.viewProj = p.viewProjUnjittered = p.prevViewProj = p.prevViewProjUnjittered = Store(view * proj);
+        p.projY = XMVectorGetY(proj.r[1]);
+        p.mainRTV = color.rtv.Get();
+        p.skyrimDSV = depth.dsv.Get();
+        p.skyrimDepthSRV = depth.srv.Get();
+        p.nativeLighting = &native;
+        p.enableHiZ = false;
+        ID3D11ShaderResourceView* boundT17 = hostDepth16.srv.Get();
+        ctx->PSSetShaderResources(17, 1, &boundT17);
+        r.InvalidateExternalHistory();
+        REQUIRE(r.RenderIntoExternalTargets(p));
+        REQUIRE(r.NativeLightingResolved());
+        ComPtr<ID3D11ShaderResourceView> afterT17;
+        ctx->PSGetShaderResources(17, 1, &afterT17);
+        CHECK(afterT17 == nullptr); // cleared before UpdateHostDepthCopy so pre-bound t17 cannot hazard u1
+
+        const auto words32 = ReadTexels32(dev, ctx, hostDepth32.tex.Get());
+        const auto words16 = readTexels16(hostDepth16.tex.Get());
+        const auto sceneWords = ReadTexels32(dev, ctx, depth.tex.Get());
+
+        std::size_t leftChecked{}, rightChecked{};
+        for (UINT y = 4; y < h - 4; ++y) {
+            for (UINT x = 4; x < w / 2 - 4; ++x) {
+                const std::size_t px = std::size_t(y) * w + x;
+                const float hz32 = readFloat(words32[px]);
+                const float hz16 = float(words16[px]) / 65535.f;
+                const float sz = float(sceneWords[px] & 0xFFFFFFu) / float(0xFFFFFFu);
+                REQUIRE(std::fabs(sz - zOffset) < 1e-4f);
+                REQUIRE(std::fabs(hz32 - zTrue) < 1e-6f);
+                REQUIRE(std::fabs(hz16 - zTrue) < 1e-4f);
+                ++leftChecked;
+            }
+            for (UINT x = w / 2 + 4; x < w - 4; ++x) {
+                const std::size_t px = std::size_t(y) * w + x;
+                const float hz32 = readFloat(words32[px]);
+                const float hz16 = float(words16[px]) / 65535.f;
+                const float sz = float(sceneWords[px] & 0xFFFFFFu) / float(0xFFFFFFu);
+                REQUIRE(sz > 0.90f);
+                REQUIRE(sz < 0.99f);
+                REQUIRE(std::fabs(hz32 - sz) < 1e-4f);
+                REQUIRE(std::fabs(hz16 - sz) < 2e-4f);
+                ++rightChecked;
+            }
+        }
+        CHECK(leftChecked > 5000u);
+        CHECK(rightChecked > 5000u);
+    }
+
+    // Case 2: Far-horizon mountain peak beyond native projFar (y = 200000 vs projFar = 100000) stays strictly
+    // inside non-sky depth in BOTH R32_FLOAT (<= 1 - kSkyDepthMargin) and R16_UNORM (<= 65534 / 65535),
+    // including the CS 1.0/1.1 layout where kMAIN is already restored to raw scene depth while kPOST holds R32.
+    {
+        REQUIRE(UploadScene(r, makeWallScene(200000.f, 150000.f), &error));
+        const float clear[4]{};
+        ctx->ClearRenderTargetView(color.rtv.Get(), clear);
+        for (auto& s : surface) ctx->ClearRenderTargetView(s.rtv.Get(), clear);
+        ctx->ClearDepthStencilView(depth.dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.f, 0);
+
+        std::vector<float> init32(std::size_t(w) * h, 1.f);
+        std::vector<std::uint16_t> init16(std::size_t(w) * h, 65535u);
+        ctx->UpdateSubresource(hostDepth32.tex.Get(), 0, nullptr, init32.data(), w * static_cast<UINT>(sizeof(float)), 0);
+        ctx->UpdateSubresource(hostDepth16.tex.Get(), 0, nullptr, init16.data(), w * static_cast<UINT>(sizeof(std::uint16_t)), 0);
+
+        auto nativeV10 = native;
+        nativeV10.hostDepthMain = depth.srv;
+
+        ExternalRenderParams p{};
+        p.mainFrameNumber = 2;
+        p.rtWidth = w;
+        p.rtHeight = h;
+        p.viewport = {0.f, 0.f, float(w), float(h), 0.f, 1.f};
+        p.zNear = 15.f;
+        p.zFar = 1000000.f;
+        const auto view = XMMatrixLookToRH(XMVectorZero(), XMVectorSet(0, 1, 0, 0), XMVectorSet(0, 0, 1, 0));
+        const auto proj = XMMatrixPerspectiveFovRH(1.0f, 1.f, 15.f, 100000.f);
+        p.view = Store(view);
+        p.viewProj = p.viewProjUnjittered = p.prevViewProj = p.prevViewProjUnjittered = Store(view * proj);
+        p.projY = XMVectorGetY(proj.r[1]);
+        p.mainRTV = color.rtv.Get();
+        p.skyrimDSV = depth.dsv.Get();
+        p.skyrimDepthSRV = depth.srv.Get();
+        p.nativeLighting = &nativeV10;
+        p.enableHiZ = false;
+        ID3D11ShaderResourceView* boundT17 = hostDepth16.srv.Get();
+        ctx->PSSetShaderResources(17, 1, &boundT17);
+        r.InvalidateExternalHistory();
+        REQUIRE(r.RenderIntoExternalTargets(p));
+        REQUIRE(r.NativeLightingResolved());
+        ID3D11ShaderResourceView* nullSrv{};
+        ctx->PSSetShaderResources(17, 1, &nullSrv);
+
+        const auto words32 = ReadTexels32(dev, ctx, hostDepth32.tex.Get());
+        const auto words16 = readTexels16(hostDepth16.tex.Get());
+        std::size_t covered{};
+        for (UINT y = 8; y < h - 8; ++y) {
+            for (UINT x = 8; x < w - 8; ++x) {
+                const std::size_t px = std::size_t(y) * w + x;
+                const float hz32 = readFloat(words32[px]);
+                REQUIRE(hz32 > 0.99f);
+                REQUIRE(hz32 <= 1.f - kSkyDepthMargin + 1e-6f);
+                REQUIRE(words16[px] >= 65533u);
+                REQUIRE(words16[px] <= 65534u);
+                ++covered;
+            }
+        }
+        CHECK(covered > 10000u);
+    }
+    CHECK(r.DrainDebugMessages().empty());
+}
+
+TEST_CASE("Distant horizon beyond zFar clamps inside CS sky-depth margin in both standard and reverse depth",
+          "[stage1][gpu][native-lighting][sky-margin]")
+{
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    test::MakeDevice(device, context);
+    auto* dev = device.Get();
+    auto* ctx = context.Get();
+    constexpr UINT w = 64, h = 64;
+
+    RendererConfig cfg;
+    cfg.width = w;
+    cfg.height = h;
+    cfg.enableTimestamps = false;
+    D3D11NaniteRenderer r;
+    std::string error;
+    REQUIRE(r.InitializeExternal(dev, ctx, cfg, StandaloneShaders(SNAN_SHADER_DIR), &error));
+
+    // Place a huge opaque mountain wall at y = 200,000 (2x beyond Skyrim's p.zFar = 100,000).
+    Scene sc;
+    {
+        SnanAsset wall{};
+        auto& mat = wall.materials.emplace_back();
+        mat.flags = kMaterialFlagDoubleSided;
+        mat.baseColor[0] = 0.6f; mat.baseColor[1] = 0.65f; mat.baseColor[2] = 0.7f; mat.baseColor[3] = 1.f;
+        const auto addV = [&](float x, float z) {
+            SnanGpuVertex v{};
+            v.pos[0] = x; v.pos[1] = 0.f; v.pos[2] = z;
+            v.octNormal = EncodeOctahedralSnorm16(0.f, -1.f, 0.f);
+            v.octTangent = EncodeOctahedralSnorm16(1.f, 0.f, 0.f);
+            v.uvHalf = PackHalf2(0.5f, 0.5f);
+            v.colorRgba8 = 0xffffffffu;
+            wall.vertices.push_back(v);
+        };
+        addV(-180000.f, -180000.f); addV(180000.f, -180000.f); addV(180000.f, 180000.f); addV(-180000.f, 180000.f);
+        wall.packedTriangles = {0u | (1u << 8) | (2u << 16), 0u | (2u << 8) | (3u << 16)};
+
+        SnanGpuGroup g{};
+        g.radius = 260000.f;
+        g.error = FLT_MAX;
+        g.clusterCount = 1u;
+        wall.groups.push_back(g);
+
+        SnanGpuCluster c{};
+        c.radius = 260000.f;
+        c.aabbMin[0] = -180000.f; c.aabbMin[1] = -1.f; c.aabbMin[2] = -180000.f;
+        c.aabbMax[0] =  180000.f; c.aabbMax[1] =  1.f; c.aabbMax[2] =  180000.f;
+        c.refinedGroup = -1;
+        c.packedCounts = PackClusterCounts(4u, 2u);
+        c.packedMeta = PackClusterMeta(0u, 0u, kClusterFlagDoubleSided);
+        c.packedCone = 0x7F000000u;
+        wall.clusters.push_back(c);
+
+        SnanSubmeshRecord sub{};
+        sub.groupCount = 1u;
+        sub.clusterCount = 1u;
+        sub.levelCount = 1u;
+        std::memcpy(sub.aabbMin, c.aabbMin, sizeof(c.aabbMin));
+        std::memcpy(sub.aabbMax, c.aabbMax, sizeof(c.aabbMax));
+        wall.submeshes.push_back(sub);
+        std::memcpy(wall.aabbMin, c.aabbMin, sizeof(c.aabbMin));
+        std::memcpy(wall.aabbMax, c.aabbMax, sizeof(c.aabbMax));
+        wall.boundingSphere[3] = 260000.f;
+        sc.assets.push_back(std::move(wall));
+
+        SceneInstance inst{};
+        inst.assetIndex = 0;
+        XMStoreFloat4x4(&inst.world, XMMatrixTranslation(0.f, 200000.f, 0.f));
+        sc.instances.push_back(inst);
+    }
+    REQUIRE(UploadScene(r, sc, &error));
+
+    TempDir host("snan_sky_margin");
+    WriteTestHostShaders(host.path / "Common");
+    REQUIRE(r.LoadNativeLighting(std::filesystem::path(PROJECT_ROOT) / "src/viewer", host.path, &error));
+
+    const float shared[37 * 4]{};
+    const D3D11_BUFFER_DESC sharedDesc{sizeof(shared), D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    const D3D11_SUBRESOURCE_DATA sharedInit{shared, 0, 0};
+    NativeLightingInputs native;
+    std::array<SimTarget, 8> gbuf;
+    for (std::size_t i = 0; i < gbuf.size(); ++i) {
+        gbuf[i] = MakeColorTarget(dev, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        native.targets[i] = gbuf[i].rtv.Get();
+    }
+    REQUIRE(SUCCEEDED(dev->CreateBuffer(&sharedDesc, &sharedInit, &native.constants[5])));
+
+    const auto color = MakeColorTarget(dev, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    constexpr float kCsSkyThreshold = 64.f / 16777216.f; // ExtendedHorizon::EmptyDepthThreshold (> 3e-6 SunRaysPS > 1e-6 CS fog)
+    std::uint64_t frame = 1;
+    for (bool reversed : {false, true}) {
+        for (bool useNative : {false, true}) {
+            CAPTURE(reversed, useNative);
+            const auto depth = MakeDepthTarget(dev, w, h, reversed);
+            const float clear[4]{};
+            ctx->ClearRenderTargetView(color.rtv.Get(), clear);
+            for (const auto& t : gbuf) ctx->ClearRenderTargetView(t.rtv.Get(), clear);
+            ctx->ClearDepthStencilView(depth.dsv.Get(), D3D11_CLEAR_DEPTH, reversed ? 0.f : 1.f, 0);
+
+            ExternalRenderParams p{};
+            p.mainFrameNumber = ++frame;
+            p.rtWidth = w;
+            p.rtHeight = h;
+            p.viewport = {0.f, 0.f, float(w), float(h), 0.f, 1.f};
+            constexpr float projFar = 100000.f;
+            p.zNear = 15.f;
+            p.zFar = 1000000.f; // Private Nanite far plane extends past Skyrim's projFar (100k vs 200k wall).
+            const auto view = XMMatrixLookToRH(XMVectorZero(), XMVectorSet(0, 1, 0, 0), XMVectorSet(0, 0, 1, 0));
+            const auto proj = XMMatrixPerspectiveFovRH(1.0f, 1.f, reversed ? projFar : p.zNear, reversed ? p.zNear : projFar);
+            p.view = Store(view);
+            p.viewProj = p.viewProjUnjittered = p.prevViewProj = p.prevViewProjUnjittered = Store(view * proj);
+            p.projY = XMVectorGetY(proj.r[1]);
+            p.mainRTV = useNative ? gbuf[0].rtv.Get() : color.rtv.Get();
+            p.skyrimDSV = depth.dsv.Get();
+            p.skyrimDepthSRV = depth.srv.Get();
+            p.nativeLighting = useNative ? &native : nullptr;
+            p.enableHiZ = false;
+            p.enableGrass = false;
+            REQUIRE(p.ReversedSceneDepth() == reversed);
+            r.InvalidateExternalHistory();
+            REQUIRE(r.RenderIntoExternalTargets(p));
+            REQUIRE(r.NativeLightingResolved() == useNative);
+
+            const auto words = ReadTexels32(dev, ctx, depth.tex.Get());
+            const auto readFloat = [](std::uint32_t bits) {
+                float f{};
+                std::memcpy(&f, &bits, sizeof(f));
+                return f;
+            };
+            std::size_t covered = 0;
+            for (UINT y = 8; y < h - 8; ++y) {
+                for (UINT x = 8; x < w - 8; ++x) {
+                    const std::size_t px = std::size_t(y) * w + x;
+                    const float sz = reversed ? readFloat(words[px * 2u])
+                                              : float(words[px] & 0xFFFFFFu) / float(0xFFFFFFu);
+                    if (reversed) {
+                        REQUIRE(sz > kCsSkyThreshold);
+                        REQUIRE(sz < 1e-4f);
+                    } else {
+                        REQUIRE(sz < 1.0f - kCsSkyThreshold);
+                        REQUIRE(sz > 0.9999f);
+                    }
+                    ++covered;
+                }
+            }
+            CHECK(covered > 2000u);
+        }
+    }
+    CHECK(r.DrainDebugMessages().empty());
+}

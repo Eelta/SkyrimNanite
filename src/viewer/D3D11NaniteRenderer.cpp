@@ -4772,9 +4772,8 @@ namespace snan::viewer
         c.viewportSize[1] = p.viewport.Height;
         c.sourceScale[0] = float(m_viewW) / p.viewport.Width;
         c.sourceScale[1] = float(m_viewH) / p.viewport.Height;
-        constexpr float margin = 1.f / 4194304.f;
-        c.minDepth = p.ReversedSceneDepth() ? margin : 0.f;
-        c.maxDepth = p.ReversedSceneDepth() ? 1.f : 1.f - margin;
+        c.minDepth = p.ReversedSceneDepth() ? kSkyDepthMargin : 0.f;
+        c.maxDepth = p.ReversedSceneDepth() ? 1.f : 1.f - kSkyDepthMargin;
         c.screenShade = {p.debugSplit, p.debugSplitFeatherPx, 0.f, 0.f};
         image.frame = p.mainFrameNumber;
         image.scene = p.skyrimDepthSRV;
@@ -5112,9 +5111,8 @@ namespace snan::viewer
                                 p.distantRenderScale >= 0.5f && p.distantRenderScale < 1.0f;
         c.sourceScale[0] = scaledView ? static_cast<float>(m_viewW) / p.viewport.Width : 1.0f;
         c.sourceScale[1] = scaledView ? static_cast<float>(m_viewH) / p.viewport.Height : 1.0f;
-        constexpr float skyMargin = 1.f / 4194304.f; // four D24 codes; zero also denotes no owner
-        c.maxDepth = reversed ? 1.f : 1.f - skyMargin;
-        c.minDepth = reversed ? skyMargin : 0.f;
+        c.maxDepth = reversed ? 1.f : 1.f - kSkyDepthMargin;
+        c.minDepth = reversed ? kSkyDepthMargin : 0.f;
         double sceneA{}, sceneB{}, privateA{}, privateB{};
         const bool shade = (p.screenShadow > 0.f || p.screenOcclusion > 0.f) && !p.isWaterReflection && !m_native.overlays &&
                            m_psScreenShade && m_bsMultiply && c.sourceScale[0] == 1.f && c.sourceScale[1] == 1.f &&

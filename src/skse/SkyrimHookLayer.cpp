@@ -4069,6 +4069,10 @@ bool CaptureNativeLighting(viewer::NativeLightingInputs& in, Renderer& renderer,
         if (!in.targets[i]) return false;
     }
     in.Capture(*runtime.context.Get());
+    using DS = RE::RENDER_TARGETS_DEPTHSTENCIL;
+    const auto& dss = renderer.GetDepthStencilData().depthStencils;
+    in.hostDepthPostZ = reinterpret_cast<ID3D11ShaderResourceView*>(dss[DS::kPOST_ZPREPASS_COPY].depthSRV);
+    in.hostDepthMain = reinterpret_cast<ID3D11ShaderResourceView*>(dss[DS::kMAIN].depthSRV);
     if ((!in.textures[38] || !in.textures[44]) && runtime.settings.csSnowCover &&
         runtime.backend && runtime.backend->NativeSnowCoverCompiled() &&
         runtime.snowCoverFrame == runtime.frameNumber) {

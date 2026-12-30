@@ -230,14 +230,30 @@ bool decodeLand(Bytes data, Land& land) {
     return true;
 }
 
+std::string recordLabel(uint32_t recTag, uint32_t recForm) {
+    if (!recTag) return {};
+    char sig[4]{static_cast<char>(recTag & 0xffu), static_cast<char>((recTag >> 8) & 0xffu),
+                static_cast<char>((recTag >> 16) & 0xffu), static_cast<char>((recTag >> 24) & 0xffu)};
+    for (char& c : sig) if (c < 32 || c > 126) c = '?';
+    if (recForm) return std::format("{} {:08X}: ", std::string_view(sig, 4), recForm);
+    return std::format("{}: ", std::string_view(sig, 4));
+}
+
 // The fields of a record. The result can point into `scratch`.
-Bytes unpack(Bytes data, bool compressed, std::vector<uint8_t>& scratch) {
+Bytes unpack(Bytes data, bool compressed, std::vector<uint8_t>& scratch, uint32_t recTag = 0, uint32_t recForm = 0) {
     if (!compressed) return data;
+    const auto prefix = recordLabel(recTag, recForm);
+    if (data.size() < 4) throw std::runtime_error(prefix + "Truncated compressed record");
     const uint32_t size = field<uint32_t>(data);
-    if (size > (1u << 29)) throw std::runtime_error("Oversized compressed record");
+    if (size > (1u << 29)) throw std::runtime_error(prefix + "Oversized compressed record");
     data = data.subspan(4);
     scratch.resize(std::max(size, 1u));
-    if (!Inflate(data, scratch.data(), size)) throw std::runtime_error("Invalid compressed record");
+    const auto r = InflateDetailed(data, scratch.data(), size);
+    if (!r.ok) {
+        throw std::runtime_error(std::format(
+            "{}Invalid compressed record (status={}, in={}, used={}, out={}/{})",
+            prefix, static_cast<int>(r.status), data.size(), r.used, r.made, size));
+    }
     return Bytes(scratch).first(size);
 }
 
@@ -288,7 +304,7 @@ struct LoadOrder {
         if (lightPlugin(name, flags) != self.light) throw std::runtime_error("Plugin changed during scan");
         bytes = bytes.subspan(24);
         if (size > bytes.size()) throw std::runtime_error("Truncated TES4");
-        const auto h = header(unpack(bytes.first(size), (flags & 0x40000u) != 0, scratch));
+        const auto h = header(unpack(bytes.first(size), (flags & 0x40000u) != 0, scratch, tag("TES4"), 0));
         bytes = bytes.subspan(size);
         if (h.masters.size() > 255) throw std::runtime_error("Plugin slot limit exceeded");
         masters.clear();
@@ -669,7 +685,9 @@ struct Scanner : LoadOrder {
     bool lenient{};
     std::string currentPlugin;
     static constexpr uint32_t snowLodHd = 0x0006ae38;
-    bool defaultSnowHd{}, plainSnowHd{};
+    bool defaultSnowHd{}, plainSnowHd{}, singlePassSnowHd{};
+    std::array<float, 3> singlePassSnowColor{1.f, 1.f, 1.f};
+    uint32_t currentRecordTag{}, currentRecordForm{};
     std::unordered_set<uint32_t> sharedCities;
     std::vector<uint8_t> scratch;
     Unpacked* unpacked{}; // Of the plugin being read.
@@ -854,7 +872,7 @@ struct Scanner : LoadOrder {
         const bool compressed = (flags & 0x40000) != 0;
         if (compressed && unpacked)
             if (const auto ready = unpacked->Get(data); !ready.empty()) return ready;
-        return unpack(data, compressed, scratch);
+        return unpack(data, compressed, scratch, currentRecordTag, currentRecordForm);
     }
     void readDefaults(uint32_t local, uint32_t flags, Bytes bytes) {
         // DOBJ overrides are sparse. Other plugins can add keys without replacing SLHD.
@@ -963,6 +981,8 @@ struct Scanner : LoadOrder {
             point.fade > 0 && point.fade <= 16) pointBases.emplace(key, point);
     }
     void record(uint32_t id, uint32_t local, uint32_t flags, Bytes bytes, Context ctx) {
+        currentRecordTag = id;
+        currentRecordForm = resolve(local);
         // A malformed winning override outside the cell children must not
         // leave a stale control in the catalog.
         const bool refGroup = ctx.cell && (ctx.group == 8 || ctx.group == 9 || ctx.group == 10);
@@ -1107,11 +1127,15 @@ struct Scanner : LoadOrder {
             if (key == snowLodHd) {
                 result.snowLod = {};
                 plainSnowHd = false;
+                singlePassSnowHd = false;
+                singlePassSnowColor = {1.f, 1.f, 1.f};
             }
             snowMaterials.erase(key); // winning records can also remove or change a projection
             materialNames.erase(key);
             if (flags & 0x20) return;
             bool plain = key == snowLodHd && landscapeTextures && skyrim == 0 && strictForm(local) && !(flags & 0x800);
+            bool singlePass = plain;
+            std::array<float, 3> singlePassColor{1.f, 1.f, 1.f};
             unsigned names = 0, settings = 0;
             SnowMaterial snow;
             subrecords(payload(bytes, flags), [&](uint32_t sub, Bytes v) {
@@ -1123,23 +1147,41 @@ struct Scanner : LoadOrder {
                     if (snow.own) snow.values = values;
                 }
                 if (sub == tag("MODL") && !v.empty()) snow.model = NormalizeVirtualPath(str(v));
-                if (plain) {
-                    // Only support a single vertical, white, unflagged projector. A model or
+                if (plain || singlePass) {
+                    // Only support a single vertical, unflagged projector. A model or
                     // a different material layout needs more than a diffuse substitution.
                     if (sub == tag("EDID")) {
-                        plain = ++names == 1 && v.size() == 18 && !v.back() && str(v) == "SnowLODMaterialHD";
+                        const bool ok = ++names == 1 && v.size() == 18 && !v.back() && str(v) == "SnowLODMaterialHD";
+                        plain &= ok;
+                        singlePass &= ok;
                     } else if (sub == tag("DATA")) {
-                        plain = ++settings == 1 && v.size() == 52 && field<float>(v, 12) == 512.f &&
+                        const bool shape = ++settings == 1 && v.size() == 52 &&
                             field<float>(v, 16) == 0 && field<float>(v, 20) == 0 && field<float>(v, 24) == 1 &&
-                            field<float>(v, 28) == 1 && field<float>(v, 32) == 1 && field<float>(v, 36) == 1 &&
-                            field<float>(v, 40) == 1 && field<uint32_t>(v, 44) == 1 && // integer Single Pass
+                            field<uint32_t>(v, 44) == 1 && // integer Single Pass
                             !field<uint32_t>(v, 48);
-                    } else plain = false;
+                        const float uvScale = v.size() == 52 ? field<float>(v, 12) : 0.f;
+                        const float dampener = v.size() == 52 ? field<float>(v, 28) : -1.f;
+                        const std::array<float, 3> rgb = v.size() == 52
+                            ? std::array<float, 3>{field<float>(v, 32), field<float>(v, 36), field<float>(v, 40)}
+                            : std::array<float, 3>{-1.f, -1.f, -1.f};
+                        plain &= shape && uvScale == 512.f && dampener == 1.f &&
+                            rgb[0] == 1.f && rgb[1] == 1.f && rgb[2] == 1.f;
+                        singlePass &= shape && std::isfinite(uvScale) && uvScale > 0.f &&
+                            std::isfinite(dampener) && dampener >= 0.f && dampener <= 16.f &&
+                            std::ranges::all_of(rgb, [](float c) { return std::isfinite(c) && c >= 0.f && c <= 1.f; });
+                        if (singlePass) singlePassColor = rgb;
+                    } else {
+                        plain = false;
+                        singlePass = false;
+                    }
                 }
                 if (key == snowLodHd && sub == tag("DATA") && v.size() >= 48) {
                     const SnowLodMaterial material{field<float>(v), field<float>(v, 4), field<float>(v, 8)};
                     if (material.valid()) result.snowLod = material;
-                    else plain = false;
+                    else {
+                        plain = false;
+                        singlePass = false;
+                    }
                 }
                 if (sub != tag("EDID")) return;
                 const auto editorId = str(v);
@@ -1153,7 +1195,11 @@ struct Scanner : LoadOrder {
                 }
             });
             if (snow.strength > 0) snowMaterials[key] = std::move(snow);
-            if (key == snowLodHd) plainSnowHd = plain && names == 1 && settings == 1;
+            if (key == snowLodHd) {
+                plainSnowHd = plain && names == 1 && settings == 1;
+                singlePassSnowHd = singlePass && names == 1 && settings == 1;
+                if (singlePassSnowHd) singlePassSnowColor = singlePassColor;
+            }
         } else if (auto type = modelType(id)) {
             auto key = resolve(local);
             if (cityBuildings || landscapeTextures) swaps.erase(key);
@@ -2542,7 +2588,7 @@ struct Scanner : LoadOrder {
             auto& land = stored[i]->second;
             thread_local std::vector<uint8_t> unpacked;
             try {
-                good[i] = readLand(unpack(land.stored, land.compressed, unpacked), land);
+                good[i] = readLand(unpack(land.stored, land.compressed, unpacked, tag("LAND"), stored[i]->first), land);
             } catch (const std::exception& e) {
                 throw std::runtime_error(utf8(plugins[land.plugin]) + ": " + e.what());
             }
@@ -2733,6 +2779,8 @@ struct Scanner : LoadOrder {
         const auto rules = readSwaps();
         readSeason();
         result.plainSnowProjector = defaultSnowHd && plainSnowHd;
+        if (defaultSnowHd && singlePassSnowHd) result.snowProjectorTint = singlePassSnowColor;
+        else result.snowProjectorTint.reset();
         finishTerrain();
         std::vector<WorldInstance> children;
         result.instances.reserve(refs.size());
@@ -2937,19 +2985,14 @@ struct WorldEnumerator : LoadOrder {
 
     void skipWorld(uint32_t id, const std::exception& error) {
         broken.insert(id);
-        warnings->push_back(std::format("{} WRLD {:08X}: {}", currentPlugin, id, error.what()));
+        const std::string_view msg = error.what();
+        const std::string prefix = std::format("WRLD {:08X}: ", id);
+        warnings->push_back(msg.starts_with(prefix) ? std::format("{} {}", currentPlugin, msg)
+                                                    : std::format("{} {}{}", currentPlugin, prefix, msg));
     }
 
-    Bytes payload(Bytes bytes, uint32_t flags) {
-        if (!(flags & 0x40000)) return bytes;
-        if (bytes.size() < 4) throw std::runtime_error("Truncated compressed record");
-        const auto uncompressed = field<uint32_t>(bytes);
-        scratch.resize(uncompressed);
-        auto out = static_cast<mz_ulong>(uncompressed);
-        if (mz_uncompress(scratch.data(), &out, bytes.data() + 4, static_cast<mz_ulong>(bytes.size() - 4)) != MZ_OK ||
-            out != uncompressed)
-            throw std::runtime_error("zlib decompression failed");
-        return scratch;
+    Bytes payload(Bytes bytes, uint32_t flags, uint32_t recTag, uint32_t recForm) {
+        return unpack(bytes, (flags & 0x40000u) != 0, scratch, recTag, recForm);
     }
 
     void walk(Bytes bytes, uint32_t curWorld = 0, uint32_t curCell = 0, unsigned depth = 0) {
@@ -2995,7 +3038,7 @@ struct WorldEnumerator : LoadOrder {
                     w.parentWorld = 0;
                     w.parentUseFlags = 0;
                     w.flags = 0;
-                    subrecords(payload(data, label), [&](uint32_t sub, Bytes v) {
+                    subrecords(payload(data, label, id, key), [&](uint32_t sub, Bytes v) {
                         if (sub == tag("EDID")) {
                             auto edid = str(v);
                             if (!edid.empty()) w.editorId = std::move(edid);
@@ -3021,7 +3064,7 @@ struct WorldEnumerator : LoadOrder {
                     int32_t cx = 0, cy = 0;
                     bool hasGrid = false;
                     if (!del) {
-                        subrecords(payload(data, label), [&](uint32_t sub, Bytes v) {
+                        subrecords(payload(data, label, id, cellId), [&](uint32_t sub, Bytes v) {
                             if (sub == tag("XCLC") && v.size() >= 8) {
                                 cx = field<int32_t>(v);
                                 cy = field<int32_t>(v, 4);

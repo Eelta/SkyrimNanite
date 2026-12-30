@@ -750,7 +750,9 @@ GrassMaterialOut PSGrassMaterial(GrassVSOut input, bool frontFace : SV_IsFrontFa
 {
     const uint slice = input.mat.x & 0xffffu;
     // Blades darken with every mip, so the level must be the one native grass reads.
-    const float4 texel = SampleDiffuseAtlas(input.uv, slice, exp2(HostShared[GrassMipBiasRow].w));
+    // Older CS releases (e.g. 1.0.0) have no MipBias in b5 and pass GrassMipBiasRow >= 37.
+    const float mipScale = GrassMipBiasRow < 37u ? exp2(HostShared[GrassMipBiasRow].w) : 1.0f;
+    const float4 texel = SampleDiffuseAtlas(input.uv, slice, mipScale);
     const float4 tex = slice > 0 ? texel : float4(1.0f, 1.0f, 1.0f, 1.0f);
     if (tex.a < asfloat(input.mat.y)) discard;
     const uint weight = (input.mat.x >> 16) & 255u;

@@ -4,6 +4,20 @@ UE5 Nanite-inspired virtualized meshlet DAGs, continuous screen-space error LOD,
 
 ## One-click mod
 
+Version 0.3.4 fixes **distant mountain tips and far-horizon silhouettes losing fog and
+mist** under Community Shaders — including with **Terrain Blending** enabled (merging
+Nanite depth into both CS's `R32_FLOAT` and `R16_UNORM` blended depth copies on
+standard-Z, plus `kSkyDepthMargin = 65/16777216` clearing CS `1e-6` fog/composite,
+Skyrim's `worldMaxDepth`, `3e-6` sun rays, and `ExtendedHorizon`) — adds **Community
+Shaders 1.0.0–1.4.x compatibility** (header-probed legacy `Color`/`SharedData`/
+`ShadowSampling` fallbacks, unguarded `TerrainShadows`/`CloudShadows` includes, and
+legacy `SSGI` ambient handling), fixes **overly bright distant snow** with parallax and
+tinted snow mods (such as Vanaheimr Landscapes — reading `projecteddiffuse.dds` RGB
+with `ReadDiffuseTail` and applying single-pass `SnowLODMaterialHD` tint), and fixes
+false `"Invalid compressed record"` build failures on valid padded zlib records while
+logging the exact `<4CC> <FormID>` when decompression fails. Existing `0.2.1–0.3.3`
+caches are reused when mods and build settings stay unchanged.
+
 Version 0.3.3 adds **modded worldspace background building** (`AutoCookInGame=true`,
 CPU-only atlas with zero VRAM impact, live hot-load without restarting Skyrim, 6 GB free
 RAM safety guard), **`Worlds=all`** and an in-game unbuilt worldspaces list in

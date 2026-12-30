@@ -140,6 +140,8 @@ world::VirtualFileSystem::OmitRange UnusedLevels(uint32_t sliceSize);
 uint32_t ReadOpaqueDiffuseTail(std::span<const uint8_t> bytes);
 // The same average for a surface that ignores alpha, such as snow with height in that channel.
 uint32_t ReadDiffuseTail(std::span<const uint8_t> bytes);
+// Modulate a packed 0xffBBGGRR diffuse tail color by an RGB tint in [0, 1] (e.g. SnowLODMaterialHD SinglePassColor).
+uint32_t ScaleDiffuseTail(uint32_t color, std::array<float, 3> tint) noexcept;
 // Community Shaders' test for complex grass: the first texel of the last row is
 // a unit normal. Reads one texel per texture. Results follow the input order.
 // Sets `unread` if a file is there but could not be read.

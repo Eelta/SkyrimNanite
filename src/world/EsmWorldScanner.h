@@ -195,6 +195,9 @@ struct ScannedWorldspace {
     std::vector<uint32_t> terrainStatics;
     // Scan only. The default HD snow material must permit the unmodified projected diffuse.
     bool plainSnowProjector{};
+    // Scan only. Single-pass SnowLODMaterialHD RGB tint (ProjectedUVParams2.xyz) when valid.
+    // Present for both unmodified vanilla (1,1,1) and tinted single-pass snow shader ESPs.
+    std::optional<std::array<float, 3>> snowProjectorTint;
     // Scan only. The model whose diffuse the game uses for most of its projected snow.
     std::string snowModel;
     // Opt-in scan data sorted by winning REFR. Never part of SWLD mesh placement.
