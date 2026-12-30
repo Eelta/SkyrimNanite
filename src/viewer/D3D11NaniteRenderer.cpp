@@ -1048,7 +1048,8 @@ namespace snan::viewer
         addCs(L"HiZBuildCS.hlsl", "HiZPairCS", m_csHiZPair);
         addCs(L"HiZBuildCS.hlsl", "HiZReduceCS", m_csHiZReduce);
         addCs(L"StreamScatterCS.hlsl", "StreamScatterCS", m_csStreamScatter);
-        addCs(L"NativeDepthCS.hlsl", "NativeDepthCS", m_csNativeDepth);
+        addCs(L"NativeDepthCS.hlsl", "NativeDepthCS", m_csNativeDepth[0]);
+        addCs(L"NativeDepthCS.hlsl", "NativeDepthCS", m_csNativeDepth[1], "REVERSE_Z");
         addCs(L"NaniteGrass.hlsl", "CSGrassCull", m_csGrassCull);
         addCs(L"NaniteGrass.hlsl", "CSGrassCardArgs", m_csGrassCardArgs, "GRASS_CARD_COMPACTION");
         addCs(L"NaniteGrass.hlsl", "CSGrassCardScatter", m_csGrassCardScatter, "GRASS_CARD_COMPACTION");

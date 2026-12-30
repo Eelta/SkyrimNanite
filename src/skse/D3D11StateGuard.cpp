@@ -30,17 +30,25 @@ D3D11StateGuard::D3D11StateGuard(const D3D11PassContext& pass) : context_(pass.c
             view->Release();
         }
     context_->OMGetDepthStencilState(&depthState_, &stencil_);
+    context_->OMGetBlendState(&blendState_, blendFactor_, &sampleMask_);
+    context_->RSGetState(&rasterizer_);
+    context_->RSGetViewports(&viewportCount_, viewports_.data());
+    if (viewportCount_ > viewports_.size()) viewportCount_ = static_cast<UINT>(viewports_.size());
     context_->SwapDeviceContextState(pass.scratch_.Get(), &saved_);
 }
 D3D11StateGuard::~D3D11StateGuard() {
     if (saved_) {
         context_->ClearState(); // drop backend bindings before parking the scratch state
         context_->SwapDeviceContextState(saved_.Get(), nullptr);
-        // The swap is exact, but a renderer that intercepts these two calls, for example to
-        // reverse depth tests, still remembers what our pass set last. Repeat them.
+        // The swap is exact, but a renderer that intercepts these calls (for example Community
+        // Shaders' ReverseZ hooks tracking depth-stencil, rasterizer, and viewport state across
+        // OMSetRenderTargets) still remembers what our pass set last. Replay them (and blend state).
         if (!hasOutputs_)
             context_->OMSetRenderTargets(static_cast<UINT>(targets_.size()), targets_[0].GetAddressOf(), depth_.Get());
         context_->OMSetDepthStencilState(depthState_.Get(), stencil_);
+        context_->OMSetBlendState(blendState_.Get(), blendFactor_, sampleMask_);
+        context_->RSSetState(rasterizer_.Get());
+        context_->RSSetViewports(viewportCount_, viewports_.data());
     }
 }
 D3D11DrawGuard::D3D11DrawGuard(ID3D11DeviceContext* context) {

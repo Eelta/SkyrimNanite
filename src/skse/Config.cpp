@@ -601,4 +601,64 @@ bool Config::DrawFilterReady(std::uint32_t filter, std::uint32_t objectsBit, std
     const bool excludeTrees = exclusions && exclusions->ExcludeTrees();
     return excludeTrees ? (filter & objectsBit) != 0 : filter == (objectsBit | treesBit);
 }
+
+std::string DetectNgioExtendedGrassOverlap(std::string_view text) {
+    auto trim = [](std::string_view s) {
+        while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n'))
+            s.remove_prefix(1);
+        while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n'))
+            s.remove_suffix(1);
+        return s;
+    };
+    auto normalizeKey = [](std::string_view k) {
+        std::string out;
+        out.reserve(k.size());
+        for (unsigned char c : k) {
+            if (c == '-' || c == '_' || c == ' ' || c == '\t') continue;
+            out.push_back(static_cast<char>(std::tolower(c)));
+        }
+        return out;
+    };
+    auto parseBool = [](std::string_view v) -> std::optional<bool> {
+        std::string s;
+        for (unsigned char c : v) {
+            if (c == '"' || c == '\'' || c == ' ' || c == '\t') continue;
+            s.push_back(static_cast<char>(std::tolower(c)));
+        }
+        if (s == "true" || s == "1" || s == "yes" || s == "on") return true;
+        if (s == "false" || s == "0" || s == "no" || s == "off") return false;
+        return std::nullopt;
+    };
+    if (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF &&
+        static_cast<unsigned char>(text[1]) == 0xBB && static_cast<unsigned char>(text[2]) == 0xBF)
+        text.remove_prefix(3);
+
+    int dyndolodMode = 0;
+    bool extendDistance = false;
+    while (!text.empty()) {
+        const auto nl = text.find('\n');
+        auto line = trim(nl == text.npos ? text : text.substr(0, nl));
+        text = nl == text.npos ? std::string_view{} : text.substr(nl + 1);
+        if (line.empty() || line.front() == ';' || line.front() == '#' || line.front() == '[') continue;
+        if (const auto comment = line.find_first_of(";#"); comment != line.npos) line = trim(line.substr(0, comment));
+        const auto eq = line.find('=');
+        if (eq == line.npos) continue;
+        const auto key = normalizeKey(trim(line.substr(0, eq)));
+        const auto val = trim(line.substr(eq + 1));
+        if (key == "dyndolodgrassmode") {
+            int parsed = 0;
+            const auto res = std::from_chars(val.data(), val.data() + val.size(), parsed);
+            if (res.ec == std::errc{}) dyndolodMode = parsed;
+        } else if (key == "extendgrassdistance") {
+            if (const auto b = parseBool(val)) extendDistance = *b;
+        }
+    }
+    if (dyndolodMode == 2)
+        return "NGIO DynDOLOD-Grass-Mode=2 draws grass past active cells and can overlap SkyrimNanite. "
+               "Set DynDOLOD-Grass-Mode=1 in NGIO, or turn Distant grass off.";
+    if (dyndolodMode == 0 && extendDistance)
+        return "NGIO Extend-grass-distance=true draws grass past active cells and can overlap SkyrimNanite. "
+               "Set DynDOLOD-Grass-Mode=1 in NGIO, or turn Distant grass off.";
+    return {};
+}
 } // namespace snan::skse

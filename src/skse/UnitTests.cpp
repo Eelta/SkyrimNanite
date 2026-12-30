@@ -13,6 +13,7 @@
 #include "ActiveIndexCache.h"
 #include "ParentLod.h"
 #include "Config.h"
+#include "Startup.h"
 #include "DistantHandoff.h"
 #include "FrameBenchmark.h"
 #include "FrameHitch.h"
@@ -1861,6 +1862,32 @@ TEST_CASE("Our grass thins out once the game has its own", "[grass-handoff]") {
     step(3.);
     CHECK(tracker.Leaving().empty());
     CHECK_FALSE(mask.IsVisible(1, 0));
+}
+
+TEST_CASE("A mixed first grass update does not depend on grid order", "[grass-handoff]") {
+    for (bool reverse : {false, true}) {
+        GrassHandoff tracker;
+        tracker.fadeOutSeconds = 1.;
+        ActiveCellMask mask;
+        std::array cells{GrassHandoff::Cell{0, 0, true, 0}, GrassHandoff::Cell{1, 0, true, 3}};
+        if (reverse) std::swap(cells[0], cells[1]);
+        auto step = [&](double now) {
+            mask.Reset(0x3c);
+            tracker.Update(now, cells, 0., mask);
+        };
+        step(0.);
+        CHECK(tracker.Events().empty());
+        CHECK(tracker.Leaving().empty());
+        step(.2);
+        step(1.3);
+        CHECK(mask.IsVisible(0, 0));
+        CHECK_FALSE(mask.IsVisible(1, 0));
+        step(GrassHandoff::maxWaitSeconds);
+        REQUIRE(tracker.Events().size() == 1);
+        CHECK(tracker.Events()[0].x == 0);
+        step(GrassHandoff::maxWaitSeconds + 1.);
+        CHECK_FALSE(mask.IsVisible(0, 0));
+    }
 }
 
 TEST_CASE("Without native grass ours follows the objects", "[grass-handoff]") {
@@ -5211,6 +5238,12 @@ void ExerciseContext(const ComPtr<ID3D11Device>& dev, const ComPtr<ID3D11DeviceC
             ctx->IAGetPrimitiveTopology(&empty);
             CHECK(empty == D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED);
             ctx->ClearState();
+            const D3D11_VIEWPORT other{0, 0, 7, 9, 0, 1};
+            ctx->OMSetRenderTargets(0, nullptr, nullptr);
+            ctx->OMSetDepthStencilState(nullptr, 0);
+            ctx->OMSetBlendState(nullptr, nullptr, ~0u);
+            ctx->RSSetState(nullptr);
+            ctx->RSSetViewports(1, &other);
             ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         }
     }
@@ -5285,6 +5318,29 @@ void ExerciseContext(const ComPtr<ID3D11Device>& dev, const ComPtr<ID3D11DeviceC
     ctx->OMGetDepthStencilState(&readDepthState, &stencil);
     CHECK(readDepthState.Get() == depthState.Get());
     CHECK(stencil == 17);
+    // Also exercise the zero-viewport and null blend/rasterizer round-trip.
+    ctx->RSSetViewports(0, nullptr);
+    ctx->RSSetState(nullptr);
+    ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
+    {
+        D3D11PassContext emptyPass;
+        REQUIRE(SUCCEEDED(emptyPass.Initialize(dev.Get(), ctx.Get())));
+        D3D11StateGuard guard(emptyPass);
+        REQUIRE(static_cast<bool>(guard));
+        ctx->RSSetViewports(1, vp.data());
+        ctx->RSSetState(raster.Get());
+        ctx->OMSetBlendState(blendState.Get(), blend, 0x12345678u);
+    }
+    count = 16;
+    ctx->RSGetViewports(&count, readVP.data());
+    CHECK(count == 0);
+    readRaster.Reset();
+    ctx->RSGetState(&readRaster);
+    CHECK(readRaster.Get() == nullptr);
+    readBlendState.Reset();
+    ctx->OMGetBlendState(&readBlendState, readBlend, &mask);
+    CHECK(readBlendState.Get() == nullptr);
+    CHECK(mask == 0xFFFFFFFFu);
     ctx->ClearState();
     ctx->Flush();
 }
@@ -6218,6 +6274,174 @@ TEST_CASE("ground blend moves between cells in real time") {
     CHECK(fade.Update(90112, 6144, 30, 4).x == 90112.f); // a teleport
 }
 
+TEST_CASE("GroundFadeSession yields to continuous controllers and restores cleanly on disable", "[groundfade]") {
+    using Session = GroundFadeSession;
+    using Outcome = Session::Outcome;
+
+    SECTION("Vanilla/ENB grid-aligned cell transitions fade and restore target when disabled or zeroed") {
+        Session session;
+        Session::State s{{2048.f, 2048.f}, {2048.f, 2048.f}};
+        CHECK(session.Step(s, true, 10.0, 4.0f) == Outcome::Fading);
+        CHECK(session.Active());
+        CHECK(s.center == GroundFade::Point{2048.f, 2048.f});
+
+        // Engine moves to the adjacent cell center.
+        s.center = {6144.f, 2048.f};
+        CHECK(session.Step(s, true, 20.0, 4.0f) == Outcome::Fading);
+        CHECK(s.center == GroundFade::Point{2048.f, 2048.f});
+        CHECK(s.oldCenter == s.center);
+
+        // Mid-fade our own off-grid shown_ value (2688.0 at t=1/4) must not trigger a false yield.
+        CHECK(session.Step(s, true, 21.0, 4.0f) == Outcome::Fading);
+        CHECK(s.center == GroundFade::Point{2688.f, 2048.f});
+        CHECK(session.Step(s, true, 22.0, 4.0f) == Outcome::Fading);
+        CHECK(s.center == GroundFade::Point{4096.f, 2048.f});
+
+        // Disabling mid-fade restores the engine's true cell center and resets the session.
+        CHECK(session.Step(s, false, 22.5, 4.0f) == Outcome::Restored);
+        CHECK_FALSE(session.Active());
+        CHECK(s.center == GroundFade::Point{6144.f, 2048.f});
+        CHECK(s.oldCenter == GroundFade::Point{6144.f, 2048.f});
+        CHECK(session.Step(s, false, 23.0, 4.0f) == Outcome::Inactive);
+
+        // Setting GroundFadeSeconds=0 mid-fade also restores the real cell center.
+        CHECK(session.Step(s, true, 30.0, 4.0f) == Outcome::Fading);
+        s.center = {10240.f, 2048.f};
+        CHECK(session.Step(s, true, 31.0, 4.0f) == Outcome::Fading);
+        CHECK(session.Step(s, true, 33.0, 4.0f) == Outcome::Fading);
+        CHECK(s.center == GroundFade::Point{8192.f, 2048.f});
+        CHECK(session.Step(s, true, 33.5, 0.0f) == Outcome::Restored);
+        CHECK_FALSE(session.Active());
+        CHECK(s.center == GroundFade::Point{10240.f, 2048.f});
+    }
+
+    SECTION("LODBlendRingFix post-Present crossing frame and 0.25s slide stay untouched across 6000 frames") {
+        Session session;
+        Session::State s{};
+        constexpr float maxOffset = 614.4f; // LeanSlack(5) = 5 * 2048 - 9625.6
+        float x = 22398.4f, y = -8125.2f;
+        GroundFade::Point gridCenter{22528.f, -6144.f};
+        GroundFade::Point ringCenter{22398.4f, -6758.4f};
+        GroundFade::Point slideOrigin = ringCenter;
+        bool sliding = false;
+        float slideProgress = 0.f;
+        int crossingsObserved = 0;
+
+        // Seed state from Present 0 (LODBlendRingFix ran after Present 0).
+        s.oldCenter = s.center = ringCenter;
+        s.lerpStart = std::numeric_limits<float>::max();
+
+        for (int frame = 0; frame < 6000; ++frame) {
+            x += 2.75f;
+            y += 2.20f;
+            const GroundFade::Point realCenter{
+                std::floor(x / 4096.f) * 4096.f + 2048.f,
+                std::floor(y / 4096.f) * 4096.f + 2048.f,
+            };
+            // On a cell crossing, engine updates BEFORE ShadowMasks: old = previous ring, center = aligned new cell,
+            // lerpStart = game time (not FLT_MAX).
+            const bool crossed = realCenter != gridCenter;
+            if (crossed) {
+                s.oldCenter = s.center;
+                s.center = realCenter;
+                s.lerpStart = static_cast<float>(frame) / 60.f;
+                ++crossingsObserved;
+            }
+            const auto beforeShadow = s;
+            const auto out = session.Step(s, true, frame / 60.0, 4.0f, true);
+            CHECK(out == Outcome::Yielded);
+            CHECK_FALSE(session.Active());
+            // Critical: on the crossing frame, BOTH oldCenter and center must stay untouched for post-Present Update().
+            CHECK(s.oldCenter == beforeShadow.oldCenter);
+            CHECK(s.center == beforeShadow.center);
+
+            // Simulate LODBlendRingFix::Update() running AFTER Present.
+            if (s.center != ringCenter) {
+                gridCenter = s.center;
+                const bool startedSlide = s.oldCenter != s.center;
+                if (crossed) CHECK(startedSlide); // must NOT be cancelled!
+                sliding = startedSlide;
+                slideOrigin = ringCenter;
+                slideProgress = 0.f;
+            }
+            const GroundFade::Point desired{
+                gridCenter.x + std::clamp(x - gridCenter.x, -maxOffset, maxOffset),
+                gridCenter.y + std::clamp(y - gridCenter.y, -maxOffset, maxOffset),
+            };
+            if (sliding) {
+                slideProgress = std::min(1.f, slideProgress + (1.f / 60.f) / 0.25f);
+                const float t = slideProgress * slideProgress * (3.f - 2.f * slideProgress);
+                ringCenter = {slideOrigin.x + (desired.x - slideOrigin.x) * t,
+                              slideOrigin.y + (desired.y - slideOrigin.y) * t};
+                if (slideProgress >= 1.f) sliding = false;
+            } else {
+                ringCenter = desired;
+            }
+            s.oldCenter = s.center = ringCenter;
+            s.lerpStart = std::numeric_limits<float>::max();
+            CHECK(std::fabs(s.center.x - realCenter.x) <= 4096.f + maxOffset);
+            CHECK(std::fabs(s.center.y - realCenter.y) <= 4096.f + maxOffset);
+        }
+        CHECK(crossingsObserved >= 6);
+    }
+
+    SECTION("uGridsToLoad=3 resting aligned center with FLT_MAX yields, and removing controller reclaims after 1 frame") {
+        Session session;
+        // Under CS with uGridsToLoad=3, LODBlendRingFix rests at aligned cell center with lerpStart == FLT_MAX.
+        Session::State s{{2048.f, 2048.f}, {2048.f, 2048.f}, std::numeric_limits<float>::max()};
+        CHECK(session.Step(s, true, 1.0, 4.0f, true) == Outcome::Yielded);
+        CHECK_FALSE(session.Active());
+
+        // Cell crossing frame: engine writes old=2048, center=6144, lerpStart=gameTime -> still yields 1 frame!
+        s.oldCenter = {2048.f, 2048.f};
+        s.center = {6144.f, 2048.f};
+        s.lerpStart = 12.5f;
+        CHECK(session.Step(s, true, 1.02, 4.0f, true) == Outcome::Yielded);
+        CHECK(s.oldCenter == GroundFade::Point{2048.f, 2048.f});
+        CHECK(s.center == GroundFade::Point{6144.f, 2048.f});
+        CHECK(session.NeedsInactiveStep());
+
+        // If the external controller is turned off (next frame stays aligned with normal lerpStart), reclaim cleanly.
+        CHECK(session.Step(s, true, 1.04, 4.0f, true) == Outcome::Fading);
+        CHECK(session.Active());
+        CHECK(s.center == GroundFade::Point{6144.f, 2048.f});
+
+        // Vanilla/ENB (externalHost=false) ignores FLT_MAX on aligned centers and fades normally.
+        Session enbSession;
+        Session::State enb{{2048.f, 2048.f}, {2048.f, 2048.f}, std::numeric_limits<float>::max()};
+        CHECK(enbSession.Step(enb, true, 1.0, 4.0f, false) == Outcome::Fading);
+        CHECK(enbSession.Active());
+    }
+
+    SECTION("Mid-fade external takeover does not clobber fresh external coordinates on yield or disable") {
+        Session session;
+        Session::State s{{2048.f, 2048.f}, {2048.f, 2048.f}};
+        CHECK(session.Step(s, true, 10.0, 4.0f) == Outcome::Fading);
+        s.center = {6144.f, 2048.f};
+        CHECK(session.Step(s, true, 12.0, 4.0f) == Outcome::Fading);
+        CHECK(session.Step(s, true, 14.0, 4.0f) == Outcome::Fading);
+        CHECK(s.center == GroundFade::Point{4096.f, 2048.f});
+
+        // External controller takes over with continuous coordinates; we yield without touching s.
+        const GroundFade::Point fresh{6012.3f, 2215.7f};
+        s.oldCenter = s.center = fresh;
+        CHECK(session.Step(s, true, 14.1, 4.0f) == Outcome::Yielded);
+        CHECK(s.center == fresh);
+        CHECK(s.oldCenter == fresh);
+
+        // If disabled right after another writer replaced s.center during our fade, do not overwrite it.
+        Session disableSession;
+        Session::State d{{6144.f, 2048.f}, {6144.f, 2048.f}};
+        CHECK(disableSession.Step(d, true, 20.0, 4.0f) == Outcome::Fading);
+        d.center = {10240.f, 2048.f};
+        CHECK(disableSession.Step(d, true, 21.0, 4.0f) == Outcome::Fading);
+        d.oldCenter = d.center = {10111.5f, 2345.2f};
+        CHECK(disableSession.Step(d, false, 21.5, 4.0f) == Outcome::Inactive);
+        CHECK_FALSE(disableSession.Active());
+        CHECK(d.center == GroundFade::Point{10111.5f, 2345.2f});
+    }
+}
+
 TEST_CASE("Hitch timing partitions BeginHook, ReflectionFinish, OtherFinish, and Between intervals cleanly",
           "[hitch][benchmark]") {
     using Part = FrameHitch::Part;
@@ -6800,4 +7024,41 @@ TEST_CASE("Config loads TreeSway, TreeSwayStrength, and CSSnowCover with bounds 
 
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
+}
+
+TEST_CASE("DetectNgioExtendedGrassOverlap flags overlapping NGIO AE and SE configs only",
+          "[config][grass][ngio]") {
+    // NGIO AE (GrassControl.ini): mode 1 is safe (no extended native grass).
+    CHECK(DetectNgioExtendedGrassOverlap("DynDOLOD-Grass-Mode = 1\nExtend-grass-distance = true\n").empty());
+    // Mode 2 overlaps regardless of Extend-grass-distance.
+    CHECK_FALSE(DetectNgioExtendedGrassOverlap("DynDOLOD-Grass-Mode = 2\nExtend-grass-distance = false\n").empty());
+    // Mode 0 overlaps when Extend-grass-distance is true, safe when false.
+    CHECK_FALSE(DetectNgioExtendedGrassOverlap("\xEF\xBB\xBF; comment\nDynDOLOD-Grass-Mode = 0\nExtend-grass-distance = True\n").empty());
+    CHECK(DetectNgioExtendedGrassOverlap("DynDOLOD-Grass-Mode = 0\nExtend-grass-distance = False\n").empty());
+    // NGIO SE (GrassControl.config.txt) camelCase keys.
+    CHECK_FALSE(DetectNgioExtendedGrassOverlap("DynDOLODGrassMode = 2\n").empty());
+    CHECK_FALSE(DetectNgioExtendedGrassOverlap("DynDOLODGrassMode = 0\nExtendGrassDistance = 1\n").empty());
+    CHECK(DetectNgioExtendedGrassOverlap("DynDOLODGrassMode = 1\nExtendGrassDistance = 1\n").empty());
+    // Missing/empty config stays quiet.
+    CHECK(DetectNgioExtendedGrassOverlap("").empty());
+}
+
+TEST_CASE("ParseBackgroundProgress parses clamped percentages and trimmed steps",
+          "[startup][autocook]") {
+    int pct = -1;
+    std::string step = "old";
+    CHECK(ParseBackgroundProgress("SNAN_BG_PROGRESS 42 Preparing textures\r\n", pct, step));
+    CHECK(pct == 42);
+    CHECK(step == "Preparing textures");
+
+    CHECK(ParseBackgroundProgress("SNAN_BG_PROGRESS 150 Done   ", pct, step));
+    CHECK(pct == 100);
+    CHECK(step == "Done");
+
+    CHECK(ParseBackgroundProgress("SNAN_BG_PROGRESS -5 Starting", pct, step));
+    CHECK(pct == 0);
+    CHECK(step == "Starting");
+
+    CHECK_FALSE(ParseBackgroundProgress("Building abc into D:\\cache", pct, step));
+    CHECK_FALSE(ParseBackgroundProgress("SNAN_BG_PROGRESS notanumber step", pct, step));
 }

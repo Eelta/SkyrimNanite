@@ -696,10 +696,15 @@ TEST_CASE("A visit adds only the requested world to an unchanged build", "[synth
     CHECK(WorldFolders(build).size() == 3);
     CHECK(fs::last_write_time(original) == stamp);
     CHECK(ReadText(build / "01000800/world.swld") == "placements");
-    // No completed output for a broken optional world. Keep existing worlds
-    // and do not prompt again on every launch.
+    // A transient in-game background failure must keep the world queued so the next
+    // foreground launch retries it rather than permanently dropping it.
     SaveVisits(profile, Candidates{isle, other});
-    PublishAdditions(build, staged, Inspect(game, plan, profile).additions);
+    PublishAdditions(build, staged, Inspect(game, plan, profile).additions, /*keepFailed=*/true);
+    CHECK(LoadCandidates(build) == Candidates{other});
+    CHECK(Inspect(game, plan, profile).additions == Candidates{other});
+    // No completed output on a foreground launch retires the broken optional world
+    // so it does not prompt again on every launch.
+    PublishAdditions(build, staged, Inspect(game, plan, profile).additions, /*keepFailed=*/false);
     CHECK(Inspect(game, plan, profile).Current());
     CHECK(WorldFolders(build).size() == 3);
 }
@@ -926,4 +931,58 @@ TEST_CASE("Arguments survive the command line", "[synthetic][autocook]") {
     CHECK_FALSE(has(high, L"--with-season")); // Seasons only change Tamriel.
     CHECK_FALSE(has(high, L"--with-grass-lod"));
     CHECK_FALSE(has(high, L"--virtual-terrain"));
+    CHECK_FALSE(has(high, L"--threads"));
+    r.maxThreads = 3;
+    const auto capped = CookArguments(r, "DLC2SolstheimWorld", {}, "out");
+    CHECK(has(capped, L"--threads"));
+    CHECK(has(capped, L"3"));
+}
+
+TEST_CASE("Worlds=all cooks every eligible outdoor worldspace while Worlds=auto keeps its exact InputKey", "[synthetic][autocook]") {
+    Folder temp;
+    const auto game = makeGame(temp.path);
+    const auto ini = temp.path / "mod.ini", own = temp.path / "own.ini";
+    write(ini, "[Cache]\nWorlds=auto\nAutoCookInGame=true\n");
+    const auto autoSettings = Settings::Load(ini, own);
+    CHECK(autoSettings.discover);
+    CHECK_FALSE(autoSettings.allWorlds);
+    CHECK(autoSettings.inGameCook);
+    const auto autoPlan = MakePlan(game, autoSettings);
+    const auto autoKey = InputKey(game, autoPlan);
+
+    write(own, "[Cache]\nWorlds=all\nAutoCookInGame=false\n");
+    const auto allSettings = Settings::Load(ini, own);
+    CHECK(allSettings.discover);
+    CHECK(allSettings.allWorlds);
+    CHECK_FALSE(allSettings.inGameCook);
+    const auto allPlan = MakePlan(game, allSettings);
+    CHECK(allPlan.allWorlds);
+    CHECK(InputKey(game, allPlan) != autoKey);
+
+    // Reverting own INI back to Worlds=auto restores the exact original InputKey (zero forced rebuild).
+    write(own, "[Cache]\nWorlds=auto\n");
+    CHECK(InputKey(game, MakePlan(game, Settings::Load(ini, own))) == autoKey);
+
+    auto land = [](std::uint32_t id, std::uint32_t terrain, std::uint32_t refs) {
+        world::WorldspaceSummary w;
+        w.formId = id;
+        w.ownerPlugin = "Isles.esm";
+        w.editorId = "Island" + std::to_string(id);
+        w.cellCount = 4096;
+        w.landCellCount = terrain;
+        w.refCount = refs;
+        w.hasLodCandidate = true;
+        return w;
+    };
+    std::vector worlds{land(1, 512, 45000), land(2, 512, 40000), land(3, 512, 35000),
+                       land(4, 512, 30000), land(5, 80, 1500), land(6, 63, 50000)};
+    Plan p;
+    p.discover = p.visited = p.allWorlds = true;
+    p.excludeWorlds = {"Island2"};
+    const auto sel = SelectWorlds(p, worlds, {});
+    REQUIRE(sel.cook.size() == 4); // Islands 1, 3, 4, 5 (Island2 excluded, Island6 below 64 LAND cells)
+    CHECK(sel.remaining.empty());
+    CHECK(RecordVisitNow(temp.path, sel.cook.front()));
+    CHECK(RecordVisitNow(temp.path, sel.cook.front())); // idempotent
+    CHECK(LoadVisits(temp.path).size() == 1);
 }

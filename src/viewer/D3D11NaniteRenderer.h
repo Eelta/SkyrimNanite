@@ -1636,7 +1636,7 @@ namespace snan::viewer
             ComPtr<ID3D11ShaderResourceView> sceneDepthSrv;
             ComPtr<ID3D11UnorderedAccessView> hostCopyUav;
         } m_native;
-        ComPtr<ID3D11ComputeShader> m_csNativeDepth;
+        ComPtr<ID3D11ComputeShader> m_csNativeDepth[2]; // [reversedSceneDepth]
         // [gbuffer][alphaTest]
         ComPtr<ID3D11PixelShader> m_psDraw[2][2];
         ComPtr<ID3D11VertexShader> m_vsFullscreen;

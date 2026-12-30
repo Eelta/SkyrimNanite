@@ -31,6 +31,7 @@ struct Options {
     std::string reason;
     DWORD parent{};
     bool headless{};
+    bool background{};
 };
 
 std::wstring wide(std::string_view s) { return FromUtf8(s).wstring(); }
@@ -44,6 +45,7 @@ Options parse(int argc, wchar_t** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::wstring_view key = argv[i];
         if (key == L"--headless") { o.headless = true; continue; }
+        if (key == L"--background") { o.background = true; o.headless = true; continue; }
         if (++i == argc) throw std::invalid_argument("Missing value for " + Utf8(fs::path(key)));
         const fs::path value = argv[i];
         if (key == L"--game") o.game = value;
@@ -56,7 +58,7 @@ Options parse(int argc, wchar_t** argv) {
         else throw std::invalid_argument("Unknown option " + Utf8(fs::path(key)));
     }
     if (o.game.empty())
-        throw std::invalid_argument("Usage: SkyrimNaniteBuilder --game <Skyrim folder> [--ini FILE] [--headless] "
+        throw std::invalid_argument("Usage: SkyrimNaniteBuilder --game <Skyrim folder> [--ini FILE] [--headless] [--background] "
                                     "[--plugin-lists DIR] [--prefs FILE] [--location DIR]");
     std::wstring self(32768, 0);
     self.resize(GetModuleFileNameW(nullptr, self.data(), DWORD(self.size())));
@@ -99,10 +101,15 @@ Setup prepare(const Options& o) {
     s.location = o.location.empty() ? ChooseLocation(settings, o.game, s.id) : o.location;
     if (s.location.empty()) throw std::runtime_error("No drive to keep the distance on. Set CachePath in SkyrimNanite_Custom.ini, next to SkyrimNanite.ini.");
     r.tools = o.tools;
-    r.log = UserFolder() / L"Logs" / L"build.log";
+    r.log = UserFolder() / L"Logs" / (o.background ? L"build-background.log" : L"build.log");
     r.folder = s.location / FromUtf8(s.id);
     r.previous = r.folder;
     r.rebuiltFor = o.reason.empty() ? RebuildReason(r.folder) : o.reason;
+    r.background = o.background;
+    if (o.background) {
+        const unsigned hw = std::thread::hardware_concurrency();
+        r.maxThreads = std::clamp(hw / 3u, 2u, 4u);
+    }
     return s;
 }
 
@@ -119,6 +126,8 @@ BakeResult runBake(BakeRequest request, const std::function<void(const BakeProgr
     } else {
         request.key = InputKey(request.game, request.plan);
     }
+    // Never run a full rebuild in background while Skyrim is actively playing.
+    if (request.background && request.additions.empty()) return {Skipped, "No valid background world additions"};
     request.plan.detail = detail;
     const auto failureFingerprint = FailureFingerprint(request.game);
     auto result = Bake(request, report, stop);
@@ -135,9 +144,10 @@ class Window {
     enum : int { Skip = 100, Change = 101 };
     const Options& options_;
     Setup setup_;
-    HWND window_{}, step_{}, percent_{}, bar_{}, place_{}, time_{}, skip_{};
+    HWND window_{}, step_{}, percent_{}, bar_{}, place_{}, time_{}, skip_{}, change_{};
     HFONT font_{}, large_{};
     int dpi_ = 96;
+    bool pickingFolder_{};
     std::mutex lock_;
     BakeProgress progress_{"Starting", 0};
     std::optional<BakeResult> result_;
@@ -203,6 +213,21 @@ class Window {
         SetTimer(window_, 1, 100, nullptr);
     }
     bool pickFolder() {
+        // Pause completion timer while the modal folder dialog is open so a fast finish never
+        // destroys the parent window and slams the folder picker shut mid-selection.
+        struct PickScope {
+            Window& self;
+            explicit PickScope(Window& s) : self(s) {
+                self.pickingFolder_ = true;
+                if (self.window_) KillTimer(self.window_, 1);
+                if (self.change_) EnableWindow(self.change_, FALSE);
+            }
+            ~PickScope() {
+                self.pickingFolder_ = false;
+                if (self.change_) EnableWindow(self.change_, TRUE);
+                if (self.window_ && IsWindow(self.window_) && self.worker_.joinable()) SetTimer(self.window_, 1, 100, nullptr);
+            }
+        } scope(*this);
         ComPtr<IFileOpenDialog> dialog;
         if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) return false;
         dialog->SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
@@ -245,6 +270,7 @@ class Window {
         DestroyWindow(window_);
     }
     void tick() {
+        if (pickingFolder_) return;
         BakeProgress now;
         std::optional<BakeResult> result;
         {
@@ -358,7 +384,7 @@ public:
         SendMessageW(bar_, PBM_SETRANGE32, 0, 1000);
         place_ = child(L"STATIC", L"", SS_NOPREFIX | SS_PATHELLIPSIS, 24, 154, 532, 20);
         time_ = child(L"STATIC", L"", SS_NOPREFIX, 24, 176, 300, 20);
-        child(L"BUTTON", L"Change folder\u2026", WS_TABSTOP, 24, 212, 130, 30, Change);
+        change_ = child(L"BUTTON", L"Change folder\u2026", WS_TABSTOP, 24, 212, 130, 30, Change);
         skip_ = child(L"BUTTON", L"Skip for this launch", WS_TABSTOP, 396, 212, 160, 30, Skip);
         showPlace();
         ShowWindow(window_, SW_SHOWNORMAL);
@@ -388,8 +414,18 @@ int run(int argc, wchar_t** argv) {
     std::error_code ec;
     fs::create_directories(UserFolder() / L"Logs", ec);
     auto setup = prepare(options);
+    if (options.background) {
+        SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+        // Keep in-game background atlas baking completely off the active GPU / VRAM budget.
+        SetEnvironmentVariableW(L"SNAN_ATLAS_WARP", L"1");
+        SetEnvironmentVariableW(L"SNAN_ADAPTER", nullptr);
+    }
     // Two games, or a game and a test, must not build the same folder at once.
     const auto mutex = CreateMutexW(nullptr, FALSE, wide("Local\\SkyrimNaniteBuild-" + setup.id).c_str());
+    struct MutexGuard {
+        HANDLE h{};
+        ~MutexGuard() { if (h) CloseHandle(h); }
+    } mutexGuard{mutex};
     if (WaitForSingleObject(mutex, 0) == WAIT_TIMEOUT) throw std::runtime_error("Another copy is already building this profile");
     fs::remove(setup.request.log, ec);
     if (!options.headless) return Window(options, std::move(setup)).Run();
@@ -397,8 +433,18 @@ int run(int argc, wchar_t** argv) {
     const auto shown = [](const std::string& s) { std::cout << s << std::endl; };
     shown(std::format("Building {} into {}", setup.id, Utf8(setup.request.folder)));
     std::string step;
+    int lastPct = -1;
     const auto result = runBake(setup.request, [&](const BakeProgress& p) {
-        if (p.step != step) shown(std::format("{:3.0f} % {}", p.done * 100, step = p.step));
+        const int pct = std::clamp(int(std::floor(p.done * 100.0 + 0.5)), 0, 100);
+        if (options.background) {
+            if (pct != lastPct || p.step != step) {
+                lastPct = pct;
+                step = p.step;
+                shown(std::format("SNAN_BG_PROGRESS {} {}", pct, step));
+            }
+        } else if (p.step != step) {
+            shown(std::format("{:3.0f} % {}", p.done * 100, step = p.step));
+        }
     }, {});
     if (result.code == Built)
         shown(std::format("Finished in {} s, {:.1f} GB, {} missing models with {} placements", result.record.seconds,
@@ -410,6 +456,9 @@ int run(int argc, wchar_t** argv) {
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     (void)CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    bool background = false;
+    for (int i = 1; i < __argc; ++i)
+        if (std::wstring_view(__wargv[i]) == L"--background") background = true;
     try {
         return run(__argc, __wargv);
     } catch (const std::invalid_argument& e) {
@@ -417,7 +466,8 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         return BadArguments;
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
-        std::ofstream(UserFolder() / L"Logs" / L"build.log", std::ios::app) << "Failed: " << e.what() << '\n';
+        std::ofstream(UserFolder() / L"Logs" / (background ? L"build-background.log" : L"build.log"), std::ios::app)
+            << "Failed: " << e.what() << '\n';
         return Failed;
     }
 }

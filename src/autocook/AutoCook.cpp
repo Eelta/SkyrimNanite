@@ -174,6 +174,7 @@ Settings Settings::Load(const fs::path& ini, const fs::path& own) {
         s.seasons = in.GetBoolValue(section, "BakeSeasons", s.seasons);
         s.virtualTerrain = in.GetBoolValue("SkyrimNanite", "VirtualTerrain", s.virtualTerrain);
         s.visited = in.GetBoolValue(section, "AutoCookVisitedWorlds", s.visited);
+        s.inGameCook = in.GetBoolValue(section, "AutoCookInGame", s.inGameCook);
         if (const char* v = in.GetValue(section, "Detail")) s.detail = ParseDetail(v);
         if (const char* v = in.GetValue(section, "CachePath"); v && *trim(v).data()) {
             const auto path = FromUtf8(trim(v));
@@ -182,12 +183,16 @@ Settings Settings::Load(const fs::path& ini, const fs::path& own) {
         if (const char* v = in.GetValue(section, "Worlds"); v && !trim(v).empty()) {
             s.worlds.clear();
             s.discover = false;
+            s.allWorlds = false;
             for (std::string_view rest = v; !rest.empty();) {
                 const auto comma = rest.find(',');
                 const auto name = trim(rest.substr(0, comma));
                 // These end up on a command line.
                 if (lower(name) == "auto") {
                     s.discover = true;
+                } else if (lower(name) == "all") {
+                    s.discover = true;
+                    s.allWorlds = true;
                 } else if (worldName(name)) {
                     const auto id = lower(name);
                     // The other steps know this one by name.
@@ -339,6 +344,7 @@ Plan MakePlan(const Game& game, const Settings& settings) {
     plan.worlds = settings.worlds;
     plan.excludeWorlds = settings.excludeWorlds;
     plan.discover = settings.discover;
+    plan.allWorlds = settings.discover && settings.allWorlds;
     plan.visited = settings.discover && settings.visited;
     plan.automatic = settings.automatic;
     plan.virtualTerrain = settings.virtualTerrain;
@@ -390,20 +396,25 @@ void writeList(const fs::path& file, std::span<const Candidate> worlds) {
         if (valid(w)) text += std::format("{:08X}\t{}\t{}\r\n", w.id, w.editor, w.owner);
     writeText(file, text);
 }
-struct Visit { fs::path profile; Candidate world; };
-void CALLBACK recordVisit(PTP_CALLBACK_INSTANCE, void* raw) noexcept {
-    std::unique_ptr<Visit> visit(static_cast<Visit*>(raw));
+bool persistVisit(const fs::path& profile, const Candidate& world) noexcept {
     try {
         static std::mutex writing;
         const std::lock_guard lock(writing);
-        auto visits = LoadVisits(visit->profile);
-        if (contains(visits, visit->world)) return;
-        visits.push_back(std::move(visit->world));
-        SaveVisits(visit->profile, visits);
+        auto visits = LoadVisits(profile);
+        if (contains(visits, world)) return true;
+        visits.push_back(world);
+        SaveVisits(profile, visits);
+        return true;
     } catch (...) {
         // A read-only or full drive must never interrupt play.
         OutputDebugStringW(L"SkyrimNanite: could not save a visited world.\n");
+        return false;
     }
+}
+struct Visit { fs::path profile; Candidate world; };
+void CALLBACK recordVisit(PTP_CALLBACK_INSTANCE, void* raw) noexcept {
+    std::unique_ptr<Visit> visit(static_cast<Visit*>(raw));
+    (void)persistVisit(visit->profile, visit->world);
 }
 } // namespace
 
@@ -425,6 +436,10 @@ bool QueueVisit(const fs::path& profile, const Candidate& world) noexcept try {
     delete visit;
     return false;
 } catch (...) { return false; }
+bool RecordVisitNow(const fs::path& profile, const Candidate& world) noexcept {
+    if (profile.empty() || !valid(world)) return false;
+    return persistVisit(profile, world);
+}
 
 std::vector<std::string> FilterExplicitWorlds(const Plan& plan, const std::vector<world::WorldspaceSummary>& worlds) {
     if (plan.excludeWorlds.empty() || plan.worlds.empty()) return plan.worlds;
@@ -473,8 +488,8 @@ Selection SelectWorlds(const Plan& plan, const std::vector<world::WorldspaceSumm
         const bool visited = plan.visited && contains(visits, c);
         if (visited) result.visited.push_back(c);
         if (selected.contains(c.id)) continue;
-        const bool large = w.landCellCount >= 512 && w.refCount >= 25000 && automatic < 3;
-        if (large) ++automatic;
+        const bool large = plan.allWorlds || (w.landCellCount >= 512 && w.refCount >= 25000 && automatic < 3);
+        if (large && !plan.allWorlds) ++automatic;
         if (large || visited) result.cook.push_back(c);
         else if (plan.visited) result.remaining.push_back(c);
     }
@@ -491,6 +506,7 @@ std::uint64_t InputKey(const Game& game, const Plan& plan) {
         key.Text("auto-worlds-1");
         key.Number(plan.visited);
     }
+    if (plan.allWorlds) key.Text("all-worlds-1");
     for (const auto* names : {&plan.seasons, &plan.worlds}) {
         key.Number(names->size());
         for (const auto& name : *names) key.Text(lower(name));

@@ -4,6 +4,18 @@ UE5 Nanite-inspired virtualized meshlet DAGs, continuous screen-space error LOD,
 
 ## One-click mod
 
+Version 0.3.3 adds **modded worldspace background building** (`AutoCookInGame=true`,
+CPU-only atlas with zero VRAM impact, live hot-load without restarting Skyrim, 6 GB free
+RAM safety guard), **`Worlds=all`** and an in-game unbuilt worldspaces list in
+`Shift+Home` (`Build now` / `Next launch`), fixes **planar CGID distant grass rotation**
+(PR #3, thanks `@pondturtle`; existing caches keep prior grass rotation until rebuilt)
+and **order-independent first-load grass handoff** (PR #2, thanks `@pondturtle`), adds an
+**NGIO extended-grass overlap warning** in `Shift+Home` and `SkyrimNanite.log` (Issue
+#4), fixes the builder's **Change folder** dialog closing early on fast builds, and
+hardens Release PE headers and Win10/11 manifests (`/RELEASE`, `/guard:cf`,
+`/CETCOMPAT:NO` for MO2 USVFS compatibility) to reduce antivirus false positives.
+Existing `0.2.1–0.3.2` caches are reused when mods and build settings stay unchanged.
+
 Version 0.3.2 adds live in-game **Tree & Grass Brightness / Saturation** sliders
 (`TreeBrightness`, `TreeSaturation`, `GrassBrightness`, `GrassSaturation` in
 `Shift+Home` / `Ctrl+Shift+N` and `SkyrimNanite.ini`, true `1.0` slider identity by

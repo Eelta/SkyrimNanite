@@ -276,4 +276,9 @@ struct Config {
     // mod folder is written: below Mod Organizer, new files there would end up in Overwrite.
     static bool Save(const std::filesystem::path& own, std::span<const Change> changes, bool reset = false);
 };
+
+// Inspects NGIO's GrassControl.ini / GrassControl.config.txt for settings that render native grass
+// outside Skyrim's attached 5x5 grid (rings 3-10), which overlaps SkyrimNanite distant grass.
+// Returns empty when no overlap is configured.
+std::string DetectNgioExtendedGrassOverlap(std::string_view grassControlText);
 } // namespace snan::skse

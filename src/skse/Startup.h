@@ -2,8 +2,11 @@
 #include "Config.h"
 #include "autocook/AutoCook.h"
 #include <Windows.h>
+#include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <format>
+#include <memory>
 
 namespace snan::skse {
 struct BuilderLog {
@@ -83,6 +86,7 @@ std::optional<BuilderResult> TryBuilderPaths(const std::filesystem::path& virtua
 
 // Decided once, before the game creates its window.
 struct Startup {
+    std::filesystem::path gameFolder;   // Skyrim folder containing SkyrimSE.exe and Data
     std::filesystem::path ini, own;     // The mod's settings and the player's choices for this mod list
     std::filesystem::path cache;        // Folder with 0000003C and so on. Empty reads the one in Data.
     std::filesystem::path profile;      // Folder of this mod list, for a new build
@@ -91,6 +95,56 @@ struct Startup {
     Environment environment;
     bool automatic{};                   // This plugin looks after the cache
 };
+
+// Parses a "SNAN_BG_PROGRESS <0..100> <step>" line emitted by SkyrimNaniteBuilder --background.
+inline bool ParseBackgroundProgress(std::string_view line, int& percent, std::string& step) {
+    constexpr std::string_view prefix = "SNAN_BG_PROGRESS ";
+    if (!line.starts_with(prefix)) return false;
+    line.remove_prefix(prefix.size());
+    int parsed{};
+    const auto res = std::from_chars(line.data(), line.data() + line.size(), parsed);
+    if (res.ec != std::errc{}) return false;
+    percent = std::clamp(parsed, 0, 100);
+    std::string_view rest(res.ptr, line.data() + line.size());
+    while (!rest.empty() && rest.front() == ' ') rest.remove_prefix(1);
+    while (!rest.empty() && (rest.back() == '\r' || rest.back() == '\n' || rest.back() == ' ')) rest.remove_suffix(1);
+    step.assign(rest);
+    return true;
+}
+
+// Runs SkyrimNaniteBuilder.exe --background quietly while playing to cook a newly visited
+// modded worldspace (WARP CPU atlas = 0 VRAM, below-normal priority, capped threads, >=6 GiB free RAM),
+// then signals the live renderer to hot-load finished worldspaces in place without restarting.
+class LiveWorldCooker {
+  public:
+    struct Status {
+        bool running{};
+        std::uint32_t worldId{};
+        std::string worldName;
+        int percent{};
+        std::string step;
+        std::string toast; // Non-empty briefly at start, on completion, or on fallback
+    };
+
+    LiveWorldCooker();
+    ~LiveWorldCooker();
+    LiveWorldCooker(const LiveWorldCooker&) = delete;
+    LiveWorldCooker& operator=(const LiveWorldCooker&) = delete;
+
+    bool Running() const;
+    // Persists the visit synchronously, checks free RAM/pagefile (>=6 GiB) and disk (>=2 GiB), and launches
+    // SkyrimNaniteBuilder.exe --background. Falls back cleanly to next-launch cooking if resources are tight.
+    bool Start(const Startup& startup, const autocook::Candidate& world);
+    // Returns true once when `worldId` has finished cooking and is ready to hot-load live.
+    bool ConsumeReady(std::uint32_t worldId);
+    Status Snapshot() const;
+    void Stop();
+
+  private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
 // Compares the build of this mod list with the installed files and has it built when needed. Shows the
 // builder's window and waits for it. Never throws.
 Startup PrepareDistance(const std::filesystem::path& gameFolder, const std::filesystem::path& ini);

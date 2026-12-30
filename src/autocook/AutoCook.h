@@ -25,7 +25,9 @@ struct Settings {
     bool automatic = true;
     bool seasons = true;
     bool discover = true;
+    bool allWorlds = false;
     bool visited = true;
+    bool inGameCook = true;
     Detail detail = Detail::Auto;
     fs::path location; // Empty chooses a drive.
     std::vector<std::string> worlds{"Tamriel", "DLC2SolstheimWorld", "DLC01FalmerValley"};
@@ -61,7 +63,7 @@ struct Plan {
     std::vector<std::string> seasons; // win and aut, for a calendar. One for a fixed season.
     std::vector<std::string> worlds;
     std::vector<std::string> excludeWorlds;
-    bool discover{}, visited{}, automatic{true};
+    bool discover{}, allWorlds{}, visited{}, automatic{true};
     bool virtualTerrain{};
     std::uint32_t AtlasSize() const { return detail == Detail::High ? 512 : 256; }
     std::uint32_t GrassStride() const { return detail == Detail::High ? 1 : 3; }
@@ -90,6 +92,8 @@ Candidates LoadVisits(const fs::path& profile);
 void SaveVisits(const fs::path& profile, std::span<const Candidate> worlds);
 // Queues just the file write. Never calls the game or the cooker.
 bool QueueVisit(const fs::path& profile, const Candidate& world) noexcept;
+// Synchronous visit write for immediate background cooking so visited_worlds.txt is flushed first.
+bool RecordVisitNow(const fs::path& profile, const Candidate& world) noexcept;
 // Seasons of Skyrim's own setting: 0 off, 1 to 4 fixed, 5 by the calendar.
 std::vector<std::string> SeasonsToBake(std::string_view iniText);
 bool SimpleSnow(std::string_view prefsText);
