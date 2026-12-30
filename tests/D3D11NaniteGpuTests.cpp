@@ -9038,7 +9038,8 @@ TEST_CASE("A render-scale view inside display-size targets matches targets of it
             for (auto& t : s.surface) ctx->ClearRenderTargetView(t.rtv.Get(), marker);
             for (auto* t : {&s.depth[reversed], &s.copyDepth[reversed], &s.postDepth[reversed]})
                 ctx->ClearDepthStencilView(t->dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, farDepth, 7);
-            ctx->ClearUnorderedAccessViewFloat(s.hostDepthUav.Get(), marker);
+            const float farHost[4]{farDepth, farDepth, farDepth, farDepth};
+            ctx->ClearUnorderedAccessViewFloat(s.hostDepthUav.Get(), farHost);
             REQUIRE(s.r.RenderIntoExternalTargets(p));
             REQUIRE(s.r.NativeLightingResolved() == bool(p.nativeLighting));
         }
@@ -9679,5 +9680,209 @@ TEST_CASE("Uncropped complex grass halves V and CS complex+sphere grass avoids B
         CHECK(std::abs(treeAdj[1] - 1.5f * baseLuma) < 0.02f);
     }
     r.SetFoliageColorAdjust(1.f, 1.f, 1.f, 1.f);
+    CHECK(r.DrainDebugMessages().empty());
+}
+
+// Community Shaders' TerrainBlending pushes active-cell terrain vertices back in SceneDepth while
+// keeping un-offset closer terrain depth in BlendedDepthTexture (t17). NativeDepthCS must preserve
+// closer foreground depth already in HostCopy while still merging distant Nanite surfaces over sky.
+TEST_CASE("NativeDepthCS preserves closer host depth while merging distant Nanite surfaces", "[stage1][gpu][external]")
+{
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    test::MakeDevice(device, context);
+    auto* dev = device.Get();
+    auto* ctx = context.Get();
+    constexpr UINT w = 128, h = 128;
+
+    RendererConfig cfg;
+    cfg.width = w;
+    cfg.height = h;
+    cfg.enableTimestamps = false;
+    D3D11NaniteRenderer r;
+    std::string error;
+    REQUIRE(r.InitializeExternal(dev, ctx, cfg, StandaloneShaders(SNAN_SHADER_DIR), &error));
+
+    // One large opaque quad spanning both halves of the viewport at y = 600.
+    Scene sc;
+    {
+        SnanAsset wall{};
+        auto& mat = wall.materials.emplace_back();
+        mat.flags = kMaterialFlagDoubleSided;
+        mat.baseColor[0] = 0.6f; mat.baseColor[1] = 0.6f; mat.baseColor[2] = 0.6f; mat.baseColor[3] = 1.f;
+        const auto addV = [&](float x, float z) {
+            SnanGpuVertex v{};
+            v.pos[0] = x; v.pos[1] = 0.f; v.pos[2] = z;
+            v.octNormal = EncodeOctahedralSnorm16(0.f, -1.f, 0.f);
+            v.octTangent = EncodeOctahedralSnorm16(1.f, 0.f, 0.f);
+            v.uvHalf = PackHalf2(0.5f, 0.5f);
+            v.colorRgba8 = 0xffffffffu;
+            wall.vertices.push_back(v);
+        };
+        addV(-400.f, -400.f); addV(400.f, -400.f); addV(400.f, 400.f); addV(-400.f, 400.f);
+        wall.packedTriangles = {0u | (1u << 8) | (2u << 16), 0u | (2u << 8) | (3u << 16)};
+
+        SnanGpuGroup g{};
+        g.radius = 600.f;
+        g.error = FLT_MAX;
+        g.clusterCount = 1u;
+        wall.groups.push_back(g);
+
+        SnanGpuCluster c{};
+        c.radius = 600.f;
+        c.aabbMin[0] = -400.f; c.aabbMin[1] = -1.f; c.aabbMin[2] = -400.f;
+        c.aabbMax[0] =  400.f; c.aabbMax[1] =  1.f; c.aabbMax[2] =  400.f;
+        c.refinedGroup = -1;
+        c.packedCounts = PackClusterCounts(4u, 2u);
+        c.packedMeta = PackClusterMeta(0u, 0u, kClusterFlagDoubleSided);
+        c.packedCone = 0x7F000000u;
+        wall.clusters.push_back(c);
+
+        SnanSubmeshRecord sub{};
+        sub.groupCount = 1u;
+        sub.clusterCount = 1u;
+        sub.levelCount = 1u;
+        std::memcpy(sub.aabbMin, c.aabbMin, sizeof(c.aabbMin));
+        std::memcpy(sub.aabbMax, c.aabbMax, sizeof(c.aabbMax));
+        wall.submeshes.push_back(sub);
+        std::memcpy(wall.aabbMin, c.aabbMin, sizeof(c.aabbMin));
+        std::memcpy(wall.aabbMax, c.aabbMax, sizeof(c.aabbMax));
+        wall.boundingSphere[3] = 600.f;
+        sc.assets.push_back(std::move(wall));
+
+        SceneInstance inst{};
+        inst.assetIndex = 0;
+        XMStoreFloat4x4(&inst.world, XMMatrixTranslation(0.f, 600.f, 0.f));
+        sc.instances.push_back(inst);
+    }
+    REQUIRE(UploadScene(r, sc, &error));
+
+    TempDir host("snan_native_depth_merge");
+    WriteTestHostShaders(host.path / "Common");
+    REQUIRE(r.LoadNativeLighting(std::filesystem::path(PROJECT_ROOT) / "src/viewer", host.path, &error));
+
+    const auto color = MakeColorTarget(dev, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    SimTarget surface[7];
+    NativeLightingInputs native;
+    native.targets[0] = color.rtv.Get();
+    for (int i = 0; i < 7; ++i) {
+        surface[i] = MakeColorTarget(dev, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        native.targets[i + 1] = surface[i].rtv.Get();
+    }
+    const float shared[37 * 4]{};
+    const D3D11_BUFFER_DESC cbd{sizeof(shared), D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    const D3D11_SUBRESOURCE_DATA initCb{shared, 0, 0};
+    REQUIRE(SUCCEEDED(dev->CreateBuffer(&cbd, &initCb, &native.constants[5])));
+
+    const CD3D11_TEXTURE2D_DESC hd(DXGI_FORMAT_R32_FLOAT, w, h, 1, 1, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS);
+    SimTarget hostDepth;
+    REQUIRE(SUCCEEDED(dev->CreateTexture2D(&hd, nullptr, &hostDepth.tex)));
+    REQUIRE(SUCCEEDED(dev->CreateShaderResourceView(hostDepth.tex.Get(), nullptr, &hostDepth.srv)));
+    native.textures[17] = hostDepth.srv;
+
+    // Tiny helper VS that stamps a constant depth across the left half of a DSV using viewport MinDepth == MaxDepth.
+    const char* vsSrc =
+        "float4 main(uint id : SV_VertexID) : SV_Position {"
+        " return float4(id == 2 ? 3.0 : -1.0, id == 1 ? 3.0 : -1.0, 0.0, 1.0); }";
+    ComPtr<ID3DBlob> vsBlob;
+    REQUIRE(SUCCEEDED(D3DCompile(vsSrc, std::strlen(vsSrc), nullptr, nullptr, nullptr, "main", "vs_5_0", 0, 0, &vsBlob, nullptr)));
+    ComPtr<ID3D11VertexShader> stampVs;
+    REQUIRE(SUCCEEDED(dev->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &stampVs)));
+    D3D11_DEPTH_STENCIL_DESC alwaysDesc{};
+    alwaysDesc.DepthEnable = TRUE;
+    alwaysDesc.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+    alwaysDesc.DepthFunc = D3D11_COMPARISON_ALWAYS;
+    ComPtr<ID3D11DepthStencilState> dsAlways;
+    REQUIRE(SUCCEEDED(dev->CreateDepthStencilState(&alwaysDesc, &dsAlways)));
+
+    std::uint64_t frame = 0;
+    for (const bool reversed : {true, false}) {
+        CAPTURE(reversed);
+        const auto depth = MakeDepthTarget(dev, w, h, reversed);
+        const float farDepth = reversed ? 0.f : 1.f;
+        // Left half simulates TerrainBlending: SceneDepth is pushed back (zOffset) while HostCopy holds true closer
+        // foreground terrain (zTrue). Right half is open sky (farDepth) so distant Nanite at y = 600 wins.
+        const float zOffset = reversed ? 0.25f : 0.75f;
+        const float zTrue   = reversed ? 0.35f : 0.65f;
+
+        const float clear[4]{};
+        ctx->ClearRenderTargetView(color.rtv.Get(), clear);
+        for (auto& s : surface) ctx->ClearRenderTargetView(s.rtv.Get(), clear);
+        ctx->ClearDepthStencilView(depth.dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, farDepth, 0);
+
+        const D3D11_VIEWPORT leftVp{0.f, 0.f, float(w / 2), float(h), zOffset, zOffset};
+        ctx->OMSetRenderTargets(0, nullptr, depth.dsv.Get());
+        ctx->OMSetDepthStencilState(dsAlways.Get(), 0);
+        ctx->RSSetViewports(1, &leftVp);
+        ctx->RSSetState(nullptr);
+        ctx->IASetInputLayout(nullptr);
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->VSSetShader(stampVs.Get(), nullptr, 0);
+        ctx->PSSetShader(nullptr, nullptr, 0);
+        ctx->Draw(3, 0);
+        ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        ctx->OMSetDepthStencilState(nullptr, 0);
+        ctx->VSSetShader(nullptr, nullptr, 0);
+
+        std::vector<float> initialHost(std::size_t(w) * h, farDepth);
+        for (UINT y = 0; y < h; ++y)
+            for (UINT x = 0; x < w / 2; ++x)
+                initialHost[std::size_t(y) * w + x] = zTrue;
+        ctx->UpdateSubresource(hostDepth.tex.Get(), 0, nullptr, initialHost.data(), w * static_cast<UINT>(sizeof(float)), 0);
+
+        ExternalRenderParams p{};
+        p.mainFrameNumber = ++frame;
+        p.rtWidth = w;
+        p.rtHeight = h;
+        p.viewport = {0.f, 0.f, float(w), float(h), 0.f, 1.f};
+        const auto view = XMMatrixLookToRH(XMVectorZero(), XMVectorSet(0, 1, 0, 0), XMVectorSet(0, 0, 1, 0));
+        const auto proj = XMMatrixPerspectiveFovRH(.7f, 1.f, reversed ? 20000.f : 15.f, reversed ? 15.f : 20000.f);
+        p.view = Store(view);
+        p.viewProj = p.viewProjUnjittered = p.prevViewProj = p.prevViewProjUnjittered = Store(view * proj);
+        p.projY = XMVectorGetY(proj.r[1]);
+        p.mainRTV = color.rtv.Get();
+        p.skyrimDSV = depth.dsv.Get();
+        p.skyrimDepthSRV = depth.srv.Get();
+        p.nativeLighting = &native;
+        p.enableHiZ = false;
+        r.InvalidateExternalHistory();
+        REQUIRE(r.RenderIntoExternalTargets(p));
+        REQUIRE(r.NativeLightingResolved());
+
+        const auto hostWords = ReadTexels32(dev, ctx, hostDepth.tex.Get());
+        const auto sceneWords = ReadTexels32(dev, ctx, depth.tex.Get());
+        const auto readFloat = [](std::uint32_t bits) {
+            float f{};
+            std::memcpy(&f, &bits, sizeof(f));
+            return f;
+        };
+        const auto sceneDepthAt = [&](std::size_t px) {
+            return reversed ? readFloat(sceneWords[px * 2u]) : float(sceneWords[px] & 0xFFFFFFu) / float(0xFFFFFFu);
+        };
+
+        std::size_t leftChecked{}, rightChecked{};
+        for (UINT y = 4; y < h - 4; ++y) {
+            for (UINT x = 4; x < w / 2 - 4; ++x) {
+                const std::size_t px = std::size_t(y) * w + x;
+                const float hz = readFloat(hostWords[px]);
+                const float sz = sceneDepthAt(px);
+                // Foreground terrain occluded Nanite in SceneDepth, and HostCopy kept zTrue without downgrading to zOffset.
+                REQUIRE(std::fabs(sz - zOffset) < 1e-4f);
+                REQUIRE(std::fabs(hz - zTrue) < 1e-6f);
+                ++leftChecked;
+            }
+            for (UINT x = w / 2 + 4; x < w - 4; ++x) {
+                const std::size_t px = std::size_t(y) * w + x;
+                const float hz = readFloat(hostWords[px]);
+                const float sz = sceneDepthAt(px);
+                // Open-sky half merged distant Nanite depth into both SceneDepth and HostCopy.
+                REQUIRE((reversed ? (sz > 0.01f && sz < 0.10f) : (sz < 0.99f && sz > 0.90f)));
+                REQUIRE(std::fabs(hz - sz) < 1e-4f);
+                ++rightChecked;
+            }
+        }
+        CHECK(leftChecked > 5000u);
+        CHECK(rightChecked > 5000u);
+    }
     CHECK(r.DrainDebugMessages().empty());
 }

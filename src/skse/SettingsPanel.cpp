@@ -25,6 +25,9 @@ std::chrono::steady_clock::time_point lastFrame{};
 ImVec2 pointer{-1, -1};
 float uiScale{};
 autocook::Detail chosenDetail{};
+bool chosenAllWorlds{};
+bool inheritedAllWorlds{};
+bool chosenInGameCook{true};
 bool readChoices{};
 
 ImGuiKey Translate(std::uint32_t scan) {
@@ -156,18 +159,18 @@ void Style(float scale) {
     style.MouseCursorScale = scale;
 }
 
-bool Begin(ID3D11Device* device, ID3D11DeviceContext* context, float width, float height) {
+bool Begin(ID3D11Device* device, ID3D11DeviceContext* context, float width, float height, bool interactive) {
     if (!gui) {
         IMGUI_CHECKVERSION();
         gui = ImGui::CreateContext();
         ImGui::SetCurrentContext(gui);
         auto& io = ImGui::GetIO();
         io.IniFilename = io.LogFilename = nullptr;
-        io.MouseDrawCursor = true;
         io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     }
     ImGui::SetCurrentContext(gui);
     auto& io = ImGui::GetIO();
+    io.MouseDrawCursor = interactive;
     const float scale = std::clamp(height / 1080.f, .8f, 3.f);
     if (guiDevice != device || std::abs(scale - uiScale) > .01f) {
         if (guiDevice) ImGui_ImplDX11_Shutdown();
@@ -191,8 +194,8 @@ bool Begin(ID3D11Device* device, ID3D11DeviceContext* context, float width, floa
     const auto now = std::chrono::steady_clock::now();
     io.DeltaTime = std::clamp(std::chrono::duration<float>(now - lastFrame).count(), .0001f, .1f);
     lastFrame = now;
-    if (pointer.x < 0) pointer = {width / 2, height / 2};
-    {
+    if (interactive) {
+        if (pointer.x < 0) pointer = {width / 2, height / 2};
         const std::scoped_lock guard(input.lock);
         pointer.x = std::clamp(pointer.x + std::exchange(input.x, 0.f) * scale, 0.f, width - 1);
         pointer.y = std::clamp(pointer.y + std::exchange(input.y, 0.f) * scale, 0.f, height - 1);
@@ -270,6 +273,13 @@ void Contents(const SettingsPanel::View& v, SettingsPanel::Result& r) {
             ImGui::TextDisabled("Loaded cells left to Skyrim%s", s.autoNativeGrassLimit ? " (auto)" : "");
         Hint("Auto follows the game's grass fade and each plant's alpha test.\n"
              "Set NativeGrassLimit in SkyrimNanite_Custom.ini to override it.");
+        if (!v.ngioWarning.empty()) {
+            ImGui::PushStyleColor(ImGuiCol_Text, {1.f, .82f, .35f, 1.f});
+            ImGui::PushTextWrapPos(0);
+            ImGui::TextUnformatted(v.ngioWarning.c_str());
+            ImGui::PopTextWrapPos();
+            ImGui::PopStyleColor();
+        }
     }
     toggle("Distant fires and waterfalls", s.enableDistantFx, "EnableDistantFX", "Fires, smoke and waterfalls on distant buildings and cliffs.");
     toggle("Distant tree sway", s.treeSway, "TreeSway", "Sway distant 3D trees with Skyrim's live weather wind.");
@@ -367,7 +377,11 @@ void Contents(const SettingsPanel::View& v, SettingsPanel::Result& r) {
         Note("Saved in " + autocook::Utf8(v.startup.profile));
         const char* names[]{"Automatic", "High", "Balanced"};
         if (!readChoices) {
-            chosenDetail = autocook::Settings::Load(v.startup.ini, v.startup.own).detail;
+            const auto cs = autocook::Settings::Load(v.startup.ini, v.startup.own);
+            chosenDetail = cs.detail;
+            chosenAllWorlds = cs.allWorlds;
+            inheritedAllWorlds = autocook::Settings::Load(v.startup.ini, {}).allWorlds;
+            chosenInGameCook = cs.inGameCook;
             readChoices = true;
         }
         int detail = int(chosenDetail);
@@ -378,6 +392,41 @@ void Contents(const SettingsPanel::View& v, SettingsPanel::Result& r) {
         }
         Hint("High keeps full textures and all grass, for cards with 10 GB or more. Balanced needs less video memory.\n"
              "Automatic looks at your card. A change is built at the next launch.");
+        if (ImGui::Checkbox("Build all modded worldspaces", &chosenAllWorlds))
+            r.changes.push_back({"Cache", "Worlds", chosenAllWorlds ? "all" : (inheritedAllWorlds ? "auto" : "")});
+        Hint("Cook every eligible outdoor modded worldspace in your load order on the next launch (sets Worlds=all).\n"
+             "Off restores your INI default (Worlds=auto or any custom Worlds= list in SkyrimNanite_Custom.ini).");
+        if (ImGui::Checkbox("Build visited worlds in background", &chosenInGameCook))
+            r.changes.push_back({"Cache", "AutoCookInGame", OnOff(chosenInGameCook)});
+        Hint("When entering an unbuilt modded worldspace, cook it quietly in the background (CPU-only atlas, 0 VRAM)\n"
+             "and load it live once finished. Requires 6 GB free RAM; otherwise falls back to next launch.");
+        if (v.liveCook.running) {
+            Note(std::format("Building {}: {}", v.liveCook.worldName, v.liveCook.step));
+            ImGui::ProgressBar(float(v.liveCook.percent) / 100.f, {-1.f, 0.f});
+        }
+        if (v.unbuiltWorlds && !v.unbuiltWorlds->empty()) {
+            const auto header = std::format("Modded worldspaces ({} unbuilt)###UnbuiltWorlds", v.unbuiltWorlds->size());
+            if (ImGui::CollapsingHeader(header.c_str())) {
+                ImGui::BeginChild("UnbuiltWorldsList", {0.f, std::min(180.f * uiScale, float(v.unbuiltWorlds->size()) * 32.f * uiScale + 12.f)}, true);
+                for (std::size_t i = 0; i < v.unbuiltWorlds->size(); ++i) {
+                    const auto& w = (*v.unbuiltWorlds)[i];
+                    ImGui::PushID(int(i));
+                    ImGui::BeginDisabled(v.liveCook.running);
+                    if (ImGui::SmallButton("Build now")) r.cookWorldNow = w;
+                    ImGui::EndDisabled();
+                    Hint("Cook this worldspace in the background right now (no restart needed).");
+                    ImGui::SameLine();
+                    if (ImGui::SmallButton("Next launch")) r.queueWorldNext = w;
+                    Hint("Queue this worldspace to build automatically on your next Skyrim launch.");
+                    ImGui::SameLine();
+                    ImGui::Text("%s", w.editor.c_str());
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("(%s)", w.owner.c_str());
+                    ImGui::PopID();
+                }
+                ImGui::EndChild();
+            }
+        }
         if (v.rebuildAsked) {
             Note("A new build starts with the next launch.");
             if (ImGui::Button("Keep the current build")) r.keepBuild = true;
@@ -386,7 +435,10 @@ void Contents(const SettingsPanel::View& v, SettingsPanel::Result& r) {
     }
 
     ImGui::Separator();
-    if (ImGui::Button("Undo my changes")) r.reset = true;
+    if (ImGui::Button("Undo my changes")) {
+        r.reset = true;
+        readChoices = false;
+    }
     Hint("Goes back to SkyrimNanite.ini, and to your SkyrimNanite_Custom.ini if you have one.");
     ImGui::SameLine();
     if (ImGui::Button("Close")) open.store(false);
@@ -430,7 +482,7 @@ SettingsPanel::Result SettingsPanel::Draw(ID3D11Device* device, ID3D11DeviceCont
     if (!resource || FAILED(resource.As(&texture))) return result;
     D3D11_TEXTURE2D_DESC desc{};
     texture->GetDesc(&desc);
-    if (!Begin(device, context, float(desc.Width), float(desc.Height))) {
+    if (!Begin(device, context, float(desc.Width), float(desc.Height), true)) {
         open.store(false);
         spdlog::warn("[Panel] The settings window is not available on this device");
         return result;
@@ -443,6 +495,28 @@ SettingsPanel::Result SettingsPanel::Draw(ID3D11Device* device, ID3D11DeviceCont
     context->OMSetRenderTargets(1, &target, nullptr);
     ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
     return result;
+}
+
+void SettingsPanel::DrawToast(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11RenderTargetView* target, std::string_view message) {
+    if (message.empty() || !device || !context || !target) return;
+    ComPtr<ID3D11Resource> resource;
+    ComPtr<ID3D11Texture2D> texture;
+    target->GetResource(&resource);
+    if (!resource || FAILED(resource.As(&texture))) return;
+    D3D11_TEXTURE2D_DESC desc{};
+    texture->GetDesc(&desc);
+    if (!Begin(device, context, float(desc.Width), float(desc.Height), false)) return;
+    ImGui::SetNextWindowPos({20.f * uiScale, 20.f * uiScale}, ImGuiCond_Always);
+    ImGui::SetNextWindowBgAlpha(0.78f);
+    constexpr ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                                       ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
+                                       ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs;
+    if (ImGui::Begin("##SkyrimNaniteToast", nullptr, flags))
+        ImGui::TextUnformatted(message.data(), message.data() + message.size());
+    ImGui::End();
+    ImGui::Render();
+    context->OMSetRenderTargets(1, &target, nullptr);
+    ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
 }
 
 void SettingsPanel::Shutdown() {

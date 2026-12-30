@@ -19,6 +19,12 @@ class D3D11StateGuard {
     std::array<Microsoft::WRL::ComPtr<ID3D11RenderTargetView>, D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT> targets_;
     Microsoft::WRL::ComPtr<ID3D11DepthStencilView> depth_;
     Microsoft::WRL::ComPtr<ID3D11DepthStencilState> depthState_;
+    Microsoft::WRL::ComPtr<ID3D11BlendState> blendState_;
+    Microsoft::WRL::ComPtr<ID3D11RasterizerState> rasterizer_;
+    std::array<D3D11_VIEWPORT, D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> viewports_{};
+    UINT viewportCount_{D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE};
+    float blendFactor_[4]{};
+    UINT sampleMask_{0xFFFFFFFFu};
     UINT stencil_{};
     bool hasOutputs_{};
 

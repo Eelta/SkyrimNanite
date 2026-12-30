@@ -19,6 +19,8 @@ struct BakeRequest {
     std::string rebuiltFor;
     std::uint64_t key{};
     Candidates additions; // A validated visit-only update. Keep the current build in place.
+    bool background{};          // In-game quiet cook: below-normal priority, sequential worlds, WARP atlas.
+    std::uint32_t maxThreads{}; // Optional --threads cap forwarded to snan_cook_world.
 };
 struct BakeProgress {
     std::string step;
@@ -32,8 +34,11 @@ struct BakeResult {
 };
 // report is called from this thread. A stop request ends the running tool and removes everything unfinished.
 BakeResult Bake(const BakeRequest& request, const std::function<void(const BakeProgress&)>& report, std::stop_token stop);
-// Publish only completed additions and retire the attempted candidates for this build.
-void PublishAdditions(const fs::path& build, const fs::path& staged, std::span<const Candidate> attempted);
+// Publish only completed additions. Foreground builds retire failed optional worlds so broken mods
+// do not prompt every launch; in-game background cooks (keepFailed=true) retain failed candidates
+// so a transient RAM/disk failure is retried at the next foreground launch.
+void PublishAdditions(const fs::path& build, const fs::path& staged, std::span<const Candidate> attempted,
+                      bool keepFailed = false);
 
 // The tools print "Building: <step>" and "Progress: <0 to 1>". Turns those into one fraction of a whole cook.
 class CookSteps {

@@ -509,8 +509,9 @@ namespace snan::viewer
         // Slot 17 is the depth the renderer's own screen passes read.
         ComPtr<ID3D11Resource> resource;
         ComPtr<ID3D11Texture2D> copy, scene;
+        auto* shader = m_csNativeDepth[p.ReversedSceneDepth() ? 1 : 0].Get();
         const auto& bound = p.nativeLighting->textures[17];
-        if (!m_csNativeDepth || !bound) return;
+        if (!shader || !bound) return;
         bound->GetResource(&resource);
         if (FAILED(resource.As(&copy))) return;
         p.skyrimDSV->GetResource(resource.ReleaseAndGetAddressOf());
@@ -540,7 +541,7 @@ namespace snan::viewer
         ID3D11ShaderResourceView* views[]{m_depthSrv.Get(), m_native.sceneDepthSrv.Get()};
         m_context->CSSetShaderResources(0, 2, views);
         m_context->CSSetUnorderedAccessViews(0, 1, m_native.hostCopyUav.GetAddressOf(), nullptr);
-        m_context->CSSetShader(m_csNativeDepth.Get(), nullptr, 0);
+        m_context->CSSetShader(shader, nullptr, 0);
         m_context->Dispatch((static_cast<UINT>(p.viewport.Width) + 7) / 8, (static_cast<UINT>(p.viewport.Height) + 7) / 8, 1);
         ID3D11ShaderResourceView* noViews[2]{};
         ID3D11UnorderedAccessView* noUav{};

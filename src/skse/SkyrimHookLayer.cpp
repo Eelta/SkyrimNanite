@@ -626,6 +626,9 @@ struct Runtime {
     Startup startup;
     autocook::Candidates visitCandidates;
     std::uint32_t checkedVisit{};
+    std::string ngioWarning;
+    bool inGameCookEnabled{true};
+    LiveWorldCooker liveCook;
     GroundNoiseSwap groundNoise;
     std::optional<bool> lastGroundNoiseWanted;
     bool groundShadowsAtStart{}, rebuildAsked{}, inputInstalled{}, presentInstalled{};
@@ -995,8 +998,22 @@ void UpdateLighting(bool outdoors) {
     }
 }
 void DrawPanel() {
-    if (!SettingsPanel::Open() || !runtime.haveDevice || runtime.stopped) {
+    if (!runtime.haveDevice || runtime.stopped) {
         runtime.preview = {};
+        return;
+    }
+    const auto liveCookStatus = runtime.liveCook.Snapshot();
+    const bool panelOpen = SettingsPanel::Open();
+    if (!panelOpen) {
+        runtime.preview = {};
+        if (liveCookStatus.toast.empty()) return;
+        auto* renderer = Renderer::GetSingleton();
+        auto* target = renderer ? reinterpret_cast<ID3D11RenderTargetView*>(
+                                      renderer->GetRuntimeData().renderTargets[RE::RENDER_TARGETS::kFRAMEBUFFER].RTV) : nullptr;
+        if (!target) return;
+        D3D11StateGuard guard(runtime.pass);
+        if (!guard) return;
+        SettingsPanel::DrawToast(runtime.device.Get(), runtime.context.Get(), target, liveCookStatus.toast);
         return;
     }
     auto* renderer = Renderer::GetSingleton();
@@ -1017,11 +1034,26 @@ void DrawPanel() {
                                      {runtime.FrameSettings(), runtime.startup, runtime.backend->IsDatasetReady(), runtime.rebuildAsked,
                                       runtime.groundNoise.Available(), runtime.groundShadowsAtStart, std::move(stale),
                                       runtime.backend->MainRasterStatus(),
-                                      LightingFallback::Describe(runtime.lighting.Current(), NativeLightingError())});
+                                      LightingFallback::Describe(runtime.lighting.Current(), NativeLightingError()),
+                                      runtime.ngioWarning, &runtime.visitCandidates, liveCookStatus});
     }
     runtime.preview = result.preview;
     if (result.toggle) ToggleRenderer();
-    if (result.reset || !result.changes.empty()) SaveChoices(result);
+    if (result.reset || !result.changes.empty()) {
+        SaveChoices(result);
+        runtime.inGameCookEnabled = autocook::Settings::Load(runtime.startup.ini, runtime.startup.own).inGameCook;
+    }
+    if (result.cookWorldNow) {
+        const auto chosen = *result.cookWorldNow;
+        runtime.liveCook.Start(runtime.startup, chosen);
+        std::erase_if(runtime.visitCandidates, [&](const auto& c) { return c.SameWorld(chosen); });
+    }
+    if (result.queueWorldNext) {
+        const auto chosen = *result.queueWorldNext;
+        if (!autocook::QueueVisit(runtime.startup.profile, chosen))
+            spdlog::warn("[Panel] Could not queue visit to {}", chosen.editor);
+        std::erase_if(runtime.visitCandidates, [&](const auto& c) { return c.SameWorld(chosen); });
+    }
     if (result.debugMode) {
         runtime.settings.debugMode = *result.debugMode;
         freezeHandoffOnLoad.store(photo::FreezeOnLoad(runtime.settings));
@@ -2521,6 +2553,7 @@ void PrepareFrame() {
         if (runtime.haveDevice)
             runtime.backend->OnShutdown();
         SettingsPanel::Shutdown();
+        runtime.liveCook.Stop();
         runtime.groundNoise.Shutdown();
         runtime.lastGroundNoiseWanted.reset();
         runtime.ClearSnowCoverSrvs();
@@ -2603,16 +2636,18 @@ void PrepareFrame() {
         shadow::KeepExteriorWarm(runtime.worldId.value_or(0) != 0, world != nullptr, tes && tes->interiorCell, mainMenu,
                                  loading, runtime.nullExteriorFrames);
     const bool entering = !inactive && runtime.worldId.value_or(0) && !id && tes && tes->interiorCell;
+    const bool hotLoaded = id && runtime.liveCook.ConsumeReady(id);
+    if (hotLoaded) spdlog::info("[Cache] Hot-loading newly built worldspace {:08X} live", id);
     // Seasons change at loading screens only, like the game's own distance.
     bool seasonChanged = false;
     // The game can finish a loading screen without drawing a frame, so count them too.
     const auto screen = loadingScreens.load();
-    if (id && (loading || runtime.worldId != id || runtime.seasonScreen != screen)) {
+    if (id && (loading || hotLoaded || runtime.worldId != id || runtime.seasonScreen != screen)) {
         runtime.seasonScreen = screen;
         Progress(Phase::Season);
         const auto current = CurrentSeason();
         const auto season = runtime.settings.seasons ? current : 0u;
-        if (season != runtime.season || runtime.worldId != id)
+        if (season != runtime.season || runtime.worldId != id || hotLoaded)
             seasonChanged = runtime.backend->SetSeason(id, SeasonTracker::Folder(season));
         if (runtime.activeAtStart && season != runtime.season) activecell::Invalidate();
         runtime.season = season;
@@ -2622,8 +2657,8 @@ void PrepareFrame() {
     // Limit DXGI queries to entry, exit and occasional checks indoors.
     const bool checkBudget = entering || (runtime.interiorReturn && (id || runtime.frameNumber % 120 == 0));
     const bool discard = inactive || !runtime.settings.enabled || (checkBudget && !runtime.perf.CanKeepExterior(id != 0));
-    const bool gridOnly = id && runtime.worldId == id && runtime.gridWorldId != gridId && !seasonChanged;
-    if (runtime.haveDevice && (gridOnly || (!keepWarm && runtime.worldId != id) || (runtime.interiorReturn && discard) ||
+    const bool gridOnly = !hotLoaded && id && runtime.worldId == id && runtime.gridWorldId != gridId && !seasonChanged;
+    if (runtime.haveDevice && (gridOnly || hotLoaded || (!keepWarm && runtime.worldId != id) || (runtime.interiorReturn && discard) ||
                                (seasonChanged && runtime.worldId == id))) {
         ClearShadowScene();
         parentTracking = {};
@@ -2673,9 +2708,14 @@ void PrepareFrame() {
         auto& candidates = runtime.visitCandidates;
         const auto visit = std::ranges::find(candidates, gridId, &autocook::Candidate::id);
         if (visit != candidates.end()) {
-            if (!autocook::QueueVisit(runtime.startup.profile, *visit))
-                spdlog::warn("[Cache] Could not queue visit to {}", visit->editor);
+            const auto chosen = *visit;
             candidates.erase(visit);
+            if (runtime.inGameCookEnabled && runtime.startup.automatic && !runtime.startup.cache.empty() &&
+                !runtime.liveCook.Running()) {
+                (void)runtime.liveCook.Start(runtime.startup, chosen);
+            } else if (!autocook::QueueVisit(runtime.startup.profile, chosen)) {
+                spdlog::warn("[Cache] Could not queue visit to {}", chosen.editor);
+            }
         }
     }
     if (runtime.firstGridDraw && runtime.exteriorFrame && runtime.gridStart == std::chrono::steady_clock::time_point{}) {
@@ -4797,20 +4837,26 @@ void ShadeNativeSun(const ShadowCamera& camera, bool ground) {
 }
 
 // The game keeps two centres and never gets past the older one: the ground ahead stays coarse for a
-// whole cell too long and then switches at once. Give it the same moving point for both.
-void FadeGround() {
-    static GroundFade fade;
-    static RE::NiPoint2 target{}, shown{};
-    static bool ours{};
+// whole cell too long and then switches at once. Give it the same moving point for both, unless an
+// external controller (such as CS / Bottled Shaders' LODBlendRingFix) is already moving it smoothly.
+void FadeGround(bool active) {
+    static GroundFadeSession session;
+    static bool loggedYield{};
+    if (!active && !session.NeedsInactiveStep()) return;
     auto& s = RE::BSShaderManager::State::GetSingleton();
-    if (!ours || s.gridArrayCenter != shown) target = s.gridArrayCenter; // the game moved on
-    if (runtime.settings.groundFadeSeconds > 0.f) {
-        const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-        const auto at = fade.Update(target.x, target.y, now, runtime.settings.groundFadeSeconds);
-        s.oldGridArrayCenter = s.gridArrayCenter = shown = {at.x, at.y};
-        ours = true;
-    } else if (std::exchange(ours, false)) {
-        s.oldGridArrayCenter = s.gridArrayCenter = target;
+    GroundFadeSession::State state{
+        {s.oldGridArrayCenter.x, s.oldGridArrayCenter.y},
+        {s.gridArrayCenter.x, s.gridArrayCenter.y},
+        s.gridArrayLerpStart,
+    };
+    const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    const auto outcome = session.Step(state, active, now, runtime.settings.groundFadeSeconds, runtime.lighting.CommunityShaders());
+    if (outcome == GroundFadeSession::Outcome::Fading || outcome == GroundFadeSession::Outcome::Restored) {
+        s.oldGridArrayCenter = {state.oldCenter.x, state.oldCenter.y};
+        s.gridArrayCenter = {state.center.x, state.center.y};
+    } else if (outcome == GroundFadeSession::Outcome::Yielded && !std::exchange(loggedYield, true)) {
+        spdlog::info("[GroundFade] external grid-center controller detected ({:.1f}, {:.1f}); yielding",
+                     state.center.x, state.center.y);
     }
 }
 
@@ -4821,11 +4867,11 @@ std::atomic<ShadowMasksFn> origShadowMasks{};
 void ShadowMasks(bool a_arg) {
     origShadowMasks.load()(a_arg);
     if (renderThread.load(std::memory_order_relaxed) != ::GetCurrentThreadId() ||
-        !runtime.settings.enabled || !runtime.haveDevice || !runtime.context || runtime.stopped || runtime.inInterior ||
-        !runtime.worldId.value_or(0) || Transitioning())
+        !runtime.haveDevice || !runtime.context || runtime.stopped)
         return;
-    if (runtime.enb.frame.active && runtime.settings.groundShadows) shadowMaskFrame = runtime.frameNumber;
-    FadeGround();
+    const bool active = runtime.settings.enabled && !runtime.inInterior && runtime.worldId.value_or(0) != 0 && !Transitioning();
+    if (active && runtime.enb.frame.active && runtime.settings.groundShadows) shadowMaskFrame = runtime.frameNumber;
+    FadeGround(active);
 }
 void InstallShadowMaskHook() {
     bool chained{};
@@ -5484,6 +5530,7 @@ void InstallLateHooks() {
                      plugins.commonOrder);
         const auto& startup = runtime.startup;
         const auto cacheSettings = autocook::Settings::Load(startup.ini, startup.own);
+        runtime.inGameCookEnabled = cacheSettings.inGameCook;
         if (!startup.cache.empty() && !runtime.settings.benchmarkReferenceOnly && cacheSettings.automatic &&
             cacheSettings.discover && cacheSettings.visited) {
             for (const auto& w : autocook::LoadCandidates(startup.cache)) {
@@ -5493,6 +5540,16 @@ void InstallLateHooks() {
                 if (slot < files.size() && files[slot] == PluginName(w.owner) &&
                     !runtime.backend->HasWorld(w.id))
                     runtime.visitCandidates.push_back(w);
+            }
+        }
+        if (::GetModuleHandleW(L"GrassControl.dll") || ::GetModuleHandleW(L"NetScriptFramework.Runtime.dll")) {
+            const auto dataRoot = startup.gameFolder.empty() ? std::filesystem::path(L"Data") : (startup.gameFolder / L"Data");
+            std::string ngioIni = autocook::ReadText(dataRoot / L"SKSE/Plugins/GrassControl.ini");
+            if (ngioIni.empty()) ngioIni = autocook::ReadText(dataRoot / L"NetScriptFramework/Plugins/GrassControl.config.txt");
+            if (!ngioIni.empty()) {
+                runtime.ngioWarning = DetectNgioExtendedGrassOverlap(ngioIni);
+                if (!runtime.ngioWarning.empty() && runtime.settings.enableDistantGrass)
+                    spdlog::warn("[Grass] {}", runtime.ngioWarning);
             }
         }
         runtime.backend->SetLoadedPlugins(std::move(full), std::move(light));

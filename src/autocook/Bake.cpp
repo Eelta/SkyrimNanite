@@ -145,7 +145,8 @@ public:
         start.hStdOutput = start.hStdError = rawWrite;
         PROCESS_INFORMATION info{};
         // The tools' own folder keeps a renderer mod's d3d11.dll in the game folder out of them.
-        if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr,
+        const DWORD flags = CREATE_NO_WINDOW | CREATE_SUSPENDED | (request_.background ? BELOW_NORMAL_PRIORITY_CLASS : 0);
+        if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, TRUE, flags, nullptr,
                             request_.tools.c_str(), &start, &info))
             fail(("Cannot start " + Utf8(exe)).c_str());
         Handle process(info.hProcess), thread(info.hThread);
@@ -290,11 +291,13 @@ std::vector<std::wstring> CookArguments(const BakeRequest& r, const std::string&
         for (const auto& season : r.plan.seasons) add(L"--with-season", text(season));
     add(L"--dark-ground-noise");
     if (!reuse.empty()) add(L"--reuse-cache", reuse.wstring(), L"--fast-reuse", L"--link-reuse");
+    if (r.maxThreads > 0) add(L"--threads", std::to_wstring(r.maxThreads));
     add(L"--out", out.wstring());
     return a;
 }
 
-void PublishAdditions(const fs::path& build, const fs::path& staged, std::span<const Candidate> attempted) {
+void PublishAdditions(const fs::path& build, const fs::path& staged, std::span<const Candidate> attempted,
+                      bool keepFailed) {
     // One rename per new world. Never move, copy, relink or delete existing worlds or seasons.
     auto remaining = LoadCandidates(build);
     std::erase_if(remaining, [&](const auto& w) {
@@ -302,7 +305,10 @@ void PublishAdditions(const fs::path& build, const fs::path& staged, std::span<c
         const auto dir = FromUtf8(std::format("{:08X}", w.id));
         if (present(staged / dir / L"world.ssrc") && !present(build / dir))
             retry([&](std::error_code& ec) { fs::rename(staged / dir, build / dir, ec); });
-        // Retire failures too. A new profile scan or manual rebuild will try them again.
+        // In-game background cooks keep failed worlds in visit_candidates.txt so the next
+        // foreground launch retries them instead of permanently dropping a transient failure.
+        if (keepFailed) return present(build / dir / L"world.ssrc");
+        // Foreground builds retire failures so broken optional worlds do not prompt on every launch.
         return true;
     });
     SaveCandidates(build, remaining);
@@ -428,7 +434,7 @@ BakeResult Bake(const BakeRequest& request, const std::function<void(const BakeP
         };
         const auto count = worlds.size();
         std::vector<std::string> problems(count);
-        if (count > 1 && roomy()) {
+        if (!request.background && count > 1 && roomy()) {
             // The smaller worlds take less time together than the first one, so they go beside it.
             std::mutex mutex;
             BakeProgress latest;
@@ -491,14 +497,18 @@ BakeResult Bake(const BakeRequest& request, const std::function<void(const BakeP
         record.finished = std::format("{:04}-{:02}-{:02} {:02}:{:02}", now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute);
         worker.CheckStop();
         if (extend) {
-            PublishAdditions(old, work, selection.cook);
+            PublishAdditions(old, work, selection.cook, request.background);
             removeAll(work);
         } else {
             if (surveyed && request.plan.visited) SaveCandidates(work, selection.remaining);
             retry([&](std::error_code& ec) { fs::rename(work, request.folder / FromUtf8(name), ec); });
         }
         SaveRecord(request.folder, record);
-        ClearRequests(request.folder);
+        // Visit-addition extensions never start with a rebuild request pending; preserve any
+        // rebuild.txt or mismatch request written while a background cook was running, while
+        // still clearing any older failed.ini record.
+        if (!extend) ClearRequests(request.folder);
+        else DeleteFileW((request.folder / L"failed.ini").c_str());
         if (surveyed && request.plan.visited) {
             try {
                 SaveVisits(request.folder, selection.visited);

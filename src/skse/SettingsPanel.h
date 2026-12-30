@@ -23,6 +23,8 @@ class SettingsPanel {
         Preview preview;
         bool toggle{}, rebuild{}, keepBuild{}, reset{};
         std::optional<std::uint32_t> debugMode;
+        std::optional<autocook::Candidate> cookWorldNow;
+        std::optional<autocook::Candidate> queueWorldNext;
     };
     struct View {
         const Config& settings;
@@ -34,6 +36,9 @@ class SettingsPanel {
         std::string stale;  // The build does not match the loaded game
         RasterStatus raster;
         std::string fallback; // Why the distance stays with the game although a build is there
+        std::string ngioWarning; // Non-empty when NGIO extended grass overlaps SkyrimNanite
+        const autocook::Candidates* unbuiltWorlds{}; // Discovered outdoor worlds not yet cooked
+        LiveWorldCooker::Status liveCook;
     };
     // Once, before other mods read input. False if the game has no input devices yet.
     static bool ListenToInput();
@@ -46,6 +51,8 @@ class SettingsPanel {
     static void SyncModifiers(bool foreground, bool ctrl, bool shift, bool alt);
     static void Toggle();
     static Result Draw(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11RenderTargetView* target, const View& view);
+    // Passive non-interactive corner pill shown during background modded-worldspace cooking.
+    static void DrawToast(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11RenderTargetView* target, std::string_view message);
     static void Shutdown();
 };
 } // namespace snan::skse

@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 
 project(
     SkyrimNanite
-    VERSION 0.3.2
+    VERSION 0.3.3
     LANGUAGES C CXX
 )
 
@@ -32,6 +32,25 @@ function(snan_add_version_info target description original_filename file_type)
         set(_rc_out "${CMAKE_CURRENT_BINARY_DIR}/version_info/${target}.rc")
         configure_file("${CMAKE_CURRENT_SOURCE_DIR}/cmake/VersionInfo.rc.in" "${_rc_out}" @ONLY)
         target_sources(${target} PRIVATE "${_rc_out}")
+    endif()
+    if(MSVC)
+        # Release PE hygiene: valid header CheckSum (/RELEASE), dead-code folding, ASLR/DEP.
+        target_link_options(${target} PRIVATE
+            $<$<CONFIG:Release>:/RELEASE>
+            $<$<CONFIG:Release>:/OPT:REF>
+            $<$<CONFIG:Release>:/OPT:ICF>
+            /DYNAMICBASE
+            /HIGHENTROPYVA
+            /NXCOMPAT
+        )
+        # Enable Control Flow Guard on standalone executables only (skip injected SKSE DLL for
+        # host/SKSE/Detours trampolines). Do NOT enable /CETCOMPAT: MO2 USVFS injects into
+        # SkyrimNaniteBuilder.exe and snan_cook_world.exe via SetThreadContext/ret stubs that
+        # Intel CET hardware shadow stacks reject.
+        if(NOT "${file_type}" STREQUAL "VFT_DLL")
+            target_compile_options(${target} PRIVATE $<$<CONFIG:Release>:/guard:cf>)
+            target_link_options(${target} PRIVATE $<$<CONFIG:Release>:/guard:cf> /CETCOMPAT:NO)
+        endif()
     endif()
 endfunction()
 
