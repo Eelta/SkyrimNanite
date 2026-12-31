@@ -6,6 +6,7 @@
 #include "PhotoCapture.h"
 #include "PhotoControls.h"
 #include "WaterReflection.h"
+#include "WorldMapPolicy.h"
 #include "pipeline/ProfileSources.h"
 #include "pipeline/StaticLightCache.h"
 #include "viewer/ParentVisibility.h"
@@ -117,8 +118,8 @@ std::string M44(const XMFLOAT4X4& m) {
 }
 void LogFrameDiagnostic(const SkyrimFrameSnapshot& f, const viewer::ExternalRenderParams& p, bool reflection) {
     const auto eyeRel = viewer::D3D11NaniteRenderer::EyeFromViewProj(f.viewProjMat);
-    spdlog::info("==== SkyrimNanite first {} exterior frame diagnostic (frame {}) ====",
-                 reflection ? "REFLECTION" : "MAIN", f.frameNumber);
+    spdlog::info("==== SkyrimNanite first {} frame diagnostic (frame {}) ====",
+                 reflection ? "REFLECTION" : (f.isWorldMap ? "WORLD MAP" : "MAIN exterior"), f.frameNumber);
     spdlog::info("  world={:08X} screen={}x{} rt={}x{} viewport=({}, {}, {}x{}, z {}..{}) drs={}x{}", f.worldspaceFormId,
                  f.screenWidth, f.screenHeight, f.rtWidth, f.rtHeight, f.viewport.TopLeftX, f.viewport.TopLeftY,
                  f.viewport.Width, f.viewport.Height, f.viewport.MinDepth, f.viewport.MaxDepth, f.drsScaleX,
@@ -168,7 +169,8 @@ void LogFrameDiagnostic(const SkyrimFrameSnapshot& f, const viewer::ExternalRend
                  f.activeCells ? f.activeCells->excludedCount : 0u, reflection, f.hasWaterReflectPlane,
                  f.waterReflectPlane.x, f.waterReflectPlane.y, f.waterReflectPlane.z, f.waterReflectPlane.w,
                  f.settings.debugMode, f.suppressedObjects, f.suppressedTrees, f.culledObjectLOD, f.culledTreeLOD,
-                 f.settings.errorThresholdPx, f.settings.enableHiZ);
+                 f.isWorldMap ? ResolveMapErrorThresholdPx(f.settings.errorThresholdPx) : f.settings.errorThresholdPx,
+                 f.settings.enableHiZ);
 }
 } // namespace
 
@@ -348,6 +350,8 @@ bool NaniteRuntimeBackend::SetSeason(std::uint32_t id, std::string_view season) 
 
 viewer::ExternalRenderParams NaniteRuntimeBackend::MakeRenderParams(const SkyrimFrameSnapshot& f, bool reflection) {
     viewer::ExternalRenderParams p;
+    const bool worldMap = !reflection && !f.isWaterReflectionPass && f.isWorldMap;
+    p.isWorldMap = worldMap;
     p.mainRTV = f.mainRTV;
     p.normalRTV = f.normalRTV;
     p.motionRTV = f.motionRTV;
@@ -356,53 +360,53 @@ viewer::ExternalRenderParams NaniteRuntimeBackend::MakeRenderParams(const Skyrim
         p.mainCopyRTV = f.mainCopyRTV;
         p.mainCopyDSV = f.mainCopyDSV;
         p.postZCopyDSV = f.postZCopyDSV;
-        p.lodWaterHeight = f.lodWaterHeight;
+        if (!worldMap) p.lodWaterHeight = f.lodWaterHeight;
     }
-    p.repairWaterHorizon = f.settings.repairWaterHorizon && p.postZCopyDSV && p.skyrimDSV && f.depthSRV &&
+    p.repairWaterHorizon = !worldMap && f.settings.repairWaterHorizon && p.postZCopyDSV && p.skyrimDSV && f.depthSRV &&
                            f.settings.UsesLitView();
-    p.sceneDepthHiZ = f.settings.sceneDepthHiZ && !reflection && !f.isWaterReflectionPass && f.depthSRV;
-    p.blendNearFog = f.blendNearFog && p.repairWaterHorizon && !reflection;
-    p.terrainShadows = f.settings.terrainShadows;
-    p.preserveNativeDepthTies = f.settings.preserveNativeDepthTies && !reflection && !f.isWaterReflectionPass &&
+    p.sceneDepthHiZ = !worldMap && f.settings.sceneDepthHiZ && !reflection && !f.isWaterReflectionPass && f.depthSRV;
+    p.blendNearFog = !worldMap && f.blendNearFog && p.repairWaterHorizon && !reflection;
+    p.terrainShadows = !worldMap && f.settings.terrainShadows;
+    p.preserveNativeDepthTies = !worldMap && f.settings.preserveNativeDepthTies && !reflection && !f.isWaterReflectionPass &&
                                 f.settings.syncMainCopies && f.settings.UsesLitView() && f.settings.distantRenderScale == 1.f &&
                                 p.mainRTV && p.skyrimDSV && f.mainColorSRV && f.depthSRV &&
                                 p.mainCopyRTV && p.mainCopyDSV && p.postZCopyDSV;
     const bool mainLit = !reflection && !f.isWaterReflectionPass && f.settings.UsesLitView();
-    p.nativeDetail = mainLit && f.settings.nativeDetail;
-    p.wideDetail = mainLit && f.settings.wideDetail;
-    p.predictiveStreaming = mainLit && f.settings.predictiveStreaming;
-    p.groundShadows = mainLit && f.settings.groundShadows;
-    p.distantSunShadows = p.groundShadows || (mainLit && f.settings.distantSunShadows);
-    p.parentLod = f.parentLod;
-    p.shadowOverlap = !f.parentLod && p.distantSunShadows && f.settings.shadowOverlap;
-    p.reuseGrass = !f.parentLod && mainLit && f.settings.reuseDistantGrass && !f.settings.benchmarkRun && !f.settings.captureFrame;
-    p.staticLights = mainLit && f.settings.staticLights;
+    p.nativeDetail = !worldMap && mainLit && f.settings.nativeDetail;
+    p.wideDetail = !worldMap && mainLit && f.settings.wideDetail;
+    p.predictiveStreaming = !worldMap && mainLit && f.settings.predictiveStreaming;
+    p.groundShadows = !worldMap && mainLit && f.settings.groundShadows;
+    p.distantSunShadows = !worldMap && (p.groundShadows || (mainLit && f.settings.distantSunShadows));
+    p.parentLod = !worldMap && f.parentLod;
+    p.shadowOverlap = !worldMap && !f.parentLod && p.distantSunShadows && f.settings.shadowOverlap;
+    p.reuseGrass = !worldMap && !f.parentLod && mainLit && f.settings.reuseDistantGrass && !f.settings.benchmarkRun && !f.settings.captureFrame;
+    p.staticLights = !worldMap && mainLit && f.settings.staticLights;
     p.surfaceMasks = p.nativeDetail && f.settings.surfaceMasks;
-    if (mainLit && f.depthSRV) {
+    if (!worldMap && mainLit && f.depthSRV) {
         p.screenShadow = f.screenShadow;
         p.screenOcclusion = f.screenOcclusion;
     }
     if (p.groundShadows) p.skyCover = f.skyCover;
-    p.landSurface = mainLit && f.settings.landSurface;
-    if (f.settings.virtualTerrain && mainLit && !f.fullGeometry && !f.parentLod &&
+    p.landSurface = !worldMap && mainLit && f.settings.landSurface;
+    if (!worldMap && f.settings.virtualTerrain && mainLit && !f.fullGeometry && !f.parentLod &&
         f.worldspaceFormId == 0x3cu && f.settings.distantRenderScale == 1.f && f.virtualTerrainGrid) {
         p.virtualTerrainGrid = f.virtualTerrainGrid;
         p.virtualTerrainEnb = f.virtualTerrainEnb && f.settings.enbLighting && !f.communityShaders && !f.nativeLighting;
         p.landSurface = false;
     }
-    p.smoothCellHandoff = !f.parentLod && mainLit && f.settings.smoothCellHandoff && p.repairWaterHorizon &&
+    p.smoothCellHandoff = !worldMap && !f.parentLod && mainLit && f.settings.smoothCellHandoff && p.repairWaterHorizon &&
         f.settings.syncMainCopies && f.settings.distantRenderScale == 1.f;
     // The full-screen resolve matches one private pixel to one host pixel.
     if (mainLit && !f.fullGeometry && f.settings.distantRenderScale == 1.f && f.communityShaders)
         p.nativeLighting = f.nativeLighting;
     p.csSnowCover = f.settings.csSnowCover;
     if (p.nativeLighting) p.smoothCellHandoff = p.landSurface = p.preserveNativeDepthTies = false;
-    if (!f.parentLod && p.groundShadows && f.settings.objectHandoff && f.settings.shadowRangeHandoff && !p.nativeLighting)
+    if (!worldMap && !f.parentLod && p.groundShadows && f.settings.objectHandoff && f.settings.shadowRangeHandoff && !p.nativeLighting)
         p.nativeShadowRange = f.nativeShadowRange;
     p.mainFrameNumber = f.frameNumber;
-    if (!f.parentLod && mainLit && f.settings.objectHandoff && !f.fullGeometry)
+    if (!worldMap && !f.parentLod && mainLit && f.settings.objectHandoff && !f.fullGeometry)
         p.objectHandoff = f.objectHandoff;
-    if (p.nativeShadowRange > 0.f && !f.fullGeometry) p.objectDissolve = f.objectDissolve, p.dissolveWeight = f.dissolveWeight;
+    if (!worldMap && p.nativeShadowRange > 0.f && !f.fullGeometry) p.objectDissolve = f.objectDissolve, p.dissolveWeight = f.dissolveWeight;
     const bool inspect = f.settings.debugMode && !reflection && !f.isWaterReflectionPass;
     if (p.smoothCellHandoff || p.distantSunShadows || (inspect && f.settings.debugSplitSweep))
         p.mainFrameSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -446,9 +450,16 @@ viewer::ExternalRenderParams NaniteRuntimeBackend::MakeRenderParams(const Skyrim
     p.projY = f.projMat._22 != 0 ? std::abs(f.projMat._22) : 1.0f;
     // RendererShadowState::viewNear reads 0 on LoreRim AE 1.6.1170: fall back to the projection's own near plane.
     const float projNear = ProjectionNearPlane(f.projMat);
-    p.zNear = f.viewNear > 0 ? f.viewNear : (projNear > 0.1f && projNear < 1000.0f ? projNear : 15.0f);
-    // Private Reverse-Z range: at least Skyrim's far plane, never shorter than 1M units.
-    p.zFar = std::max(f.viewFar, 1000000.0f);
+    const float projFar = ProjectionFarPlane(f.projMat);
+    if (worldMap) {
+        const auto planes = ResolveMapDepthPlanes(f.viewNear, f.viewFar, projNear, projFar);
+        p.zNear = planes.zNear;
+        p.zFar = planes.zFar;
+    } else {
+        p.zNear = f.viewNear > 0 ? f.viewNear : (projNear > 0.1f && projNear < 1000.0f ? projNear : 15.0f);
+        // Private Reverse-Z range: at least Skyrim's far plane, never shorter than 1M units.
+        p.zFar = std::max(f.viewFar, 1000000.0f);
+    }
 
     // NiDirectionalLight::GetWorldDirection points from the sun into the scene; the shader wants "towards the sun".
     p.sunDir = {-f.sunDir.x, -f.sunDir.y, -f.sunDir.z};
@@ -484,17 +495,23 @@ viewer::ExternalRenderParams NaniteRuntimeBackend::MakeRenderParams(const Skyrim
                      water::NormalizeClipPlane(f.waterReflectPlane, p.clipPlane);
     if (!p.hasClipPlane)
         p.clipPlane = {};
-    if (f.activeCells)
-        p.cellVisibleBitmask = f.activeCells->cellVisibleBitmask;
-    if (f.grassActiveCells)
-        p.grassCellVisibleBitmask = f.grassActiveCells->cellVisibleBitmask;
-    if (!reflection) p.grassLeaving = f.grassLeaving;
+    if (worldMap) {
+        // The 3D World Map renders the whole worldspace with no active-cell cutout.
+        static const ActiveCellMask kAllVisibleCells{};
+        p.cellVisibleBitmask = kAllVisibleCells.cellVisibleBitmask;
+    } else {
+        if (f.activeCells)
+            p.cellVisibleBitmask = f.activeCells->cellVisibleBitmask;
+        if (f.grassActiveCells)
+            p.grassCellVisibleBitmask = f.grassActiveCells->cellVisibleBitmask;
+        if (!reflection) p.grassLeaving = f.grassLeaving;
+    }
 
     p.enableHiZ = f.settings.enableHiZ;
     p.softwareRaster = f.settings.softwareRaster;
     p.forceSm5Raster = f.settings.forceSm5Raster;
     p.enableBackfaceCone = true;
-    p.errorThresholdPx = f.settings.errorThresholdPx;
+    p.errorThresholdPx = worldMap ? ResolveMapErrorThresholdPx(f.settings.errorThresholdPx) : f.settings.errorThresholdPx;
     p.distantRenderScale = f.settings.distantRenderScale;
     static_assert(Config::debugModeCount == unsigned(viewer::DebugMode::Triangles) + 1);
     if (inspect) {
@@ -507,10 +524,10 @@ viewer::ExternalRenderParams NaniteRuntimeBackend::MakeRenderParams(const Skyrim
             p.skyrimDepthSRV = f.depthSRV;
         }
     }
-    p.enableGrass = f.settings.enableDistantGrass && !reflection;
-    p.enableDistantFx = f.settings.enableDistantFx;
-    p.fullGeometry = !reflection && f.fullGeometry;
-    p.finerNeedles = !reflection && f.finerNeedles;
+    p.enableGrass = f.settings.enableDistantGrass && !reflection && !worldMap;
+    p.enableDistantFx = f.settings.enableDistantFx && !worldMap;
+    p.fullGeometry = !reflection && !worldMap && f.fullGeometry;
+    p.finerNeedles = !reflection && !worldMap && f.finerNeedles;
     return p;
 }
 
@@ -723,6 +740,10 @@ std::vector<float> NaniteRuntimeBackend::ReadWaterHeights(std::uint32_t id, cons
 
 void NaniteRuntimeBackend::ReleaseExterior() {
     resumedReady_ = false;
+    lastWasWorldMap_ = false;
+    worldMapLogged_ = false;
+    worldMapStatsLogged_ = false;
+    worldMapFirstGpuFrame_ = 0;
     hasHiddenFormIds_ = false;
     lastHiddenFormIds_.clear();
     photoSources_.Reset();
@@ -1575,6 +1596,8 @@ void NaniteRuntimeBackend::Render(const SkyrimFrameSnapshot& frame, bool reflect
         lastReflectionSucceeded_ = false;
     if (!initialized_ || !frame.worldspaceFormId || requestedWorld_ != frame.worldspaceFormId)
         return;
+    if (!reflection && frame.isWorldMap && worldMapOverflowed_.load(std::memory_order_relaxed))
+        return;
     if (!reflection && shaderReloadPending_.exchange(false, std::memory_order_acq_rel)) {
         std::string err;
         if (renderer_.ReloadShaders(&err)) {
@@ -1631,7 +1654,7 @@ void NaniteRuntimeBackend::Render(const SkyrimFrameSnapshot& frame, bool reflect
         }
         params.animationTimeSeconds = animTimeSeconds_;
     }
-    if (frame.settings.treeSway && frame.settings.treeSwayStrength > 0.0f &&
+    if (!frame.isWorldMap && frame.settings.treeSway && frame.settings.treeSwayStrength > 0.0f &&
         params.animationTimeSeconds > 0.0f && !frame.fullGeometry) {
         float wx = frame.windDir.x, wy = frame.windDir.y;
         const float lenSq = wx * wx + wy * wy;
@@ -1650,11 +1673,24 @@ void NaniteRuntimeBackend::Render(const SkyrimFrameSnapshot& frame, bool reflect
     } else {
         params.treeWind = { 0.0f, 0.0f, 0.0f, 0.0f };
     }
-    // The last engine matrix may refer to the loading camera or an
-    // interior. The first public exterior draw must have zero motion.
-    if (!reflection && !mainPasses_) {
+    // The last engine matrix may refer to the loading camera, an interior, or the opposite
+    // exterior <-> 3D World Map mode. Zero motion and reset Hi-Z history across those jumps.
+    const bool mapTransition = !reflection && (frame.isWorldMap != lastWasWorldMap_);
+    if (mapTransition) {
+        lastWasWorldMap_ = frame.isWorldMap;
+        renderer_.InvalidateHiZHistory();
+        if (frame.isWorldMap) {
+            worldMapFirstGpuFrame_ = renderer_.NextFrameIndex();
+            worldMapStatsLogged_ = false;
+        }
+    }
+    if (!reflection && (!mainPasses_ || mapTransition)) {
         params.prevViewProj = params.prevViewProjUnjittered = params.viewProjUnjittered;
         params.prevPosAdjust = params.posAdjust;
+    }
+    if (!reflection && frame.isWorldMap && !worldMapLogged_) {
+        worldMapLogged_ = true;
+        LogFrameDiagnostic(frame, params, false);
     }
     const auto trace = frame.settings.ImageTrace();
     const bool reference = trace == ImageTraceMode::Reference;
@@ -1752,7 +1788,7 @@ void NaniteRuntimeBackend::Render(const SkyrimFrameSnapshot& frame, bool reflect
     if ((!reflection && !frame.mainDSV) || !std::isfinite(det) || det == 0.0f ||
         !std::isfinite(frame.viewport.Width) || !std::isfinite(frame.viewport.Height) ||
         !(privatePass ? renderer_.PrewarmExternalView(params) : renderer_.RenderIntoExternalTargets(params))) {
-        if (!reflection) {
+        if (!reflection && !frame.isWorldMap) {
             ready_.store(false);
             resumedReady_ = false;
         }
@@ -1778,6 +1814,27 @@ void NaniteRuntimeBackend::Render(const SkyrimFrameSnapshot& frame, bool reflect
         if (gs.enabled)
             frameHitch.NoteStreaming(gs.cpuMsThisFrame, gs.cpuWaitMsThisFrame, gs.streamedInThisFrame,
                                      gs.pendingRequests, gs.poolBlockedThisFrame);
+    }
+    // A World Map overflow disables only 3D World Map for the session; never tear down exterior distance.
+    if (const auto& wmRejected = renderer_.RejectedWorldMapFrame()) {
+        spdlog::warn("[WorldMap] GPU work-buffer overflow on map frame {} (valid={} overflow=0x{:X} triangles={} "
+                     "candidates={}); disabling 3D World Map for this session while keeping exterior distance intact",
+                     wmRejected->frameIndex, wmRejected->valid, wmRejected->OverflowFlags(),
+                     wmRejected->VisibleTriangles(), wmRejected->raw[viewer::kStatCandidateClusters]);
+        worldMapOverflowed_.store(true, std::memory_order_relaxed);
+        renderer_.ClearRejectedWorldMapFrame();
+    }
+    if (!reflection && frame.isWorldMap && !worldMapStatsLogged_) {
+        const auto& st = renderer_.LatestMainStats();
+        if (st.valid && st.frameIndex >= worldMapFirstGpuFrame_) {
+            worldMapStatsLogged_ = true;
+            const auto& tm = renderer_.LatestTimings();
+            spdlog::info("[WorldMap] GPU stats frame={}: visibleInstances={} dagSelected={} drawnClusters={} "
+                         "visibleTris={} candidates={} overflow=0x{:X} totalMs={:.3f}",
+                         st.frameIndex, st.VisibleInstances(), st.DagSelectedClusters(), st.DrawnClusters(),
+                         st.VisibleTriangles(), st.raw[viewer::kStatCandidateClusters], st.OverflowFlags(),
+                         tm.valid ? tm.totalMs : 0.0);
+        }
     }
     // Readbacks are asynchronous. A completed main failure can surface in
     // a later main or reflection callback. Revoke suppression for the next
@@ -2013,6 +2070,11 @@ void NaniteRuntimeBackend::OnShutdown() {
     renderer_.Shutdown();
     initialized_ = false;
     requestedWorld_ = uploadedWorld_ = 0;
+    lastWasWorldMap_ = false;
+    worldMapLogged_ = false;
+    worldMapStatsLogged_ = false;
+    worldMapFirstGpuFrame_ = 0;
+    worldMapOverflowed_.store(false, std::memory_order_relaxed);
     lastReflectionSucceeded_ = true;
     hasHiddenFormIds_ = false;
     lastHiddenFormIds_.clear();

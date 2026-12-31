@@ -230,14 +230,22 @@ Settings Settings::Load(const fs::path& ini, const fs::path& own) {
     return s;
 }
 
-Game FindGame(const fs::path& folder) {
+Game FindGame(const fs::path& folder, std::optional<Store> store) {
+    return FindGame(folder, knownFolder(FOLDERID_LocalAppData), knownFolder(FOLDERID_Documents) / L"My Games", store);
+}
+
+Game FindGame(const fs::path& folder, const fs::path& local, const fs::path& myGames, std::optional<Store> store) {
     Game g{folder / L"Data"};
-    const wchar_t* suffix = isFile(folder / L"Galaxy64.dll") ? L" GOG" : isFile(folder / L"EOSSDK-Win64-Shipping.dll") ? L" EPIC" : L"";
-    const auto local = knownFolder(FOLDERID_LocalAppData);
-    const auto documents = knownFolder(FOLDERID_Documents) / L"My Games";
-    for (const std::wstring name : {std::wstring(L"Skyrim Special Edition") + suffix, std::wstring(L"Skyrim Special Edition")}) {
+    const auto readProfile = [&](const wchar_t* name) {
         if (g.pluginLists.empty() && isFile(local / name / L"plugins.txt")) g.pluginLists = local / name;
-        if (g.prefs.empty() && isFile(documents / name / L"SkyrimPrefs.ini")) g.prefs = documents / name / L"SkyrimPrefs.ini";
+        if (g.prefs.empty() && isFile(myGames / name / L"SkyrimPrefs.ini")) g.prefs = myGames / name / L"SkyrimPrefs.ini";
+    };
+    if (store ? *store == Store::GOG : isFile(folder / L"Galaxy64.dll")) {
+        // Before a GOG profile has been initialized, the unsuffixed files can belong to a separate Steam install.
+        readProfile(L"Skyrim Special Edition GOG");
+    } else {
+        if (!store && isFile(folder / L"EOSSDK-Win64-Shipping.dll")) readProfile(L"Skyrim Special Edition EPIC");
+        readProfile(L"Skyrim Special Edition");
     }
     return g;
 }

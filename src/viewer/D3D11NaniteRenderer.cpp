@@ -821,6 +821,7 @@ namespace snan::viewer
         m_prevHiZValid = false;
         m_frameIndex = 0;
         m_rejectedMain.reset();
+        m_rejectedWorldMap.reset();
         m_latestStats = {};
         m_latestTimings = {};
     }
@@ -1935,6 +1936,7 @@ namespace snan::viewer
         m_lateSceneDepth.Reset();
         m_latePostZ.Reset();
         m_maskedFog = m_fogMaskFits = m_fogBackdropReady = m_nativeTiesActive = false;
+        m_lastWasWorldMap = false;
         // Let pending D3D queries finish through the normal GetData path,
         // without stalling the transition or publishing old measurements.
         for (auto& slot : m_querySlots)
@@ -1944,6 +1946,7 @@ namespace snan::viewer
         for (auto& slot : m_skippedMain)
             slot.pending = false;
         m_rejectedMain.reset();
+        m_rejectedWorldMap.reset();
         m_latestMainStats = {};
         m_latestStats = {};
         m_latestTimings = {};
@@ -4344,10 +4347,12 @@ namespace snan::viewer
         const D3D11_BOX statsBox{ 0u, 0u, 0u, kStatCount * 4u, 1u, 1u };
         if (record || safetyOnly) {
             auto& dest = record ? slot : m_skippedMain[m_skippedMain[0].pending ? 1 : 0];
+            const bool priorExteriorOverflowRisk = !record && dest.pending && !dest.isWorldMap;
             m_context->CopySubresourceRegion(dest.statsStaging.Get(), 0, 0, 0, 0, m_stats.buffer.Get(), 0, &statsBox);
             dest.pending = true;
             dest.retired = false;
             dest.externalMain = externalMain;
+            dest.isWorldMap = settings.isWorldMap && !priorExteriorOverflowRisk;
             dest.hasTimestamps = timestamps;
             dest.statsResolved = false;
             dest.timingsResolved = false;
@@ -4515,19 +4520,24 @@ namespace snan::viewer
             return false;
         }
         const bool reflection = p.isWaterReflection;
+        const bool worldMap = !reflection && p.isWorldMap;
         if (!reflection) {
+            if (worldMap != m_lastWasWorldMap) {
+                m_lastWasWorldMap = worldMap;
+                InvalidateHiZHistory();
+            }
             m_lateColor.Reset();
             m_capturedColor.Reset();
             m_maskedFog = m_fogMaskFits = m_fogBackdropReady = false;
             m_lateSceneDepth.Reset();
             m_latePostZ.Reset();
-            if (!p.repairWaterHorizon && !p.preserveNativeDepthTies) {
+            if (!worldMap && !p.repairWaterHorizon && !p.preserveNativeDepthTies) {
                 m_packedMaskSrv.Reset();
                 m_packedMaskUav.Reset();
                 m_maskWidth = m_maskHeight = 0;
                 m_maskUnavailable = false;
             }
-            if (!p.repairWaterHorizon && m_ownedRtv) {
+            if (!worldMap && !p.repairWaterHorizon && m_ownedRtv) {
                 m_fogBackdropSrv.Reset();
                 m_fogBackdropUav.Reset();
                 m_beforeFogSrv.Reset();
@@ -4558,7 +4568,7 @@ namespace snan::viewer
         if (!p.cellVisibleBitmask.empty()) {
             SetCellVisibilityMask(p.cellVisibleBitmask);
         }
-        const bool handoff = !reflection && !prewarm && !p.fullGeometry && p.debugMode == DebugMode::Lit &&
+        const bool handoff = !reflection && !worldMap && !prewarm && !p.fullGeometry && p.debugMode == DebugMode::Lit &&
                              p.cellVisibleBitmask.size() == kCellMaskWords;
         UpdateObjectHandoff(handoff ? p.objectHandoff : std::span<const ObjectPlacement>{},
                             handoff && m_bsDissolve ? p.objectDissolve : std::span<const ObjectPlacement>{});
@@ -4567,7 +4577,7 @@ namespace snan::viewer
         if (!reflection) {
             // Geometry streaming: never stalls (feedback ring polled with DO_NOT_WAIT, per-frame upload budget).
             BeginStreamingFrame();
-            UpdatePrediction(prewarm ? nullptr : &p);
+            UpdatePrediction((prewarm || worldMap) ? nullptr : &p);
             UpdateStreaming(false, false);
             if (prewarm && m_stream.enabled && m_stream.readback[m_stream.readbackCursor % kQueryRingSize].pending)
                 return true; // the GPU still owns every slot, retry next frame
@@ -4594,9 +4604,10 @@ namespace snan::viewer
         settings.enableBackfaceCone = p.enableBackfaceCone;
         settings.errorThresholdPx = reflection ? std::max(6.0f, p.errorThresholdPx * 3.0f) : p.errorThresholdPx;
         settings.debugMode = p.debugMode;
-        settings.enableGrass = p.enableGrass && !reflection;
-        settings.treeWind = p.treeWind;
-        settings.enableDistantFx = p.enableDistantFx;
+        settings.isWorldMap = worldMap;
+        settings.enableGrass = p.enableGrass && !reflection && !worldMap;
+        settings.treeWind = worldMap ? XMFLOAT4{ 0.0f, 0.0f, 0.0f, 0.0f } : p.treeWind;
+        settings.enableDistantFx = p.enableDistantFx && !worldMap;
 
         const float zNear = p.zNear;
         const float zFar = std::max(p.zFar, zNear * 2.0f);
@@ -4612,14 +4623,14 @@ namespace snan::viewer
         f.projY = p.projY;
         f.zNear = zNear;
         f.zFar = zFar;
-        f.nativeDetail = p.nativeDetail && !reflection && p.debugMode == DebugMode::Lit ? 1.f : 0.f;
-        if (!reflection && p.debugMode == DebugMode::Lit) {
+        f.nativeDetail = p.nativeDetail && !reflection && !worldMap && p.debugMode == DebugMode::Lit ? 1.f : 0.f;
+        if (!reflection && !worldMap && p.debugMode == DebugMode::Lit) {
             if (p.staticLights && m_lampGrid) f.geometryOptions |= 8u;
             if (p.nativeShadowRange > 0.0f && !p.fullGeometry) f.geometryOptions |= 64u;
             if (p.surfaceMasks && p.nativeDetail && m_specular && (!m_normalOverflowSrv || m_specularOverflow))
                 f.geometryOptions |= 16u;
         }
-        if (!reflection && p.debugMode == DebugMode::Lit && !p.fullGeometry) {
+        if (!reflection && !worldMap && p.debugMode == DebugMode::Lit && !p.fullGeometry) {
             f.geometryOptions |= (p.wideDetail ? 1u : 0u) | (m_stream.predicting ? 2u : 0u) |
                                 (m_objectHandoff.empty() ? 0u : 4u) | (m_objectDissolve.empty() ? 0u : 128u);
             f.dissolveWeight = p.dissolveWeight;
@@ -4628,7 +4639,7 @@ namespace snan::viewer
         XMVECTOR sun = XMLoadFloat3(&p.sunDir);
         sun = XMVectorGetX(XMVector3LengthSq(sun)) > 1e-12f ? XMVector3Normalize(sun) : XMVectorSet(0.0f, 0.0f, 1.0f, 0.0f);
         XMStoreFloat3(&f.sunDir, sun);
-        m_terrainBinding = p.terrainShadows && m_terrain
+        m_terrainBinding = !worldMap && p.terrainShadows && m_terrain
             ? m_terrain->Prepare(m_device.Get(), f.sunDir) : TerrainLighting::Binding{};
         f.terrainScaleBias = m_terrainBinding.scaleBias;
         f.terrainBlend = m_terrainBinding.blend;
@@ -4698,8 +4709,8 @@ namespace snan::viewer
         double a{}, b{};
         // Native LOD is still drawn until handoff. Its depth may hide
         // geometry the replacement needs immediately after suppression.
-        const bool survey = p.fullGeometry && p.photoTextures && p.photoTextures->survey;
-        if (!prewarm && ((p.sceneDepthHiZ && settings.enableHiZ) || survey) &&
+        const bool survey = !worldMap && p.fullGeometry && p.photoTextures && p.photoTextures->survey;
+        if (!prewarm && !worldMap && ((p.sceneDepthHiZ && settings.enableHiZ) || survey) &&
             scale == 1.0f && SceneDepthProjection(p, a, b, false)) {
             // zPrivate = fr * (1 - far / w).
             const double fr = double(zNear) / (zNear - zFar);
@@ -4721,7 +4732,7 @@ namespace snan::viewer
             UpdateGrassWindow(p.cameraWorldPos);
         }
         t.composite = prewarm ? nullptr : &p;
-        if (m_virtualTerrain && t.composite && p.virtualTerrainGrid)
+        if (m_virtualTerrain && t.composite && !worldMap && p.virtualTerrainGrid)
             m_virtualTerrain->SetView({.grid = p.virtualTerrainGrid, .enbMaterial = p.virtualTerrainEnb});
         t.compositeViewProj = vpRel;
         // Prepare the grass window for handoff, but omit its private draw.
@@ -4730,7 +4741,7 @@ namespace snan::viewer
         const bool nativeGrass = t.material && (m_native.combined || m_native.grassResolve) && m_native.grassMaterial && m_native.grassVs[0] &&
                                  m_native.grassVs[1] && (!(m_grass.lodWindow && m_useGrassLod) ||
                                  (m_native.combined && m_native.grassLodMaterial));
-        if (!reflection) BeginReuse(p, grass && originAtZero && scale == 1.f && !prewarm && !t.material);
+        if (!reflection) BeginReuse(p, !worldMap && grass && originAtZero && scale == 1.f && !prewarm && !t.material);
         if (!ExecutePasses(settings, t, settings.enableHiZ, true, grass && !prewarm && (!t.material || nativeGrass)))
             return false;
         if (t.material) {
@@ -5114,7 +5125,7 @@ namespace snan::viewer
         c.maxDepth = reversed ? 1.f : 1.f - kSkyDepthMargin;
         c.minDepth = reversed ? kSkyDepthMargin : 0.f;
         double sceneA{}, sceneB{}, privateA{}, privateB{};
-        const bool shade = (p.screenShadow > 0.f || p.screenOcclusion > 0.f) && !p.isWaterReflection && !m_native.overlays &&
+        const bool shade = (p.screenShadow > 0.f || p.screenOcclusion > 0.f) && !p.isWaterReflection && !p.isWorldMap && !m_native.overlays &&
                            m_psScreenShade && m_bsMultiply && c.sourceScale[0] == 1.f && c.sourceScale[1] == 1.f &&
                            p.viewport.TopLeftX == 0.f && p.viewport.TopLeftY == 0.f &&
                            p.viewport.Width == float(m_viewW) && p.viewport.Height == float(m_viewH) &&
@@ -5798,8 +5809,13 @@ namespace snan::viewer
             slot.stats = st;
             if (!slot.retired) {
                 m_prewarm.CheckGpu(st);
-                if (slot.externalMain && !m_rejectedMain && (!st.valid || st.OverflowFlags()))
-                    m_rejectedMain = st;
+                if (slot.externalMain && (!st.valid || st.OverflowFlags())) {
+                    if (slot.isWorldMap) {
+                        if (!m_rejectedWorldMap) m_rejectedWorldMap = st;
+                    } else if (!m_rejectedMain) {
+                        m_rejectedMain = st;
+                    }
+                }
             }
             slot.statsResolved = true;
         }

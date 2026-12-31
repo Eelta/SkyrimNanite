@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.24)
 
 project(
     SkyrimNanite
-    VERSION 0.3.4
+    VERSION 0.3.5
     LANGUAGES C CXX
 )
 
@@ -15,7 +15,7 @@ option(SNAN_BUILD_STAGE0 "Build Stage 0 NIF-to-DAG compiler and tools" ON)
 option(SNAN_BUILD_STAGE1 "Build Stage 1 standalone D3D11 Nanite viewer" ON)
 option(SNAN_BUILD_WORLD "Build Stage 2a ESM/BSA world scanner" ON)
 option(SNAN_BUILD_PIPELINE "Build Stage 2c Tamriel cooker & distant texture atlas" ON)
-option(SNAN_BUILD_PLUGIN "Build Stage 2b SkyrimNanite SKSE plugin DLL (SE 1.5.97 + AE 1.6.1170)" ON)
+option(SNAN_BUILD_PLUGIN "Build Stage 2b SkyrimNanite SKSE plugin DLL (Steam and GOG)" ON)
 option(SNAN_BUILD_TESTS "Build Catch2 unit and GPU tests" ON)
 option(SNAN_HARDWARE_TESTS "Build and register standalone hardware D3D11 tests (includes debug devices)" OFF)
 
@@ -391,7 +391,7 @@ if(SNAN_BUILD_STAGE1 OR SNAN_BUILD_PLUGIN)
 endif()
 
 # ---------------------------------------------------------------------------
-# Stage 2b: SkyrimNanite SKSE Plugin DLL (SE 1.5.97 + AE 1.6.1170)
+# Stage 2b: SkyrimNanite SKSE Plugin DLL (see RuntimeProfiles.h for exact versions)
 # ---------------------------------------------------------------------------
 if(SNAN_BUILD_PLUGIN)
     set(ENABLE_SKYRIM_SE ON CACHE BOOL "" FORCE)
@@ -440,6 +440,7 @@ if(SNAN_BUILD_PLUGIN)
 
     add_library(SkyrimNanite SHARED
         src/skse/Plugin.cpp
+        src/skse/RuntimeProfiles.h
         src/skse/SessionDiagnostics.cpp
         src/skse/PhotoMenu.cpp
         src/skse/PhotoCapture.cpp

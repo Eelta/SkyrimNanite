@@ -44,9 +44,11 @@
 #include <bit>
 #include "PhotoControls.h"
 #include "../../tests/TestHostShaders.inl"
+#include "RuntimeProfiles.h"
 #include "TerrainNodeGuards.h"
 #include "TerrainOwnership.h"
 #include "WaterReflection.h"
+#include "WorldMapPolicy.h"
 #include "viewer/NativeLighting.h"
 #include "viewer/TerrainLighting.h"
 #include <catch2/catch_test_macros.hpp>
@@ -6367,22 +6369,88 @@ TEST_CASE("Per-weather ENB presets load _weatherlist.ini, match 24-bit form IDs,
     CHECK(std::abs(blended->fogColor - 0.40f) < 1e-5f);
 }
 
-TEST_CASE("Runtime support allowlist and AE 1.7.99+ subsegment guard selection", "[guards][se-parity]") {
-    using namespace snan::skse::guards;
-    CHECK(IsSupportedRuntimeVersion(1, 5, 97));
-    CHECK(IsSupportedRuntimeVersion(1, 6, 1170));
-    CHECK(IsSupportedRuntimeVersion(1, 6, 1179));
-    CHECK(IsSupportedRuntimeVersion(1, 7, 104));
-    CHECK_FALSE(IsSupportedRuntimeVersion(1, 5, 80));
-    CHECK_FALSE(IsSupportedRuntimeVersion(1, 6, 640));
-    CHECK_FALSE(IsSupportedRuntimeVersion(1, 6, 659));
-    CHECK_FALSE(IsSupportedRuntimeVersion(1, 6, 1130));
-    CHECK_FALSE(IsSupportedRuntimeVersion(1, 7, 99));
-    CHECK_FALSE(IsSupportedRuntimeVersion(2, 0, 0));
+TEST_CASE("Runtime profiles admit exact Steam and GOG pairs only", "[guards][runtime]") {
+    using namespace snan::skse::profiles;
+    // What SKSE reports, as decoded by CommonLib's QueryInterface::RuntimeVersion(): GOG sets the fourth field.
+    struct Case { Version skse, file; const char* label; bool experimental; Evidence evidence; };
+    constexpr Case cases[]{
+        {{1, 5, 97, 0}, {1, 5, 97, 0}, "Steam 1.5.97", false, Evidence::Played},
+        {{1, 6, 640, 0}, {1, 6, 640, 0}, "Steam 1.6.640", true, Evidence::AddressLibrary},
+        {{1, 6, 659, 1}, {1, 6, 659, 0}, "GOG 1.6.659", true, Evidence::AddressLibrary},
+        {{1, 6, 1170, 0}, {1, 6, 1170, 0}, "Steam 1.6.1170", false, Evidence::Played},
+        {{1, 6, 1179, 1}, {1, 6, 1179, 0}, "GOG 1.6.1179", true, Evidence::Executable},
+        {{1, 7, 104, 0}, {1, 7, 104, 0}, "Steam 1.7.104", true, Evidence::Executable},
+    };
+    REQUIRE(kProfiles.size() == std::size(cases));
+    for (const auto& c : cases) {
+        INFO(c.label);
+        const auto* profile = Admit(c.skse, c.file);
+        REQUIRE(profile);
+        CHECK(profile->label == c.label);
+        CHECK(profile->IsExperimental() == c.experimental);
+        CHECK(profile->evidence == c.evidence);
+        CHECK(FindSkse(c.skse) == profile);
+        CHECK(FindFile(c.file) == profile);
+        CHECK((profile->store == Store::GOG) == (c.skse.build == 1));
+        for (const auto& other : cases)
+            CHECK(Admit(c.skse, other.file) == (c.file == other.file ? profile : nullptr));
+    }
+    // The distribution field is never masked: GOG's own executable version is not what GOG SKSE reports,
+    // and a Steam SKSE never runs a GOG executable.
+    CHECK_FALSE(FindSkse({1, 6, 1179, 0}));
+    CHECK_FALSE(FindSkse({1, 6, 659, 0}));
+    CHECK_FALSE(FindSkse({1, 6, 640, 1}));
+    CHECK_FALSE(FindSkse({1, 6, 1170, 1}));
+    CHECK_FALSE(Admit({1, 6, 1179, 1}, {1, 6, 1179, 1}));
+    CHECK_FALSE(Admit({1, 6, 659, 1}, {1, 6, 659, 1}));
+    // Other releases have Address Library tables but no profile.
+    for (const auto v : {Version{1, 5, 80, 0}, Version{1, 6, 317, 0}, Version{1, 6, 353, 0}, Version{1, 6, 629, 0},
+                         Version{1, 6, 1130, 0}, Version{1, 7, 99, 0}, Version{1, 7, 103, 0}, Version{1, 7, 104, 1},
+                         Version{1, 7, 105, 0}, Version{1, 4, 15, 0}, Version{2, 0, 0, 0}}) {
+        CHECK_FALSE(FindSkse(v));
+        CHECK_FALSE(FindFile(v));
+    }
+}
 
+TEST_CASE("Unchecked runtimes hook fixed call sites only with the expected callee", "[guards][runtime]") {
+    using namespace snan::skse::profiles;
+    const auto& steam640 = *FindFile({1, 6, 640, 0});
+    const auto& gog659 = *FindFile({1, 6, 659, 0});
+    const auto& gog1179 = *FindFile({1, 6, 1179, 0});
+    const auto& steam1170 = *FindFile({1, 6, 1170, 0});
+    const auto& steam17104 = *FindFile({1, 7, 104, 0});
+    const auto& steam1597 = *FindFile({1, 5, 97, 0});
+    for (const auto* p : {&steam640, &gog659}) {
+        INFO(p->label);
+        CHECK(p->evidence == Evidence::AddressLibrary);
+        CHECK_FALSE(p->CallSitesChecked());
+        CHECK(TrustCallSite(*p, 0x140123450u, 0x140123450u));
+        CHECK_FALSE(TrustCallSite(*p, 0x140123450u, 0x140999990u)); // another function, or another plugin's stub
+        CHECK_FALSE(TrustCallSite(*p, 0u, 0u));                      // not a call at all
+    }
+    for (const auto* p : {&steam1597, &steam1170, &gog1179, &steam17104}) {
+        INFO(p->label);
+        CHECK(p->CallSitesChecked());
+        CHECK(TrustCallSite(*p, 0x140123450u, 0x140999990u)); // chains whatever is there, as before
+    }
+    CHECK(EvidenceName(Evidence::Executable) == "executable checked offline");
+    CHECK(EvidenceName(Evidence::AddressLibrary) == "Address Library only");
+    CHECK(kAeDeferredCalleeId == 106587u);
+    CHECK(kAeAnchorCalleeId == 106609u);
+    CHECK(kAePresentCalleeId == 109135u);
+    CHECK(kAeLayerReleaseId == 31633u);
+}
+
+TEST_CASE("AE 1.7.99+ subsegment guard selection", "[guards][se-parity]") {
+    using namespace snan::skse::guards;
     const auto ae1170 = SelectAeSubsegmentsGuard(1, 6, 1170);
     CHECK(ae1170.addressLibId == kAeUpdateSubsegIdPre1799);
     CHECK(ae1170.prologue.size() == kAeSubsegProloguePre1799.size());
+
+    for (const std::uint16_t patch : {std::uint16_t{640}, std::uint16_t{659}}) {
+        const auto older = SelectAeSubsegmentsGuard(1, 6, patch);
+        CHECK(older.addressLibId == kAeUpdateSubsegIdPre1799);
+    }
 
     const auto gog1179 = SelectAeSubsegmentsGuard(1, 6, 1179);
     CHECK(gog1179.addressLibId == kAeUpdateSubsegIdPre1799);
@@ -7386,4 +7454,224 @@ TEST_CASE("ParseBackgroundProgress parses clamped percentages and trimmed steps"
 
     CHECK_FALSE(ParseBackgroundProgress("Building abc into D:\\cache", pct, step));
     CHECK_FALSE(ParseBackgroundProgress("SNAN_BG_PROGRESS notanumber step", pct, step));
+}
+
+TEST_CASE("DetectFlatWorldMap flags FWMF and paper maps while allowing 3D map mods", "[world-map][config]") {
+    const std::vector<std::string> empty;
+    CHECK(DetectFlatWorldMap(true, empty, empty) == "FlatMapMarkersSSE.dll");
+
+    // 3D map mods and marker packs must NOT be flagged as flat/paper maps.
+    const std::vector<std::string> threeDMaps{
+        "Skyrim.esm",
+        "IcePenguinWorldMap.esp",
+        "Clear Map of Skyrim.esp",
+        "A Clear Map of Skyrim and Other Worlds.esp",
+        "CoMAP - Shrines and Altars.esp",
+        "Atlas Map Markers.esp",
+        "Kanjs - Dragon Stone and Map of Dragon Burials.esp",
+    };
+    CHECK(DetectFlatWorldMap(false, threeDMaps, empty).empty());
+
+    // FWMF and classic paper maps must be detected across full and light slots.
+    for (const char* plugin : {
+             "FWMF for Fantasy Paper Maps.esp",
+             "Solstheim Map by Duncan for FWMF.esp",
+             "IcePenguinWorldMapPaper.esp",
+             "Paper World Map.esp",
+             "FlatWorldMapFramework.esp",
+             "SkyrimPaperMap.esl",
+         }) {
+        const std::vector<std::string> one{plugin};
+        CHECK_FALSE(DetectFlatWorldMap(false, one, empty).empty());
+        CHECK_FALSE(DetectFlatWorldMap(false, empty, one).empty());
+    }
+}
+
+TEST_CASE("WorldMap policy enforces Local Map, worldspace match, depth planes, and draw suppression", "[world-map]") {
+    WorldMapFrameInputs base{};
+    base.featureEnabled = true;
+    base.rendererEnabled = true;
+    base.mapMenuOpen = true;
+    base.localMapShowing = false;
+    base.terrainMapMode = true;
+    base.loadingOrMainMenu = false;
+    base.transitioning = false;
+    base.lightingReady = true;
+    base.benchmarkOrTrace = false;
+    base.mapWorldId = 0x3cu;
+    base.loadedWorldId = 0x3cu;
+    CHECK(ShouldRenderWorldMap(base));
+
+    auto flip = [&](auto field) {
+        auto copy = base;
+        field(copy);
+        CHECK_FALSE(ShouldRenderWorldMap(copy));
+    };
+    flip([](auto& x) { x.featureEnabled = false; });
+    flip([](auto& x) { x.rendererEnabled = false; });
+    flip([](auto& x) { x.mapMenuOpen = false; });
+    flip([](auto& x) { x.localMapShowing = true; });
+    flip([](auto& x) { x.terrainMapMode = false; });
+    flip([](auto& x) { x.loadingOrMainMenu = true; });
+    flip([](auto& x) { x.transitioning = true; });
+    flip([](auto& x) { x.lightingReady = false; });
+    flip([](auto& x) { x.benchmarkOrTrace = true; });
+    flip([](auto& x) { x.mapWorldId = 0u; });
+    flip([](auto& x) { x.loadedWorldId = 0u; });
+    flip([](auto& x) { x.mapWorldId = 0x04000800u; }); // Solstheim map while Tamriel is loaded
+
+    // Depth planes preserve large high-altitude MapCamera near/far planes.
+    const auto mapPlanes = ResolveMapDepthPlanes(0.f, 0.f, 2500.f, 650000.f);
+    CHECK(mapPlanes.zNear == 2500.f);
+    CHECK(mapPlanes.zFar == 1500000.f);
+
+    const auto hugeFar = ResolveMapDepthPlanes(1500.f, 2200000.f, 0.f, 0.f);
+    CHECK(hugeFar.zNear == 1500.f);
+    CHECK(hugeFar.zFar == 2200000.f);
+
+    const auto fallback = ResolveMapDepthPlanes(-5.f, 0.f, std::numeric_limits<float>::quiet_NaN(), 0.f);
+    CHECK(fallback.zNear == 15.f);
+    CHECK(fallback.zFar == 1500000.f);
+
+    CHECK(ResolveMapErrorThresholdPx(2.0f) == 3.0f);
+    CHECK(ResolveMapErrorThresholdPx(4.0f) == 6.0f);
+    CHECK(ResolveMapErrorThresholdPx(20.0f) == 16.0f);
+    CHECK(ResolveMapErrorThresholdPx(0.0f) == 3.0f);
+
+    // Draw suppression in mapMode allows depth prepass through kShadowMask (<= 0x0C) on non-first-person passes
+    // when mapAllow is armed, and excludes shadow maps (0x0D+), kLocalMap (0x12), kLodLandscapePass (0x14), reflections.
+    constexpr std::uint32_t kObj = 1u, kTree = 2u, kMapAllow = 4u;
+    CHECK(ShouldSuppressWorldMapDraw(kObj | kTree | kMapAllow, kObj, kMapAllow, true, false, 0x00u));
+    CHECK(ShouldSuppressWorldMapDraw(kObj | kTree | kMapAllow, kTree, kMapAllow, true, false, 0x00u));
+    CHECK(ShouldSuppressWorldMapDraw(kObj | kTree | kMapAllow, kObj, kMapAllow, true, false, 0x0Cu)); // depth prepass / kShadowMask
+    CHECK_FALSE(ShouldSuppressWorldMapDraw(kObj | kTree, kObj, kMapAllow, true, false, 0x00u)); // mapAllow missing
+    CHECK_FALSE(ShouldSuppressWorldMapDraw(kObj | kTree, kObj, kMapAllow, true, false, 0x0Cu)); // mapAllow missing
+    CHECK_FALSE(ShouldSuppressWorldMapDraw(kObj | kMapAllow, kTree, kMapAllow, true, false, 0x00u)); // trees not suppressed
+    CHECK_FALSE(ShouldSuppressWorldMapDraw(kObj | kTree | kMapAllow, kObj, kMapAllow, false, false, 0x00u)); // not in mapMode
+    CHECK_FALSE(ShouldSuppressWorldMapDraw(kObj | kTree | kMapAllow, kObj, kMapAllow, true, true, 0x00u)); // first person
+    CHECK_FALSE(ShouldSuppressWorldMapDraw(kObj | kTree | kMapAllow, kObj, kMapAllow, true, false, 0x12u)); // kLocalMap
+    CHECK_FALSE(ShouldSuppressWorldMapDraw(kObj | kTree | kMapAllow, kObj, kMapAllow, true, false, 0x14u)); // kLodLandscapePass
+    CHECK_FALSE(ShouldSuppressWorldMapDraw(kObj | kTree | kMapAllow, kObj, kMapAllow, true, false, 0x15u)); // kWaterReflectionPass
+    CHECK_FALSE(ShouldSuppressWorldMapDraw(kObj | kTree | kMapAllow, kObj, kMapAllow, true, false, 0x0Du)); // kShadowMapPlain
+}
+
+TEST_CASE("WorldMap INI auto resolution and MakeRenderParams isolation", "[world-map][config]") {
+    const auto dir = std::filesystem::temp_directory_path() / "snan_worldmap_cfg_test";
+    std::filesystem::create_directories(dir);
+    const auto ini = dir / "SkyrimNanite.ini";
+    {
+        std::ofstream out(ini);
+        out << "[SkyrimNanite]\nWorldMap=auto\n";
+    }
+    const auto def3d = Config::Load(ini, {}, Environment{.flatWorldMap = false});
+    REQUIRE(def3d.has_value());
+    CHECK(def3d->worldMap);
+
+    const auto defFlat = Config::Load(ini, {}, Environment{.flatWorldMap = true});
+    REQUIRE(defFlat.has_value());
+    CHECK_FALSE(defFlat->worldMap);
+    CHECK(defFlat->BenchmarkPreset() != def3d->BenchmarkPreset());
+
+    // Missing WorldMap key (e.g. older full SkyrimNanite.ini override) behaves identically to WorldMap=auto.
+    {
+        std::ofstream out(ini);
+        out << "[SkyrimNanite]\nEnabled=true\n";
+    }
+    const auto missingFlat = Config::Load(ini, {}, Environment{.flatWorldMap = true});
+    REQUIRE(missingFlat.has_value());
+    CHECK_FALSE(missingFlat->worldMap);
+    const auto missing3d = Config::Load(ini, {}, Environment{.flatWorldMap = false});
+    REQUIRE(missing3d.has_value());
+    CHECK(missing3d->worldMap);
+
+    // Explicit WorldMap=true overrides auto flat-map detection.
+    {
+        std::ofstream out(ini);
+        out << "[SkyrimNanite]\nWorldMap=true\n";
+    }
+    const auto forcedOn = Config::Load(ini, {}, Environment{.flatWorldMap = true});
+    REQUIRE(forcedOn.has_value());
+    CHECK(forcedOn->worldMap);
+
+    // MakeRenderParams on a WorldMap snapshot forces exterior-only features off, removes active-cell cutouts,
+    // and keeps large high-altitude MapCamera near/far planes intact.
+    SkyrimFrameSnapshot snap{};
+    snap.isWorldMap = true;
+    snap.worldspaceFormId = 0x3cu;
+    snap.parentLod = true;
+    snap.blendNearFog = true;
+    snap.lodWaterHeight = -14000.f;
+    snap.screenShadow = 0.8f;
+    snap.screenOcclusion = 0.7f;
+    snap.skyCover = 0.5f;
+    snap.nativeShadowRange = 10000.f;
+    snap.virtualTerrainGrid = std::pair{0, 0};
+    snap.settings.enableDistantGrass = true;
+    snap.settings.enableDistantFx = true;
+    snap.settings.repairWaterHorizon = true;
+    snap.settings.sceneDepthHiZ = true;
+    snap.settings.terrainShadows = true;
+    snap.settings.distantSunShadows = true;
+    snap.settings.groundShadows = true;
+    snap.settings.nativeDetail = true;
+    snap.settings.wideDetail = true;
+    snap.settings.predictiveStreaming = true;
+    snap.settings.staticLights = true;
+    snap.settings.surfaceMasks = true;
+    snap.settings.landSurface = true;
+    snap.settings.virtualTerrain = true;
+    snap.settings.smoothCellHandoff = true;
+    snap.settings.reuseDistantGrass = true;
+    snap.settings.errorThresholdPx = 2.0f;
+
+    // Exclude player's 5x5 grid in snap.activeCells; MakeRenderParams must override it with an all-visible mask.
+    ActiveCellMask playerGrid;
+    playerGrid.Reset(0x3cu);
+    playerGrid.ExcludeGrid(0, 0, 5);
+    REQUIRE(playerGrid.excludedCount == 25u);
+    snap.activeCells = &playerGrid;
+    snap.grassActiveCells = &playerGrid;
+
+    // Standard-Z perspective projection with zNear=2000, zFar=600000.
+    constexpr float zNear = 2000.f, zFar = 600000.f;
+    const auto proj = DirectX::XMMatrixPerspectiveFovLH(1.0f, 16.f / 9.f, zNear, zFar);
+    DirectX::XMStoreFloat4x4(&snap.projMat, proj);
+    DirectX::XMStoreFloat4x4(&snap.viewProjMat, proj);
+
+    const auto p = NaniteRuntimeBackend::MakeRenderParams(snap, false);
+    CHECK(p.isWorldMap);
+    CHECK_FALSE(p.enableGrass);
+    CHECK_FALSE(p.reuseGrass);
+    CHECK_FALSE(p.enableDistantFx);
+    CHECK_FALSE(p.repairWaterHorizon);
+    CHECK_FALSE(p.lodWaterHeight.has_value());
+    CHECK_FALSE(p.blendNearFog);
+    CHECK_FALSE(p.sceneDepthHiZ);
+    CHECK_FALSE(p.preserveNativeDepthTies);
+    CHECK_FALSE(p.terrainShadows);
+    CHECK_FALSE(p.distantSunShadows);
+    CHECK_FALSE(p.groundShadows);
+    CHECK_FALSE(p.shadowOverlap);
+    CHECK_FALSE(p.parentLod);
+    CHECK_FALSE(p.nativeDetail);
+    CHECK_FALSE(p.wideDetail);
+    CHECK_FALSE(p.predictiveStreaming);
+    CHECK_FALSE(p.staticLights);
+    CHECK_FALSE(p.surfaceMasks);
+    CHECK_FALSE(p.landSurface);
+    CHECK_FALSE(p.virtualTerrainGrid.has_value());
+    CHECK_FALSE(p.smoothCellHandoff);
+    CHECK(p.screenShadow == 0.f);
+    CHECK(p.screenOcclusion == 0.f);
+    CHECK(p.skyCover == 0.f);
+    CHECK(p.nativeShadowRange == 0.f);
+    CHECK(p.grassCellVisibleBitmask.empty());
+    REQUIRE(p.cellVisibleBitmask.size() == snan::viewer::kCellMaskWords);
+    CHECK(std::ranges::all_of(p.cellVisibleBitmask, [](std::uint32_t w) { return w == 0xFFFFFFFFu; }));
+    CHECK(std::abs(p.zNear - zNear) < 1.0f);
+    CHECK(p.zFar >= 1500000.f);
+    CHECK(p.errorThresholdPx == 3.0f);
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
 }

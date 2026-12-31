@@ -10340,3 +10340,193 @@ TEST_CASE("Distant horizon beyond zFar clamps inside CS sky-depth margin in both
     }
     CHECK(r.DrainDebugMessages().empty());
 }
+
+TEST_CASE("WorldMap high-altitude camera renders full world in Std-Z and CS Rev-Z and transitions cleanly",
+          "[gpu][external][world-map]")
+{
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    test::MakeDevice(device, context);
+    auto* dev = device.Get();
+    auto* ctx = context.Get();
+    constexpr UINT w = 96, h = 96;
+
+    RendererConfig cfg;
+    cfg.width = w;
+    cfg.height = h;
+    cfg.enableTimestamps = false;
+    D3D11NaniteRenderer r;
+    std::string error;
+    REQUIRE(r.InitializeExternal(dev, ctx, cfg, StandaloneShaders(SNAN_SHADER_DIR), &error));
+
+    // Horizontal roof/landmark slab sitting at world (0, 0, 5000) in cell (0,0), viewed from Z = 120000.
+    Scene sc;
+    {
+        SnanAsset slab{};
+        auto& mat = slab.materials.emplace_back();
+        mat.flags = kMaterialFlagDoubleSided;
+        mat.baseColor[0] = 0.72f;
+        mat.baseColor[1] = 0.64f;
+        mat.baseColor[2] = 0.52f;
+        mat.baseColor[3] = 1.0f;
+
+        const auto addV = [&](float x, float y) {
+            SnanGpuVertex v{};
+            v.pos[0] = x; v.pos[1] = y; v.pos[2] = 0.f;
+            v.octNormal = EncodeOctahedralSnorm16(0.f, 0.f, 1.f);
+            v.octTangent = EncodeOctahedralSnorm16(1.f, 0.f, 0.f);
+            v.uvHalf = PackHalf2(0.5f, 0.5f);
+            v.colorRgba8 = 0xffffffffu;
+            slab.vertices.push_back(v);
+        };
+        addV(-60000.f, -60000.f); addV(60000.f, -60000.f); addV(60000.f, 60000.f); addV(-60000.f, 60000.f);
+        slab.packedTriangles = {0u | (1u << 8) | (2u << 16), 0u | (2u << 8) | (3u << 16)};
+
+        SnanGpuGroup g{};
+        g.radius = 90000.f;
+        g.error = FLT_MAX;
+        g.clusterCount = 1u;
+        slab.groups.push_back(g);
+
+        SnanGpuCluster c{};
+        c.radius = 90000.f;
+        c.aabbMin[0] = -60000.f; c.aabbMin[1] = -60000.f; c.aabbMin[2] = -1.f;
+        c.aabbMax[0] =  60000.f; c.aabbMax[1] =  60000.f; c.aabbMax[2] =  1.f;
+        c.refinedGroup = -1;
+        c.packedCounts = PackClusterCounts(4u, 2u);
+        c.packedMeta = PackClusterMeta(0u, 0u, kClusterFlagDoubleSided);
+        c.packedCone = 0x7F000000u;
+        slab.clusters.push_back(c);
+
+        SnanSubmeshRecord sub{};
+        sub.groupCount = 1u;
+        sub.clusterCount = 1u;
+        sub.levelCount = 1u;
+        std::memcpy(sub.aabbMin, c.aabbMin, sizeof(c.aabbMin));
+        std::memcpy(sub.aabbMax, c.aabbMax, sizeof(c.aabbMax));
+        slab.submeshes.push_back(sub);
+        std::memcpy(slab.aabbMin, c.aabbMin, sizeof(c.aabbMin));
+        std::memcpy(slab.aabbMax, c.aabbMax, sizeof(c.aabbMax));
+        slab.boundingSphere[3] = 90000.f;
+        sc.assets.push_back(std::move(slab));
+
+        SceneInstance inst{};
+        inst.assetIndex = 0;
+        inst.cellIndex = CellGridIndex(0, 0);
+        XMStoreFloat4x4(&inst.world, XMMatrixTranslation(0.f, 0.f, 5000.f));
+        sc.instances.push_back(inst);
+    }
+    REQUIRE(UploadScene(r, sc, &error));
+
+    TempDir host("snan_worldmap_gpu");
+    WriteTestHostShaders(host.path / "Common");
+    REQUIRE(r.LoadNativeLighting(std::filesystem::path(PROJECT_ROOT) / "src/viewer", host.path, &error));
+
+    const float shared[37 * 4]{};
+    const D3D11_BUFFER_DESC sharedDesc{sizeof(shared), D3D11_USAGE_IMMUTABLE, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0};
+    const D3D11_SUBRESOURCE_DATA sharedInit{shared, 0, 0};
+    NativeLightingInputs native;
+    std::array<SimTarget, 8> gbuf;
+    for (std::size_t i = 0; i < gbuf.size(); ++i) {
+        gbuf[i] = MakeColorTarget(dev, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        native.targets[i] = gbuf[i].rtv.Get();
+    }
+    REQUIRE(SUCCEEDED(dev->CreateBuffer(&sharedDesc, &sharedInit, &native.constants[5])));
+
+    const auto color = MakeColorTarget(dev, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    std::array<std::uint32_t, kCellMaskWords> allVisible{};
+    allVisible.fill(0xFFFFFFFFu);
+
+    std::uint64_t frame = 1;
+    for (bool reversed : {false, true}) {
+        for (bool useNative : {false, true}) {
+            CAPTURE(reversed, useNative);
+            const auto depth = MakeDepthTarget(dev, w, h, reversed);
+            const float clear[4]{};
+            ctx->ClearRenderTargetView(color.rtv.Get(), clear);
+            for (const auto& t : gbuf) ctx->ClearRenderTargetView(t.rtv.Get(), clear);
+            ctx->ClearDepthStencilView(depth.dsv.Get(), D3D11_CLEAR_DEPTH, reversed ? 0.f : 1.f, 0);
+
+            // High-altitude top-down MapCamera at (0, 0, 120000) looking straight down at Z=5000 (dist=115000).
+            constexpr float zNear = 2000.f;
+            constexpr float projFar = 500000.f;
+            const XMFLOAT3 camPos{0.f, 0.f, 120000.f};
+            const auto view = XMMatrixLookToRH(XMVectorZero(), XMVectorSet(0.f, 0.f, -1.f, 0.f), XMVectorSet(0.f, 1.f, 0.f, 0.f));
+            const auto proj = XMMatrixPerspectiveFovRH(0.9f, 1.f, reversed ? projFar : zNear, reversed ? zNear : projFar);
+            const auto vp = view * proj;
+
+            ExternalRenderParams p{};
+            p.isWorldMap = true;
+            p.mainFrameNumber = ++frame;
+            p.rtWidth = w;
+            p.rtHeight = h;
+            p.viewport = {0.f, 0.f, float(w), float(h), 0.f, 1.f};
+            p.zNear = zNear;
+            p.zFar = 1500000.f;
+            p.posAdjust = p.prevPosAdjust = camPos;
+            p.cameraWorldPos = camPos;
+            p.view = Store(view);
+            p.viewProj = p.viewProjUnjittered = p.prevViewProj = p.prevViewProjUnjittered = Store(vp);
+            p.projY = XMVectorGetY(proj.r[1]);
+            p.sunDir = {0.2f, 0.3f, 0.93f};
+            p.sunColor = {1.f, 1.f, 1.f};
+            p.skyAmbient = {0.35f, 0.38f, 0.45f};
+            p.groundAmbient = {0.20f, 0.22f, 0.25f};
+            p.mainRTV = useNative ? gbuf[0].rtv.Get() : color.rtv.Get();
+            p.skyrimDSV = depth.dsv.Get();
+            p.skyrimDepthSRV = depth.srv.Get();
+            // Exercise unbound motion slot (targets[1] == nullptr), matching Skyrim's real World Map G-buffer bindings.
+            auto mapNative = native;
+            mapNative.targets[1] = nullptr;
+            p.nativeLighting = useNative ? &mapNative : nullptr;
+            p.cellVisibleBitmask = allVisible;
+            p.enableHiZ = true;
+            p.enableGrass = false;
+            p.errorThresholdPx = 3.0f;
+            REQUIRE(p.ReversedSceneDepth() == reversed);
+            REQUIRE(r.RenderIntoExternalTargets(p));
+            REQUIRE(r.NativeLightingResolved() == useNative);
+
+            const auto words = ReadTexels32(dev, ctx, depth.tex.Get());
+            const auto readFloat = [](std::uint32_t bits) {
+                float f{};
+                std::memcpy(&f, &bits, sizeof(f));
+                return f;
+            };
+            // Expected projected NDC depth at view distance d = 115000.
+            const XMVECTOR clip = XMVector4Transform(XMVectorSet(0.f, 0.f, -115000.f, 1.f), vp);
+            const float expectedZ = XMVectorGetZ(clip) / XMVectorGetW(clip);
+            std::size_t hits = 0;
+            for (UINT y = 24; y < h - 24; ++y) {
+                for (UINT x = 24; x < w - 24; ++x) {
+                    const std::size_t px = std::size_t(y) * w + x;
+                    const float sz = reversed ? readFloat(words[px * 2u])
+                                              : float(words[px] & 0xFFFFFFu) / float(0xFFFFFFu);
+                    if (std::abs(sz - expectedZ) < 0.002f) ++hits;
+                }
+            }
+            CHECK(hits > 1800u);
+
+            // Transition back to exterior (isWorldMap = false) must also render valid pixels cleanly.
+            ctx->ClearDepthStencilView(depth.dsv.Get(), D3D11_CLEAR_DEPTH, reversed ? 0.f : 1.f, 0);
+            p.isWorldMap = false;
+            p.mainFrameNumber = ++frame;
+            REQUIRE(r.RenderIntoExternalTargets(p));
+            CHECK_FALSE(r.RejectedMainFrame().has_value());
+            CHECK_FALSE(r.RejectedWorldMapFrame().has_value());
+
+            const auto extWords = ReadTexels32(dev, ctx, depth.tex.Get());
+            std::size_t extHits = 0;
+            for (UINT y = 24; y < h - 24; ++y) {
+                for (UINT x = 24; x < w - 24; ++x) {
+                    const std::size_t px = std::size_t(y) * w + x;
+                    const float sz = reversed ? readFloat(extWords[px * 2u])
+                                              : float(extWords[px] & 0xFFFFFFu) / float(0xFFFFFFu);
+                    if (std::abs(sz - expectedZ) < 0.002f) ++extHits;
+                }
+            }
+            CHECK(extHits > 1800u);
+        }
+    }
+    CHECK(r.DrainDebugMessages().empty());
+}

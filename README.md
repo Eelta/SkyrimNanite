@@ -1,8 +1,23 @@
 # SkyrimNanite — GPU-Driven Clustered Geometry & Runtime Distant World for Skyrim SE/AE
 
-UE5 Nanite-inspired virtualized meshlet DAGs, continuous screen-space error LOD, 2-phase Hi-Z occlusion culling, and GPU-compacted `DrawInstancedIndirect` rendering built natively on **Direct3D 11 / Shader Model 5.0** for **Skyrim Special Edition (`1.5.97`)** and **Anniversary Edition (`1.6.1170`)**.
+UE5 Nanite-inspired virtualized meshlet DAGs, continuous screen-space error LOD, 2-phase Hi-Z occlusion culling, and GPU-compacted `DrawInstancedIndirect` rendering built natively on **Direct3D 11 / Shader Model 5.0** for Skyrim SE/AE.
+
+**Tested in game** on Steam 1.5.97 and 1.6.1170. This build also offers **experimental support**
+for Steam 1.6.640 and 1.7.104 and GOG 1.6.659 and 1.6.1179. Some players report success on
+1.7.x. Only 1.7.104 is enabled in that series. Use SKSE64 for your store and game version
+and the matching Address Library. See [game versions and verification](docs/RUNTIME_SUPPORT.md).
 
 ## One-click mod
+
+Version 0.3.5 adds **3D World Map LOD** (`WorldMap=auto`, toggleable in `Shift+Home` and
+`SkyrimNanite.ini` — renders 3D landmarks, buildings, and trees on the 3D World Map using
+the loaded exterior cache, automatically skips Flat/Paper World Maps such as FWMF, never
+affects the Local Map, and keeps the game's map indoors) and **experimental runtime &
+store-aware builder support** for Steam `1.6.640`, Steam `1.7.104`, GOG `1.6.659`, and
+GOG `1.6.1179` alongside standard Steam `1.5.97` and `1.6.1170` (with exact SKSE +
+executable profile matching, fail-closed hook target checks, and automatic GOG profile
+path plumbing; see [docs/RUNTIME_SUPPORT.md](docs/RUNTIME_SUPPORT.md)). Existing
+`0.2.1–0.3.4` caches are reused when mods and build settings stay unchanged.
 
 Version 0.3.4 fixes **distant mountain tips and far-horizon silhouettes losing fog and
 mist** under Community Shaders — including with **Terrain Blending** enabled (merging
@@ -153,8 +168,8 @@ travels between supported worlds. This candidate adds distant fires,
 waterfalls, emittance, rigid animations and filtering for large references
 already drawn by the game. It also expands the city building selection.
 
-The AE 1.6.1170 build includes additional terrain-node guards for missing
-object LOD blocks. SE 1.5.97 has only the basic guards. If changing
+At the time of RC2, AE 1.6.1170 had additional terrain-node guards for missing
+object LOD blocks. SE 1.5.97 has since gained those guards. If changing
 TexGen or DynDOLOD output, [check CRDW](docs/INDEPENDENT_LOD.md#profiles-using-cache-recursive-directory-walk-crdw)
 before testing. RC2 completed Tamriel → Solstheim → Tamriel on both
 LoreRim AE and [Nolvus SE](docs/PREVIEW_9_RC2.md#rc2-live-nolvus-check).
@@ -256,8 +271,8 @@ also depends on the active mod list, resolution, weather and other renderers.
   - Full D3D11 SM5.0 Path 1 GPU-driven renderer (multi-pass compute DAG cut, 2-phase Hi-Z occlusion culling in Reverse-Z `D32_FLOAT` or Standard-Z, GPU triangle compaction, `DrawInstancedIndirect` vertex pulling, BC3 `Texture2DArray` sampling + alpha-test, external-device/external-target composite pass for live Skyrim).
   - Interactive Win32 + ImGui sandbox viewer (`Lit`, `ClusterID`, `LodLevel`, `Normals`, `Overdraw`, `Wireframe`) and headless `--benchmark` CLI.
 - **`src/skse/` (`SkyrimNanite.dll`)**:
-  - Swapchain-free late-hook SKSE plugin (`SE 1.5.97` + `AE 1.6.1170` via `CommonLibSSE-NG` + `Detours`). Verify ENB, Community Shaders, ReShade and frame generation with each configuration.
-  - Conditional `.bto`/`.btt` draw-filter suppression in `SetupAndDrawPass` across normal, depth-prepass (`0x00..0x0C`), and water-reflection passes (preserving `.btr` terrain LOD and 3D World Map), `BSShaderAccumulator::FinishAccumulatingDispatch (0x2A)` main + planar water-reflection injection, `D3D11StateGuard`, live `ActiveCellMask` exclusion, runtime `GlowAtlas`, and `NaniteRuntimeBackend`.
+  - Swapchain-free late-hook SKSE plugin for [these game versions](docs/RUNTIME_SUPPORT.md) via `CommonLibSSE-NG` and `Detours`. Verify ENB, Community Shaders, ReShade and frame generation with each configuration.
+  - Conditional `.bto`/`.btt` draw-filter suppression in `SetupAndDrawPass` across normal, depth-prepass (`0x00..0x0C`), 3D World Map (`WorldMap=auto`), and water-reflection passes (preserving `.btr` terrain LOD, Flat/Paper World Maps, and the Local Map), `BSShaderAccumulator::FinishAccumulatingDispatch (0x2A)` main + planar water-reflection injection, `D3D11StateGuard`, live `ActiveCellMask` exclusion, runtime `GlowAtlas`, and `NaniteRuntimeBackend`.
 
 ## Modded worlds and verification
 

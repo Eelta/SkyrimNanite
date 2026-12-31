@@ -282,6 +282,14 @@ void Contents(const SettingsPanel::View& v, SettingsPanel::Result& r) {
         }
     }
     toggle("Distant fires and waterfalls", s.enableDistantFx, "EnableDistantFX", "Fires, smoke and waterfalls on distant buildings and cliffs.");
+    toggle("3D World Map", s.worldMap, "WorldMap",
+           "Draw 3D cities, rocks, and trees on the 3D World Map using the loaded exterior world.\n"
+           "Auto-skips Paper/FWMF maps, never affects the Local Map, and keeps the game's map when opened indoors.");
+    if (!v.flatWorldMapReason.empty()) {
+        Note(s.worldMap
+                 ? std::format("Paper/flat map detected ({}), manually overridden on", v.flatWorldMapReason)
+                 : std::format("Auto-skipped: paper/flat map detected ({})", v.flatWorldMapReason));
+    }
     toggle("Distant tree sway", s.treeSway, "TreeSway", "Sway distant 3D trees with Skyrim's live weather wind.");
     if (s.treeSway) {
         float sway = s.treeSwayStrength;

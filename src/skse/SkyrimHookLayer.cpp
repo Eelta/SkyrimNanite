@@ -37,8 +37,11 @@
 #include <RE/P/PlayerCamera.h>
 #include "SafeHook.h"
 #include "GroundFade.h"
+#include "RuntimeProfiles.h"
 #include "TerrainNodeGuards.h"
 #include "WaterReflection.h"
+#include "WorldMapPolicy.h"
+#include <RE/M/MapMenu.h>
 #include "viewer/D3D11NaniteRenderer.h"
 #include <algorithm>
 #include <cfloat>
@@ -697,7 +700,12 @@ struct Runtime {
         }
         return false;
     }
-    ActiveCellMask cells, realCells, grassCells;
+    ActiveCellMask cells, realCells, grassCells, worldMapAllVisible;
+    bool worldMapActive{}, worldMapLastLoggedActive{}, worldMapFirstCameraLogged{}, worldMapFailed{};
+    unsigned worldMapRejects{};
+    std::uint64_t worldMapLastRejectFrame{};
+    std::atomic<std::uint64_t> worldMapLoggedModes{};
+    std::string flatWorldMapReason;
     ObjectHandoff objectHandoff;
     SpinHandoff spinHandoff;
     std::vector<std::uint32_t> partialCells;
@@ -780,6 +788,7 @@ struct Runtime {
 // renderer. If Skyrim exits without another frame, never join a worker or
 // release engine pins from a global destructor under the Windows loader lock.
 Runtime& runtime = *new Runtime{};
+
 // Cell notifications may run outside the render loop. Only renderer callbacks own the snapshot.
 std::atomic<bool> lateReady{}, resetPending{}, cellsDirty{true}, liveNativeRefsDirty{true};
 std::atomic<std::uint64_t> saveGeneration{};
@@ -803,7 +812,7 @@ bool Transitioning() {
 
 std::atomic<unsigned> drawFilter{};
 std::atomic<std::uint64_t> filteredObjects{}, filteredTrees{}, filteredShadowDraws{}, filteredLocalShadowDraws{};
-constexpr unsigned objects = 1, trees = 2;
+constexpr unsigned objects = 1, trees = 2, mapAllow = 4;
 // The SKSE listener reports loads and saves, the renderer asks for the season.
 std::mutex seasonLock;
 SeasonTracker seasons;
@@ -1035,7 +1044,7 @@ void DrawPanel() {
                                       runtime.groundNoise.Available(), runtime.groundShadowsAtStart, std::move(stale),
                                       runtime.backend->MainRasterStatus(),
                                       LightingFallback::Describe(runtime.lighting.Current(), NativeLightingError()),
-                                      runtime.ngioWarning, &runtime.visitCandidates, liveCookStatus});
+                                      runtime.ngioWarning, runtime.flatWorldMapReason, &runtime.visitCandidates, liveCookStatus});
     }
     runtime.preview = result.preview;
     if (result.toggle) ToggleRenderer();
@@ -1233,15 +1242,101 @@ void IndexChildren(RE::TESDataHandler& data) {
     }
 }
 
+// Find the NiCamera under a MapCamera::cameraRoot subtree (depth-bounded, read-only).
+RE::NiCamera* FindNiCameraInTree(RE::NiAVObject* node, unsigned depth = 0) {
+    if (!node || depth > 8u) return nullptr;
+    if (auto* cam = netimmerse_cast<RE::NiCamera*>(node)) return cam;
+    if (auto* parent = node->AsNode()) {
+        for (const auto& child : parent->GetChildren()) {
+            if (!child) continue;
+            if (auto* found = FindNiCameraInTree(child.get(), depth + 1u)) return found;
+        }
+    }
+    return nullptr;
+}
+
+struct WorldMapContext {
+    bool active{};
+    bool mapMenuOpen{};
+    bool localMapShowing{};
+    RE::GPtr<RE::MapMenu> menu;
+    const RE::TESWorldSpace* mapWorld{};
+    std::uint32_t datasetId{};
+};
+
+void FailWorldMap(const char* reason, bool immediate = false) {
+    // Count at most one rejection per frame, allowing brief 1-3 frame menu-open transitions
+    // before latching off for this map session.
+    constexpr unsigned kMaxWorldMapRejects = 4;
+    if (!immediate) {
+        if (runtime.worldMapLastRejectFrame == runtime.frameNumber)
+            return;
+        runtime.worldMapLastRejectFrame = runtime.frameNumber;
+        if (++runtime.worldMapRejects < kMaxWorldMapRejects)
+            return;
+    }
+    if (!std::exchange(runtime.worldMapFailed, true)) {
+        spdlog::warn("[WorldMap] frame {} skipping 3D World Map for this map session (rejects={}): {}",
+                     runtime.frameNumber, runtime.worldMapRejects, reason);
+    }
+}
+
+WorldMapContext InspectWorldMap(bool inactive, bool loading) {
+    WorldMapContext out;
+    auto* ui = RE::UI::GetSingleton();
+    auto* mgr = Manager::GetActiveManager();
+    if (!ui || !ui->IsMenuOpen(RE::MapMenu::MENU_NAME)) {
+        runtime.worldMapFailed = false;
+        runtime.worldMapRejects = 0;
+        runtime.worldMapLastRejectFrame = 0;
+        return out;
+    }
+    if (!mgr || !mgr->mapMode) {
+        runtime.worldMapFailed = false;
+        runtime.worldMapRejects = 0;
+        runtime.worldMapLastRejectFrame = 0;
+    }
+    out.mapMenuOpen = true;
+    out.menu = ui->GetMenu<RE::MapMenu>();
+    const auto* rd1 = out.menu ? out.menu->GetRuntimeData() : nullptr;
+    out.localMapShowing = rd1 && rd1->localMapMenu.GetRuntimeData().showingMap;
+    const auto* rd2 = out.menu ? out.menu->GetRuntimeData2() : nullptr;
+    out.mapWorld = (rd2 && rd2->worldSpace) ? rd2->worldSpace : (mgr ? mgr->worldSpace : nullptr);
+    if (out.mapWorld) {
+        const auto id = out.mapWorld->GetFormID();
+        const auto it = runtime.children.find(id);
+        out.datasetId = (it != runtime.children.end() && it->second.dataset) ? it->second.dataset->GetFormID() : id;
+    }
+    const bool overflowed = runtime.backend && runtime.backend->WorldMapOverflowed();
+    const WorldMapFrameInputs in{
+        .featureEnabled = runtime.settings.worldMap && !runtime.worldMapFailed && !overflowed,
+        .rendererEnabled = runtime.settings.enabled,
+        .mapMenuOpen = out.mapMenuOpen,
+        .localMapShowing = out.localMapShowing,
+        .terrainMapMode = mgr != nullptr && mgr->mapMode && out.mapWorld != nullptr && MatchesTerrain(out.mapWorld, mgr),
+        .loadingOrMainMenu = inactive || loading,
+        .transitioning = Transitioning(),
+        .lightingReady = runtime.lighting.Current() == LightingFallback::Reason::None,
+        .benchmarkOrTrace = runtime.settings.benchmarkRun != 0 || runtime.settings.traversalRun != 0 ||
+                            runtime.settings.benchmarkReferenceOnly || runtime.settings.UsesPrewarm() ||
+                            runtime.settings.captureImageStages != ImageTraceMode::Off ||
+                            runtime.settings.ribbonProbe != RibbonProbe::Off,
+        .mapWorldId = out.datasetId,
+        .loadedWorldId = runtime.worldId.value_or(0),
+    };
+    out.active = ShouldRenderWorldMap(in);
+    return out;
+}
+
 bool UpdateCull(RE::TESWorldSpace* world, bool loadingMenu = false) {
     auto* mgr = Manager::GetActiveManager();
     // Refresh read-only pointers to Skyrim's terrain/LOD scene roots. We suppress
     // vanilla Object/Tree LOD exclusively at SetupAndDrawPass and never call
     // BGSTerrainManager::SetCullState, which avoids racing terrain updates or
     // stranding cullLand/cullObjects across interior transitions.
-    const RE::NiNode* objRoot = world ? Manager::GetLODObjectRoot().get() : nullptr;
-    const RE::NiNode* treeRoot = world ? Manager::GetTreeNode().get() : nullptr;
-    const RE::NiNode* landRoot = world ? Manager::GetLODLandRoot().get() : nullptr;
+    const RE::NiNode* objRoot = (world || runtime.worldMapActive) ? Manager::GetLODObjectRoot().get() : nullptr;
+    const RE::NiNode* treeRoot = (world || runtime.worldMapActive) ? Manager::GetTreeNode().get() : nullptr;
+    const RE::NiNode* landRoot = (world || runtime.worldMapActive) ? Manager::GetLODLandRoot().get() : nullptr;
     runtime.lodObjectRoot.store(objRoot, std::memory_order_relaxed);
     runtime.lodTreeRoot.store(treeRoot, std::memory_order_relaxed);
     runtime.lodLandRoot.store(landRoot, std::memory_order_relaxed);
@@ -1250,13 +1345,17 @@ bool UpdateCull(RE::TESWorldSpace* world, bool loadingMenu = false) {
     // callbacks cannot change the latch.
     const bool drewMain = std::exchange(runtime.mainPassReady, false);
     runtime.privateFrame = runtime.privateMain = false;
-    const bool eligible = !Transitioning() && runtime.haveDevice && runtime.settings.enabled && !runtime.stopped && world &&
-                          runtime.lighting.Current() == LightingFallback::Reason::None && runtime.exteriorFrame &&
-                          (!mgr || (!mgr->mapMode && MatchesTerrain(world, mgr))) &&
-                          !RE::BSShaderManager::State::GetSingleton().interior;
+    const bool inMapMode = mgr && mgr->mapMode;
+    const bool commonEligible = !Transitioning() && runtime.haveDevice && runtime.settings.enabled && !runtime.stopped &&
+                                runtime.lighting.Current() == LightingFallback::Reason::None &&
+                                !RE::BSShaderManager::State::GetSingleton().interior;
+    const bool exteriorEligible = commonEligible && !inMapMode && world && runtime.exteriorFrame &&
+                                  (!mgr || MatchesTerrain(world, mgr));
+    const bool mapEligible = commonEligible && inMapMode && runtime.worldMapActive;
+    const bool eligible = exteriorEligible || mapEligible;
     bool active;
     if (runtime.settings.UsesPrewarm()) {
-        const bool exterior = eligible && !runtime.inInterior && !resetPending.load() && !parentLoadPending.load() &&
+        const bool exterior = exteriorEligible && !runtime.inInterior && !resetPending.load() && !parentLoadPending.load() &&
                               runtime.gridWorldId == world->GetFormID();
         active = runtime.backend->BeginDistantFrame(runtime.frameNumber, exterior ? runtime.worldId.value_or(0) : 0,
                                                     runtime.settings, exterior ? PerfWindow::ReadPose() : BenchmarkPose{},
@@ -1266,40 +1365,47 @@ bool UpdateCull(RE::TESWorldSpace* world, bool loadingMenu = false) {
     } else {
         const bool ready = runtime.backend->IsDatasetReady();
         bool resumeReady = false;
-        if (eligible && !drewMain && ready && runtime.backend->IsResumedReady()) {
-            // Keep suppression armed across post-LoadingMenu loading-camera fade frames
-            // until the first real exterior main pass runs, with a bounded safety cap.
-            constexpr unsigned kMaxResumedHoldFrames = 30;
-            if (runtime.resumedHoldFrames < kMaxResumedHoldFrames) {
+        if (eligible && !drewMain && ready &&
+            (runtime.backend->IsResumedReady() || (mapEligible && !runtime.worldMapFailed))) {
+            // Keep suppression armed across post-LoadingMenu loading-camera fade frames (up to 30)
+            // or the initial 3D World Map open frame (at most 2 frames so a silent miss never hides landmarks).
+            const unsigned maxHold = mapEligible ? 2u : 30u;
+            if (runtime.resumedHoldFrames < maxHold) {
                 ++runtime.resumedHoldFrames;
                 resumeReady = true;
-            } else if (runtime.resumedHoldFrames == kMaxResumedHoldFrames) {
+            } else if (runtime.resumedHoldFrames == maxHold) {
                 ++runtime.resumedHoldFrames;
-                spdlog::warn("[Suppress] frame {} resumed hold expired after {} frames without main pass",
-                             runtime.frameNumber, kMaxResumedHoldFrames);
+                if (mapEligible) {
+                    FailWorldMap("no main world-map render pass arrived within 2 frames", true);
+                } else {
+                    spdlog::warn("[Suppress] frame {} resumed hold expired after {} frames without main pass",
+                                 runtime.frameNumber, maxHold);
+                }
             }
         } else if (!eligible || drewMain || !ready) {
             runtime.resumedHoldFrames = 0;
         }
         active = runtime.lighting.HidesVanilla(eligible, drewMain, resumeReady, ready, runtime.settings.forceVanillaLODSuppression);
     }
-    const auto mask = active ? (runtime.settings.suppressVanillaObjectLOD ? objects : 0u) |
+    const auto baseMask = active ? (runtime.settings.suppressVanillaObjectLOD ? objects : 0u) |
                                    (runtime.settings.suppressVanillaTreeLOD ? trees : 0u)
-                             : 0u;
-    const bool reflSuppress = runtime.reflectionGate.ShouldSuppress(
-        runtime.settings.enabled, runtime.settings.enableWaterReflections, mask != 0u, loadingMenu,
+                                 : 0u;
+    const auto mask = (mapEligible && baseMask != 0u) ? (baseMask | mapAllow) : baseMask;
+    const bool reflSuppress = !inMapMode && runtime.reflectionGate.ShouldSuppress(
+        runtime.settings.enabled, runtime.settings.enableWaterReflections, baseMask != 0u, loadingMenu,
         resetPending.load(std::memory_order_relaxed), parentLoadPending.load(std::memory_order_relaxed));
     runtime.reflectionFilterEnabled.store(reflSuppress, std::memory_order_relaxed);
     if (const auto previous = drawFilter.exchange(mask); previous != mask)
-        spdlog::info("[Suppress] frame {} vanilla LOD filter {} -> {} (objects={} trees={}, refl={}, datasetReady={}, "
+        spdlog::info("[Suppress] frame {} vanilla LOD filter {} -> {} (objects={} trees={} map={} refl={}, datasetReady={}, "
                      "enabled={}, world={:08X}, filtered so far obj/tree={}/{}, lodRoots={}/{}/{}, landCulled={})",
-                     runtime.frameNumber, previous, mask, (mask & objects) != 0, (mask & trees) != 0, reflSuppress,
-                     runtime.backend->IsDatasetReady(), runtime.settings.enabled, world ? world->GetFormID() : 0,
-                     filteredObjects.load(), filteredTrees.load(), objRoot != nullptr, treeRoot != nullptr,
-                     landRoot != nullptr, landRoot ? landRoot->GetAppCulled() : false);
+                     runtime.frameNumber, previous, mask, (mask & objects) != 0, (mask & trees) != 0,
+                     (mask & mapAllow) != 0, reflSuppress, runtime.backend->IsDatasetReady(), runtime.settings.enabled,
+                     world ? world->GetFormID() : runtime.worldId.value_or(0), filteredObjects.load(),
+                     filteredTrees.load(), objRoot != nullptr, treeRoot != nullptr, landRoot != nullptr,
+                     landRoot ? landRoot->GetAppCulled() : false);
     // Reuse the main-view safety decision independently of the object/tree
-    // switches. A forced comparison or a warm resume cannot authorize land.
-    return eligible && active && mgr && drewMain;
+    // switches. A forced comparison, a warm resume, or the 3D World Map cannot authorize land.
+    return exteriorEligible && active && mgr && drewMain;
 }
 
 void ResetHandoffModeLogs() {
@@ -2777,6 +2883,14 @@ void PrepareFrame() {
                              prevMainPassReady, prevPrivateMain, drawFilter.load(std::memory_order_relaxed), id,
                              prevExteriorWorldRendered);
     Progress(Phase::Cull);
+    const auto mapView = InspectWorldMap(inactive, loading);
+    runtime.worldMapActive = mapView.active;
+    if (runtime.worldMapActive != runtime.worldMapLastLoggedActive) {
+        runtime.worldMapLastLoggedActive = runtime.worldMapActive;
+        spdlog::info("[WorldMap] frame {} active={} world={:08X} loaded={:08X} localMap={} setting={}",
+                     runtime.frameNumber, runtime.worldMapActive, mapView.datasetId, runtime.worldId.value_or(0),
+                     mapView.localMapShowing, runtime.settings.worldMap);
+    }
     const bool publicMain = UpdateCull(world, loading);
     if (runtime.haveDevice && runtime.exteriorFrame) {
         const bool wantNoise = runtime.settings.enabled && runtime.settings.evenGroundNoise;
@@ -2788,14 +2902,14 @@ void PrepareFrame() {
         }
     }
     TraceWalk(id);
-    const bool active = runtime.haveDevice && runtime.exteriorFrame && !runtime.privateFrame &&
+    const bool active = runtime.haveDevice && runtime.exteriorFrame && !runtime.worldMapActive && !runtime.privateFrame &&
                         runtime.settings.DrawFilterReady(drawFilter.load(), objects, trees) &&
                         runtime.backend->IsDatasetReady();
     const auto batches = active ? runtime.backend->FullGeometryBatches() : 0u;
     auto& session = runtime.photoMode;
     const bool wasFull = session.state.full;
     const auto status = session.state.full && active ? runtime.backend->PhotoTextureStatus() : photo::TextureStatus{};
-    const bool inExterior = runtime.exteriorFrame && !runtime.inInterior;
+    const bool inExterior = runtime.exteriorFrame && !runtime.inInterior && !runtime.worldMapActive;
     auto* grid = !inactive && !loading && tes ? tes->gridCells : nullptr;
     const auto loadedGrid = photo::NormalizeGridLength(grid ? grid->length : 5u);
     if (const auto* notice =
@@ -2831,7 +2945,7 @@ void PrepareFrame() {
     }
     // Dispatch follows native traversal. Rebuild the pinned handoff geometry only
     // when the mode, active cells, grid size or center, or 60-frame async-3D refresh requires it.
-    if (!runtime.exteriorFrame || Transitioning()) {
+    if (!runtime.exteriorFrame || runtime.worldMapActive || Transitioning()) {
         ClearHandoff();
         cellsDirty.store(true);
     } else if (runtime.child) {
@@ -2937,14 +3051,16 @@ std::uintptr_t Present(std::uint32_t arg) {
 }
 
 unsigned Classify(RE::BSRenderPass& pass, std::uint32_t technique, const RE::NiNode* objRoot,
-                  const RE::NiNode* treeRoot, const RE::NiNode* landRoot) {
+                  const RE::NiNode* treeRoot, const RE::NiNode* landRoot, bool allowWorldMap = false) {
     using Shader = RE::BSShader::Type;
     using Geometry = RE::BSGeometry::Type;
     using Flag = RE::BSShaderProperty::EShaderPropertyFlag;
     using Feature = RE::BSShaderMaterial::Feature;
     const auto shader = pass.shader ? pass.shader->shaderType.get() : Shader::None;
+    const bool worldMapTech =
+        (technique & static_cast<std::uint32_t>(RE::BSLightingShader::TechniqueFlag::kWorldMap)) != 0u;
     if (shader == Shader::Grass || shader == Shader::Water || shader == Shader::Sky ||
-        (technique & static_cast<std::uint32_t>(RE::BSLightingShader::TechniqueFlag::kWorldMap)))
+        (worldMapTech && (!allowWorldMap || shader == Shader::Effect || shader == Shader::Particle)))
         return 0;
     const auto geometry = pass.geometry ? pass.geometry->GetType().get() : Geometry::kGeometry;
     auto* property = pass.shaderProperty;
@@ -3608,23 +3724,32 @@ void Draw(RE::BSRenderPass* pass, std::uint32_t technique, bool alphaTest, std::
     if (mask && pass) {
         const auto kind = Classify(*pass, technique, runtime.lodObjectRoot.load(std::memory_order_relaxed),
                                    runtime.lodTreeRoot.load(std::memory_order_relaxed),
-                                   runtime.lodLandRoot.load(std::memory_order_relaxed));
+                                   runtime.lodLandRoot.load(std::memory_order_relaxed),
+                                   (mask & mapAllow) != 0u);
         if (mask & kind) {
             auto* mgr = Manager::GetActiveManager();
             auto* acc = dispatching ? dispatching : Accumulator::GetCurrentAccumulator();
-            if (acc && (!mgr || !mgr->mapMode)) {
+            const bool inMap = mgr && mgr->mapMode;
+            if (acc && (!inMap || (mask & mapAllow) != 0u)) {
                 const auto mode = acc->GetRuntimeData().renderMode;
                 const auto rawMode = static_cast<std::uint32_t>(mode);
                 const bool fp = acc->GetRuntimeFlags().firstPerson;
-                const bool suppressMode =
-                    (!fp && photo::ShouldSuppressHandoffRenderMode(rawMode)) ||
-                    (!fp && mode == Mode::kWaterReflectionPass &&
-                     runtime.reflectionFilterEnabled.load(std::memory_order_relaxed) &&
-                     !resetPending.load(std::memory_order_relaxed) &&
-                     !parentLoadPending.load(std::memory_order_relaxed));
+                const bool suppressMode = inMap
+                    ? ShouldSuppressWorldMapDraw(mask, kind, mapAllow, inMap, fp, rawMode)
+                    : ((!fp && photo::ShouldSuppressHandoffRenderMode(rawMode)) ||
+                       (!fp && mode == Mode::kWaterReflectionPass &&
+                        runtime.reflectionFilterEnabled.load(std::memory_order_relaxed) &&
+                        !resetPending.load(std::memory_order_relaxed) &&
+                        !parentLoadPending.load(std::memory_order_relaxed)));
                 const auto bit = 1ull << (rawMode < 63u ? rawMode : 63u);
-                if ((runtime.lodLoggedModes.load(std::memory_order_relaxed) & bit) == 0 &&
-                    (runtime.lodLoggedModes.fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
+                if (inMap) {
+                    if ((runtime.worldMapLoggedModes.load(std::memory_order_relaxed) & bit) == 0 &&
+                        (runtime.worldMapLoggedModes.fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
+                        spdlog::info("[WorldMap] first seen map LOD draw mode=0x{:02X} kind={} suppressed={} tech=0x{:X}",
+                                     rawMode, kind == trees ? "tree" : "object", suppressMode, technique);
+                    }
+                } else if ((runtime.lodLoggedModes.load(std::memory_order_relaxed) & bit) == 0 &&
+                           (runtime.lodLoggedModes.fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
                     spdlog::info("[Suppress] first seen LOD draw mode=0x{:02X} kind={} suppressed={}",
                                  rawMode, kind == trees ? "tree" : "object", suppressMode);
                 }
@@ -4042,6 +4167,7 @@ struct EarlyPass {
     const WorldDrawTargets* targets{};
     const ShadowCamera* camera{};
     bool drawn{};
+    bool complete{};
     // Why the installed lighting did not get our surfaces. Without the call at its end the pass is unknown.
     LightingFallback::Reason missed{LightingFallback::Reason::Pass};
 };
@@ -4049,9 +4175,10 @@ thread_local EarlyPass* earlyPass{}; // points into the current Finish stack
 using BlendedDecalsFn = void (*)(Accumulator*, std::uint32_t);
 std::atomic<BlendedDecalsFn> origBlendedDecals{};
 
-// The renderer replaces slots 2 to 7 for the length of its deferred pass.
+// The renderer replaces slots 2 to 7 for the length of its deferred pass and leaves slots 0 and 1
+// to Skyrim. On the 3D World Map (or without motion vectors) Skyrim leaves slot 1 unbound (kNONE).
 bool CaptureNativeLighting(viewer::NativeLightingInputs& in, Renderer& renderer,
-                           const RE::BSGraphics::RendererShadowState& shadow) {
+                           const RE::BSGraphics::RendererShadowState& shadow, bool worldMapPass = false) {
     using RT = RE::RENDER_TARGETS;
     constexpr std::uint32_t layout[]{RT::kMAIN, RT::kMOTION_VECTOR, RT::kRAWINDIRECT_DOWNSCALED, RT::kINDIRECT,
                                      RT::kINDIRECT_DOWNSCALED, RT::kRAWINDIRECT, RT::kRAWINDIRECT_PREVIOUS,
@@ -4059,10 +4186,26 @@ bool CaptureNativeLighting(viewer::NativeLightingInputs& in, Renderer& renderer,
     auto& textures = renderer.GetRuntimeData().renderTargets;
     const auto& slots = shadow.GetRuntimeData().renderTargets;
     for (std::size_t i = 0; i < std::size(layout); ++i) {
-        if (static_cast<std::uint32_t>(slots[i]) != layout[i]) {
-            static bool logged{};
-            if (!std::exchange(logged, true))
-                spdlog::warn("[NativeLighting] slot {} expected {} got {}", i, layout[i], static_cast<unsigned>(slots[i]));
+        const auto actual = static_cast<std::uint32_t>(slots[i]);
+        if (i == 1 && actual == static_cast<std::uint32_t>(RT::kNONE)) {
+            in.targets[1] = nullptr;
+            continue;
+        }
+        if (actual != layout[i]) {
+            if (worldMapPass) {
+                static bool loggedMap{};
+                if (!std::exchange(loggedMap, true))
+                    spdlog::warn("[WorldMap] NativeLighting slot {} expected {} got {} (slots=[{},{},{},{},{},{},{},{}])",
+                                 i, layout[i], actual,
+                                 static_cast<std::uint32_t>(slots[0]), static_cast<std::uint32_t>(slots[1]),
+                                 static_cast<std::uint32_t>(slots[2]), static_cast<std::uint32_t>(slots[3]),
+                                 static_cast<std::uint32_t>(slots[4]), static_cast<std::uint32_t>(slots[5]),
+                                 static_cast<std::uint32_t>(slots[6]), static_cast<std::uint32_t>(slots[7]));
+            } else {
+                static bool logged{};
+                if (!std::exchange(logged, true))
+                    spdlog::warn("[NativeLighting] slot {} expected {} got {}", i, layout[i], actual);
+            }
             return false;
         }
         in.targets[i] = reinterpret_cast<ID3D11RenderTargetView*>(textures[layout[i]].RTV);
@@ -4081,7 +4224,15 @@ bool CaptureNativeLighting(viewer::NativeLightingInputs& in, Renderer& renderer,
                 in.textures[38 + i] = runtime.snowCoverSrvs[i];
     }
     // The light grid is optional. A diffuse resolve needs only the shared, feature and per-frame buffers.
-    return in.constants[5] && in.constants[6] && in.constants[12] && in.textures[17];
+    const bool ready = in.constants[5] && in.constants[6] && in.constants[12] && in.textures[17];
+    if (!ready && worldMapPass) {
+        static bool loggedBufs{};
+        if (!std::exchange(loggedBufs, true))
+            spdlog::warn("[WorldMap] NativeLighting missing host resources: c5={} c6={} c12={} t17={}",
+                         in.constants[5] != nullptr, in.constants[6] != nullptr,
+                         in.constants[12] != nullptr, in.textures[17] != nullptr);
+    }
+    return ready;
 }
 
 void ReportSession(const RE::TESWorldSpace& world) {
@@ -4089,7 +4240,10 @@ void ReportSession(const RE::TESWorldSpace& world) {
     try {
         diagnostics::Session session;
         const auto version = REL::Module::get().version();
+        const auto& profile = runtime.startup.gameProfile;
         session.runtime = version.string(".") + (version.minor() == 5 ? " (SE)" : " (AE)");
+        session.runtime += profile.store == profiles::Store::GOG ? " GOG" : " Steam";
+        if (profile.IsExperimental()) session.runtime += " experimental";
         session.raster = runtime.backend->RasterMode();
         session.world = world.GetFormID();
         session.dataset = runtime.worldId.value_or(0);
@@ -4134,12 +4288,21 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
     Progress(reflection ? Phase::Reflection : Phase::Render);
     const HitchScope dispatch(reflection ? FrameHitch::Part::Reflection : FrameHitch::Part::Main);
     auto* world = Exterior();
-    if (!world || !runtime.exteriorFrame || runtime.gridWorldId != world->GetFormID() ||
-        RE::BSShaderManager::State::GetSingleton().interior)
-        return;
     auto* mgr = Manager::GetActiveManager();
-    if (mgr && (mgr->mapMode || !MatchesTerrain(world, mgr)))
-        return;
+    const bool inMapMode = mgr && mgr->mapMode;
+    WorldMapContext mapView{};
+    if (!reflection && inMapMode) mapView = InspectWorldMap(false, false);
+    const bool worldMapPass = !reflection && inMapMode && runtime.worldMapActive && mapView.active;
+    if (worldMapPass) {
+        if (RE::BSShaderManager::State::GetSingleton().interior || !runtime.worldId.value_or(0))
+            return;
+    } else {
+        if (!world || !runtime.exteriorFrame || runtime.gridWorldId != world->GetFormID() ||
+            RE::BSShaderManager::State::GetSingleton().interior)
+            return;
+        if (mgr && (mgr->mapMode || !MatchesTerrain(world, mgr)))
+            return;
+    }
     // The loading screen renders a Tamriel-flagged scene with the loading-menu camera (seen live: posAdjust at the
     // menu origin, zero sun/fog). Never draw the distant world into it.
     if (auto* ui = RE::UI::GetSingleton(); ui && ui->IsMenuOpen(RE::LoadingMenu::MENU_NAME))
@@ -4153,35 +4316,47 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
     if (reinterpret_cast<ID3D11DeviceContext*>(rd.context) != runtime.context.Get())
         return;
     SkyrimFrameSnapshot f;
+    f.isWorldMap = worldMapPass;
     f.settings = runtime.FrameSettings();
     f.settings.ApplyEnbAvailability(runtime.enb.frame.active);
-    viewer::NativeLightingInputs nativeInputs;
-    if (stage == MainStage::Surfaces) {
-        if (!CaptureNativeLighting(nativeInputs, *renderer, *shadow)) {
-            static bool logged{};
-            if (!std::exchange(logged, true))
-                spdlog::warn("[NativeLighting] frame {} is not a recognised deferred pass", runtime.frameNumber);
-            if (earlyPass) earlyPass->missed = LightingFallback::Reason::Pass;
-            return;
-        }
-        f.nativeLighting = &nativeInputs;
-        f.settings.enbLighting = false;
+    if (worldMapPass) {
+        f.settings.enableDistantGrass = false;
+        f.settings.enableDistantFx = false;
+        f.settings.repairWaterHorizon = false;
+        f.settings.matchImageFog = false;
+        f.settings.preserveNativeDepthTies = false;
+        f.settings.sceneDepthHiZ = false;
+        f.settings.enbShading = false;
+        f.settings.terrainShadows = false;
+        f.settings.distantSunShadows = false;
+        f.settings.groundShadows = false;
+        f.settings.virtualTerrain = false;
+        f.settings.smoothCellHandoff = false;
+        f.settings.treeSway = false;
+        f.settings.nativeDetail = false;
+        f.settings.wideDetail = false;
+        f.settings.staticLights = false;
+        f.settings.surfaceMasks = false;
+        f.settings.landSurface = false;
+        f.settings.predictiveStreaming = false;
+        f.settings.reuseDistantGrass = false;
     }
+    viewer::NativeLightingInputs nativeInputs;
     static const bool communityShaders = ::GetModuleHandleW(L"CommunityShaders.dll") != nullptr;
     f.communityShaders = communityShaders;
     f.frameNumber = runtime.frameNumber;
     f.device = runtime.device.Get();
     f.context = runtime.context.Get();
-    // Native reflection draws are never suppressed by the comparison.
-    f.activeCells = reflection ? &runtime.realCells : &runtime.cells;
-    f.grassActiveCells = &runtime.grassCells;
+    // Native reflection draws are never suppressed by the comparison; 3D World Map renders all cells.
+    f.activeCells = worldMapPass ? &runtime.worldMapAllVisible : (reflection ? &runtime.realCells : &runtime.cells);
+    f.grassActiveCells = worldMapPass ? nullptr : &runtime.grassCells;
     if (runtime.photoMode.state.handoffMode) f.settings.smoothCellHandoff = false;
     if (runtime.photoMode.state.nativeDetailBoost || runtime.photoMode.state.handoffMode)
         f.settings.nativeGrassLimit = 0.f;
     f.worldspaceFormId = runtime.worldId.value_or(0);
-    f.parentLod = runtime.child != nullptr;
+    f.parentLod = !worldMapPass && runtime.child != nullptr;
     f.isWaterReflectionPass = reflection;
-    if (!reflection) {
+    if (!reflection && !worldMapPass && world) {
         const auto* waterOwner = water::ResolveWaterOwnerWorld(
             world,
             [](const RE::TESWorldSpace& w) -> const RE::TESWorldSpace* { return w.parentWorld; },
@@ -4253,12 +4428,53 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
     f.screenHeight = state->screenHeight;
     f.drsScaleX = state->GetRuntimeData().dynamicResolutionWidthRatio;
     f.drsScaleY = state->GetRuntimeData().dynamicResolutionHeightRatio;
+    ComPtr<ID3D11RenderTargetView> rtv;
+    ComPtr<ID3D11DepthStencilView> dsv;
+    f.context->OMGetRenderTargets(1, &rtv, &dsv);
+    f.passRTV = rtv.Get();
+    f.passDSV = dsv.Get();
+    UINT viewportCount = 1;
+    f.context->RSGetViewports(&viewportCount, &f.viewport);
+    f.boundViewportCount = viewportCount;
+    if (!reflection) {
+        // Reject auxiliary/cubemap kNormal passes (e.g. CS/ENB dynamic cubemaps) before camera resolution and
+        // CaptureNativeLighting so they never overwrite kMAIN, pollute camera logs, or trip WorldMap/NativeLighting fallbacks.
+        const bool wrongTarget = (f.passRTV && f.passRTV != f.mainRTV) || (f.passDSV && f.passDSV != f.mainDSV);
+        const bool tinyViewport = viewportCount > 0 && surface.IsSmallView(f.viewport, f.drsScaleX, f.drsScaleY);
+        if (wrongTarget || tinyViewport) {
+            if (runtime.settings.enabled) {
+                static std::uint32_t skippedNonMain = 0;
+                if (skippedNonMain++ < 4)
+                    spdlog::info("[MainFilter] skipped non-main kNormal pass (frame {} wrongTarget={} tinyVp={} "
+                                 "cubemapProj=false passRTV={} passDSV={} vp={}x{})",
+                                 runtime.frameNumber, wrongTarget, tinyViewport, fmt::ptr(f.passRTV),
+                                 fmt::ptr(f.passDSV), f.viewport.Width, f.viewport.Height);
+            }
+            return;
+        }
+    }
     auto& data = shadow->GetRuntimeData();
     f.viewNear = data.viewNear;
     f.viewFar = data.viewFar;
     auto* worldCam = RE::Main::WorldRootCamera();
-    if (worldCam) {
-        f.engineCameraPos = Vector(worldCam->world.translate);
+    RE::NiCamera* activeCam = worldCam;
+    if (worldMapPass) {
+        RE::NiCamera* mapCam = nullptr;
+        if (const auto* rd2 = mapView.menu ? mapView.menu->GetRuntimeData2() : nullptr)
+            mapCam = FindNiCameraInTree(rd2->camera.cameraRoot.get());
+        const RE::NiCamera* accCam = self ? self->camera : nullptr;
+        if (accCam && (accCam == mapCam || accCam == worldCam || !mapCam))
+            activeCam = const_cast<RE::NiCamera*>(accCam);
+        else if (mapCam)
+            activeCam = mapCam;
+        if (!runtime.worldMapFirstCameraLogged) {
+            runtime.worldMapFirstCameraLogged = true;
+            spdlog::info("[WorldMap] camera selection: active={} acc={} mapCam={} worldCam={}",
+                         fmt::ptr(activeCam), fmt::ptr(accCam), fmt::ptr(mapCam), fmt::ptr(worldCam));
+        }
+    }
+    if (activeCam) {
+        f.engineCameraPos = Vector(activeCam->world.translate);
         f.hasEngineCamera = true;
     }
     if (reflection) {
@@ -4300,24 +4516,33 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
         f.posAdjust = pos;
         f.prevPosAdjust = prevPos;
     } else {
-        if (!worldCam)
+        if (!activeCam) {
+            if (worldMapPass) FailWorldMap("no active map camera");
             return;
-        if (runtime.settings.enabled) {
+        }
+        if (runtime.settings.enabled && !worldMapPass) {
             static bool forensicsLogged = false;
             if (!std::exchange(forensicsLogged, true))
-                LogCameraForensics(state, worldCam, data, preFinishShadow);
+                LogCameraForensics(state, activeCam, data, preFinishShadow);
         }
-        const auto cam = ResolveMainCamera(state, data, worldCam, preFinishShadow);
+        const auto cam = ResolveMainCamera(state, data, activeCam, preFinishShadow);
         static const char* lastSource = nullptr;
         static std::uint64_t rejected = 0, resolved = 0;
         if (cam.error >= kMaxCameraError) {
             // Never draw distant geometry from a non-world camera.
             if (runtime.settings.enabled) {
-                if (rejected++ % 600 == 0)
+                if (worldMapPass) {
+                    spdlog::warn("[WorldMap] frame {} camera mismatch (best {} off by {:.1f} units, eye=({:.1f}, "
+                                 "{:.1f}, {:.1f}) engine=({:.1f}, {:.1f}, {:.1f}))",
+                                 runtime.frameNumber, cam.source, cam.error, cam.eye.x, cam.eye.y, cam.eye.z,
+                                 f.engineCameraPos.x, f.engineCameraPos.y, f.engineCameraPos.z);
+                    FailWorldMap("camera transform mismatch");
+                } else if (rejected++ % 600 == 0) {
                     spdlog::warn("[Camera] frame {} no world-matching camera (best {} off by {:.1f} units, eye=({:.1f}, "
                                  "{:.1f}, {:.1f}) engine=({:.1f}, {:.1f}, {:.1f})). Skipping pass ({} skipped).",
                                  runtime.frameNumber, cam.source, cam.error, cam.eye.x, cam.eye.y, cam.eye.z,
                                  f.engineCameraPos.x, f.engineCameraPos.y, f.engineCameraPos.z, rejected);
+                }
                 lastSource = nullptr;
             }
             return;
@@ -4345,14 +4570,6 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
         f.posAdjust = cam.posAdjust;
         f.prevPosAdjust = cam.prevPosAdjust;
     }
-    ComPtr<ID3D11RenderTargetView> rtv;
-    ComPtr<ID3D11DepthStencilView> dsv;
-    f.context->OMGetRenderTargets(1, &rtv, &dsv);
-    f.passRTV = rtv.Get();
-    f.passDSV = dsv.Get();
-    UINT viewportCount = 1;
-    f.context->RSGetViewports(&viewportCount, &f.viewport);
-    f.boundViewportCount = viewportCount;
     if (reflection) {
         water::ReflectionTargetDesc rtvDesc{}, dsvDesc{};
         if (!InspectReflectionTargets(f.passRTV, f.mainRTV, f.passDSV, rtvDesc, dsvDesc)) {
@@ -4382,29 +4599,40 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
                          runtime.frameNumber, f.viewport.Width, f.viewport.Height, viewportCount);
     }
     if (!reflection) {
-        // Reject auxiliary/cubemap kNormal passes (e.g. ENB dynamic cubemaps on Nolvus SE 1.5.97) so they never
-        // overwrite kMAIN, thrash Hi-Z history on viewport changes, or steal streaming feedback slots.
-        const bool wrongTarget = (f.passRTV && f.passRTV != f.mainRTV) || (f.passDSV && f.passDSV != f.mainDSV);
-        const bool tinyViewport = viewportCount > 0 && surface.IsSmallView(f.viewport, f.drsScaleX, f.drsScaleY);
         const float screenAspect = f.screenHeight > 0 ? static_cast<float>(f.screenWidth) / f.screenHeight : 1.0f;
         const bool cubemapProj = std::abs(f.projMat._11 - 1.0f) < 1e-3f && std::abs(f.projMat._22 - 1.0f) < 1e-3f &&
                                  std::abs(screenAspect - 1.0f) > 0.1f;
-        if (wrongTarget || tinyViewport || cubemapProj) {
+        if (cubemapProj) {
             if (runtime.settings.enabled) {
-                static std::uint32_t skippedNonMain = 0;
-                if (skippedNonMain++ < 4)
-                    spdlog::info("[MainFilter] skipped non-main kNormal pass (frame {} wrongTarget={} tinyVp={} "
-                                 "cubemapProj={} passRTV={} passDSV={} vp={}x{} proj11={:.3f} proj22={:.3f})",
-                                 runtime.frameNumber, wrongTarget, tinyViewport, cubemapProj, fmt::ptr(f.passRTV),
-                                 fmt::ptr(f.passDSV), f.viewport.Width, f.viewport.Height, f.projMat._11, f.projMat._22);
+                static std::uint32_t skippedCubemap = 0;
+                if (skippedCubemap++ < 4)
+                    spdlog::info("[MainFilter] skipped non-main kNormal pass (frame {} wrongTarget=false tinyVp=false "
+                                 "cubemapProj=true passRTV={} passDSV={} vp={}x{} proj11={:.3f} proj22={:.3f})",
+                                 runtime.frameNumber, fmt::ptr(f.passRTV), fmt::ptr(f.passDSV), f.viewport.Width,
+                                 f.viewport.Height, f.projMat._11, f.projMat._22);
             }
             return;
         }
+        if (stage == MainStage::Surfaces) {
+            if (!CaptureNativeLighting(nativeInputs, *renderer, *shadow, worldMapPass)) {
+                if (worldMapPass) {
+                    FailWorldMap("Community Shaders deferred G-buffer not active on map pass");
+                } else {
+                    static bool logged{};
+                    if (!std::exchange(logged, true))
+                        spdlog::warn("[NativeLighting] frame {} is not a recognised deferred pass", runtime.frameNumber);
+                    if (earlyPass) earlyPass->missed = LightingFallback::Reason::Pass;
+                }
+                return;
+            }
+            f.nativeLighting = &nativeInputs;
+            f.settings.enbLighting = false;
+        }
         // Observed symmetrically in both passive (generated) and active (independent) modes:
         // Skyrim rendered a real main-target exterior WorldRootCamera pass this frame.
-        runtime.exteriorWorldRendered = true;
+        if (!worldMapPass) runtime.exteriorWorldRendered = true;
     }
-    if (activeCapture) {
+    if (activeCapture && !worldMapPass) {
         // Resolve the depth range from actual opaque bindings. Finish can leave
         // the narrower decal viewport bound or no viewport at all. Never let
         // the replay mask or its depth override escape into the main renderer.
@@ -4424,24 +4652,26 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
     if (!runtime.settings.enabled)
         return;
     if (Transitioning()) return;
-    if (!reflection && !runtime.photoMode.state.handoffMode && cellsDirty.exchange(false))
+    if (!reflection && !worldMapPass && !runtime.photoMode.state.handoffMode && cellsDirty.exchange(false))
         UpdateCells(world);
     // UpdateCells can reallocate the leaving list. Borrow only the final span.
-    if (!f.parentLod && !runtime.photoMode.state.handoffMode)
+    if (!worldMapPass && !f.parentLod && !runtime.photoMode.state.handoffMode)
         f.grassLeaving = runtime.grassHandoff.Leaving();
-    f.hiddenFormIds = (reflection || !runtime.handoffSuppressActive.load(std::memory_order_relaxed))
-                          ? std::span<const std::uint32_t>(runtime.liveNativeFormIds)
-                          : std::span<const std::uint32_t>(runtime.handoffLiveNativeFormIds);
-    // This also runs in child worlds, which bypass UpdateLiveNativeRefs.
-    // A detached or culled proxy immediately gives the cooked spin back.
-    const auto* backend = dynamic_cast<const NaniteRuntimeBackend*>(runtime.backend.get());
-    if (const auto* spins = backend ? backend->Spins(f.worldspaceFormId) : nullptr) {
-        f.hiddenFormIds = runtime.spinHandoff.Hidden(f.hiddenFormIds, spins->replacements,
-            [](std::uint32_t id) {
-                auto ref = PinReference(id);
-                const auto* base = ref ? ref->GetBaseObject() : nullptr;
-                return base && base->Is(RE::FormType::MovableStatic) && HasLiveVisible3D(*ref, true);
-            });
+    if (!worldMapPass) {
+        f.hiddenFormIds = (reflection || !runtime.handoffSuppressActive.load(std::memory_order_relaxed))
+                              ? std::span<const std::uint32_t>(runtime.liveNativeFormIds)
+                              : std::span<const std::uint32_t>(runtime.handoffLiveNativeFormIds);
+        // This also runs in child worlds, which bypass UpdateLiveNativeRefs.
+        // A detached or culled proxy immediately gives the cooked spin back.
+        const auto* backend = dynamic_cast<const NaniteRuntimeBackend*>(runtime.backend.get());
+        if (const auto* spins = backend ? backend->Spins(f.worldspaceFormId) : nullptr) {
+            f.hiddenFormIds = runtime.spinHandoff.Hidden(f.hiddenFormIds, spins->replacements,
+                [](std::uint32_t id) {
+                    auto ref = PinReference(id);
+                    const auto* base = ref ? ref->GetBaseObject() : nullptr;
+                    return base && base->Is(RE::FormType::MovableStatic) && HasLiveVisible3D(*ref, true);
+                });
+        }
     }
     if (auto* player = RE::PlayerCharacter::GetSingleton())
         f.playerPos = Vector(player->GetPosition());
@@ -4494,7 +4724,9 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
     }
     if (!reflection && stage == MainStage::Complete && !runtime.lighting.AllowsBuiltIn(runtime.privateFrame || UsesOwnPicture())) {
         // The game's own distance comes back with the next frame, because this one does not set mainPassReady.
-        runtime.lighting.Missed(f.frameNumber, missed);
+        // Never let a World Map pass poison exterior LightingFallback.
+        if (worldMapPass) FailWorldMap("Community Shaders deferred pass did not run on map frame");
+        else runtime.lighting.Missed(f.frameNumber, missed);
         return;
     }
     static RE::Setting* shadowRange = FindNativeSetting("fShadowDistance:Display");
@@ -4520,19 +4752,24 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
         f.viewport = surface.Scaled(f.drsScaleX, f.drsScaleY);
         f.viewportSynthesized = true;
     }
+    const bool earlyMapComplete = worldMapPass && stage == MainStage::Complete && earlyPass && earlyPass->owner == self;
     if (!reflection) {
         // The renderer has already narrowed the depth range for its decals here. Compare
         // the size only, so the surfaces get the range its own world draws used.
-        if (stage == MainStage::Surfaces) f.viewport.MinDepth = 0.f, f.viewport.MaxDepth = 1.f;
+        if (stage == MainStage::Surfaces || earlyMapComplete) f.viewport.MinDepth = 0.f, f.viewport.MaxDepth = 1.f;
         if (!surface.Contains(f.viewport)) return;
         const bool matched = observed.Apply(f, swapped);
         if (matched && stage != MainStage::Surfaces) runtime.worldPass.Confirm(f.frameNumber);
         if (stage == MainStage::Surfaces && !matched) {
             // A wrong range would sink distant surfaces into the ground.
-            if (earlyPass) earlyPass->missed = LightingFallback::Reason::DepthRange;
-            static bool logged{};
-            if (!std::exchange(logged, true))
-                spdlog::warn("[NativeLighting] frame {} has no confirmed world depth range", f.frameNumber);
+            if (worldMapPass) {
+                FailWorldMap("no confirmed world depth range on map pass");
+            } else {
+                if (earlyPass) earlyPass->missed = LightingFallback::Reason::DepthRange;
+                static bool logged{};
+                if (!std::exchange(logged, true))
+                    spdlog::warn("[NativeLighting] frame {} has no confirmed world depth range", f.frameNumber);
+            }
             return;
         }
         if (nativeReverse && !matched)
@@ -4557,7 +4794,7 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
         runtime.backend->OnRenderWaterReflection(f);
         UpdateReflectionFilterGate(runtime.backend->LastReflectionSucceeded());
     } else {
-        if (!runtime.grassBuffer.Bind(f)) {
+        if (!worldMapPass && !runtime.grassBuffer.Bind(f)) {
             f.settings.nativeGrassLimit = 0.f;
             static bool warned{};
             if (!std::exchange(warned, true)) spdlog::warn("[NativeGrassLimit] Cannot create fade buffer, using strict exclusion");
@@ -4590,14 +4827,14 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
                 f.postZCopyDSV = nullptr;
         }
         ImageFogHistory candidate{};
-        if ((nativeReverse || imageFog.curve.x > 0) && runtime.backend->IsDatasetReady()) {
+        if (!worldMapPass && (nativeReverse || imageFog.curve.x > 0) && runtime.backend->IsDatasetReady()) {
             auto* water = RE::TESWaterSystem::GetSingleton();
             const bool dry = water && !water->playerUnderwater && !water->partiallyUnderwater;
             candidate = ImageFogHistory::Candidate(f, dry, !runtime.inInterior, nativeReverse);
         }
-        const auto traceMode = f.settings.ImageTrace();
+        const auto traceMode = worldMapPass ? ImageTraceMode::Off : f.settings.ImageTrace();
         const bool observing = traceMode == ImageTraceMode::Reference;
-        const bool deferred = !observing && candidate.Follows(verifiedFog);
+        const bool deferred = !worldMapPass && !observing && candidate.Follows(verifiedFog);
         if (deferred) {
             // Preserve the raw BSFogProperty constants above, but shade the
             // surface only once. Both untouched native pixels and the guarded
@@ -4607,7 +4844,7 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
             // sky-blue ISSAOCompositeFog tint on overridden geometry and midground trees.
             f.blendNearFog = false;
         }
-        if (runtime.photoMode.state.active && !observing && stage != MainStage::Overlays) {
+        if (!worldMapPass && runtime.photoMode.state.active && !observing && stage != MainStage::Overlays) {
             f.fullGeometry = runtime.photoMode.state.full;
             if (runtime.photoMode.state.detailed && !f.fullGeometry)
                 f.settings.errorThresholdPx = runtime.photoMode.state.AdaptiveErrorPx();
@@ -4618,26 +4855,40 @@ void Dispatch(Accumulator* self, bool reflection, const WorldDrawTargets& observ
         if (stage == MainStage::Overlays) {
             runtime.backend->OnRenderOverlays(f);
         } else {
-            if (!observing) UpdateObjectHandoff(world, f);
+            if (!observing && !worldMapPass && world) UpdateObjectHandoff(world, f);
             Progress(Phase::Render);
             runtime.backend->OnRenderDistantWorld(f);
-            if (!runtime.summaryWritten && !observing && runtime.backend->IsDatasetReady() &&
+            if (!runtime.summaryWritten && !observing && !worldMapPass && world && runtime.backend->IsDatasetReady() &&
                 (stage != MainStage::Surfaces || runtime.backend->NativeLightingResolved()))
                 ReportSession(*world);
         }
         if (stage == MainStage::Surfaces) {
             const bool drawn = runtime.backend->IsDatasetReady() && runtime.backend->NativeLightingResolved();
             if (earlyPass) earlyPass->drawn = drawn;
-            if (drawn) runtime.lighting.Drawn(f.frameNumber);
-            else if (runtime.backend->IsDatasetReady()) runtime.lighting.NotResolved();
+            if (drawn) {
+                runtime.lighting.Drawn(f.frameNumber);
+                if (worldMapPass) {
+                    runtime.worldMapRejects = 0;
+                    runtime.worldMapLastRejectFrame = 0;
+                }
+            } else if (worldMapPass && runtime.backend->IsDatasetReady()) {
+                FailWorldMap("NativeLighting did not resolve on map pass");
+            } else if (!worldMapPass && runtime.backend->IsDatasetReady()) {
+                runtime.lighting.NotResolved();
+            }
             static bool logged{};
             if (drawn && !std::exchange(logged, true))
                 spdlog::info("[NativeLighting] frame {} first pass lit by the installed renderer", f.frameNumber);
             return;
         }
         runtime.mainPassReady = !observing && runtime.backend->IsDatasetReady();
-        if (runtime.settings.virtualTerrain) terrain::End(self, runtime.mainPassReady);
-        if (runtime.firstGridDraw && runtime.mainPassReady) {
+        if (worldMapPass && runtime.mainPassReady) {
+            runtime.worldMapRejects = 0;
+            runtime.worldMapLastRejectFrame = 0;
+            if (earlyMapComplete) earlyPass->complete = true;
+        }
+        if (!worldMapPass && runtime.settings.virtualTerrain) terrain::End(self, runtime.mainPassReady);
+        if (!worldMapPass && runtime.firstGridDraw && runtime.mainPassReady) {
             const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - runtime.gridStart);
             spdlog::info("[ParentLOD] drawn frame={} grid={:08X} dataset={:08X} excluded={} filter={} firstDrawMs={:.2f}",
                          f.frameNumber, runtime.gridWorldId, f.worldspaceFormId, runtime.cells.excludedCount,
@@ -4707,20 +4958,42 @@ void BlendedDecals(Accumulator* self, std::uint32_t flags) {
     const bool probe = runtime.activeAtStart && census::sampling && self == dispatching;
     if (probe) activecell::Boundary(true);
     if (auto* pass = earlyPass; pass && pass->owner == self && !Transitioning() && shadeCoarseGround &&
-        renderThread.load(std::memory_order_relaxed) == ::GetCurrentThreadId()) ShadeNativeSun(*pass->camera, true);
+        !runtime.worldMapActive && renderThread.load(std::memory_order_relaxed) == ::GetCurrentThreadId())
+        ShadeNativeSun(*pass->camera, true);
     // Before the original call: decals then also land on the new surfaces, and the
     // renderer lights and composites them together with its own.
-    if (auto* pass = earlyPass; pass && pass->owner == self && !pass->drawn &&
+    if (auto* pass = earlyPass; pass && pass->owner == self && !pass->drawn && !pass->complete &&
         renderThread.load(std::memory_order_relaxed) == ::GetCurrentThreadId()) {
         pass->missed = LightingFallback::Reason::None;
         // This also draws the first frame of a new dataset, before anything has shown that it is ready. Only the
         // upload stays between frames.
-        if (lateReady.load() && runtime.settings.enabled && runtime.lighting.UsesHost() && !runtime.privateFrame &&
-            (runtime.backend->IsDatasetReady() || !runtime.backend->HasPendingDataset()) && !UsesOwnPicture())
-            Dispatch(self, false, *pass->targets, *pass->camera, MainStage::Surfaces);
+        if (lateReady.load() && runtime.settings.enabled && !runtime.privateFrame &&
+            (runtime.backend->IsDatasetReady() || !runtime.backend->HasPendingDataset())) {
+            if (runtime.lighting.UsesHost() && !UsesOwnPicture()) {
+                Dispatch(self, false, *pass->targets, *pass->camera, MainStage::Surfaces);
+            } else if (!runtime.lighting.UsesHost() && runtime.worldMapActive) {
+                // On ENB and Vanilla, draw the 3D World Map before blended decals/transparents
+                // so Skyrim's semi-transparent 3D map clouds composite cleanly over Nanite geometry.
+                Dispatch(self, false, *pass->targets, *pass->camera, MainStage::Complete);
+            }
+        }
     }
     origBlendedDecals.load()(self, flags);
     if (probe) activecell::Boundary(false);
+}
+
+// A call at a fixed offset inside a game function, on a runtime whose code was never checked, is hooked only
+// while it still leads to the function the checked executables show. SE profiles are all checked.
+bool TrustCallSite(std::uintptr_t site, std::uint64_t aeCalleeId, std::string_view name) {
+    const auto& profile = runtime.startup.gameProfile;
+    if (profile.CallSitesChecked()) return true;
+    const auto callee = safe_hook::DirectCallTarget(site);
+    const auto expected = REL::Module::IsAE() ? REL::ID{aeCalleeId}.address() : std::uintptr_t{};
+    const bool ok = profiles::TrustCallSite(profile, callee, expected);
+    if (!ok)
+        spdlog::warn("[Runtime] {} on {} leads to {:X}, not ID {} at {:X}. Hook skipped. [{}]", name, profile.label,
+                     callee, aeCalleeId, expected, safe_hook::FormatEntryBytesHex(site, 8));
+    return ok;
 }
 
 // Community Shaders replaces these two calls of Main::RenderWorld, one right after the other.
@@ -4751,7 +5024,8 @@ std::string CallBytes(std::uintptr_t site) {
 
 void InstallNativeLightingHook() {
     const auto renderer = ::GetModuleHandleW(L"CommunityShaders.dll");
-    if (!renderer && !runtime.settings.nativeLighting && !runtime.settings.groundShadows) return;
+    const bool wantMapEarly = runtime.settings.worldMap || !runtime.startup.environment.flatWorldMap;
+    if (!renderer && !runtime.settings.nativeLighting && !runtime.settings.groundShadows && !wantMapEarly) return;
     const auto site = DeferredCallSite();
     // Dynamic Terrain Deformation can wrap CS at DataLoaded. A restored game call,
     // unknown trampoline or dormant CS beside ENB is not evidence of a deferred pass.
@@ -4763,10 +5037,16 @@ void InstallNativeLightingHook() {
         spdlog::info("[NativeLighting] {} is in front of the deferred pass of Community Shaders and stays in the chain",
                      ModuleName(calls.site));
     // InstallSafeCall5 captures the current target, including any intervening plugin.
-    const bool wanted = renderer ? runtime.settings.nativeLighting && ownsCall : runtime.settings.groundShadows;
+    // With Community Shaders the call's owner proves the site. Without it (or when CS is dormant beside ENB)
+    // the call is the game's own, and on a runtime nobody checked it must still lead to the blended-decals function.
+    const bool dormantWithEnb = renderer && !ownsCall && runtime.startup.environment.enb;
+    const bool wanted = (renderer && !dormantWithEnb)
+                            ? (runtime.settings.nativeLighting && ownsCall)
+                            : ((runtime.settings.groundShadows || wantMapEarly) &&
+                               TrustCallSite(site, profiles::kAeDeferredCalleeId, "Main::RenderWorld deferred call"));
     const bool ok = wanted && safe_hook::InstallSafeCall5(site, &BlendedDecals, origBlendedDecals);
-    shadeCoarseGround = ok && !renderer;
-    runtime.lighting.SetHost({renderer != nullptr, runtime.startup.environment.enb, ownsCall, ok});
+    shadeCoarseGround = ok && !renderer && runtime.settings.groundShadows;
+    runtime.lighting.SetHost({renderer != nullptr, runtime.startup.environment.enb, ownsCall, ok && (!renderer || ownsCall)});
     spdlog::info("[NativeLighting] deferred pass hook installed={} rendererFound={} ownsCall={} runtime={} siteOwner={} anchorOwner={} "
                  "site=[{}] anchor=[{}]", ok, renderer != nullptr, ownsCall, REL::Module::get().version().string("."),
                  ModuleName(calls.site), ModuleName(calls.anchor), siteBytes, anchorBytes);
@@ -4873,7 +5153,9 @@ void ShadowMasks(bool a_arg) {
     if (renderThread.load(std::memory_order_relaxed) != ::GetCurrentThreadId() ||
         !runtime.haveDevice || !runtime.context || runtime.stopped)
         return;
-    const bool active = runtime.settings.enabled && !runtime.inInterior && runtime.worldId.value_or(0) != 0 && !Transitioning();
+    const auto* mgr = Manager::GetActiveManager();
+    const bool active = runtime.settings.enabled && !runtime.inInterior && !runtime.worldMapActive &&
+                        (!mgr || !mgr->mapMode) && runtime.worldId.value_or(0) != 0 && !Transitioning();
     if (active && runtime.enb.frame.active && runtime.settings.groundShadows) shadowMaskFrame = runtime.frameNumber;
     FadeGround(active);
 }
@@ -4953,11 +5235,12 @@ void Finish(Accumulator* self, std::uint32_t flags) {
                 // and the water pass unbinds the normals before Finish returns.
                 using RT = RE::RENDER_TARGETS;
                 const auto& slots = d.renderTargets;
-                if (observation.renderer && slots[0] == RT::kMAIN && slots[1] == RT::kMOTION_VECTOR &&
+                if (observation.renderer && slots[0] == RT::kMAIN &&
+                    (slots[1] == RT::kMOTION_VECTOR || slots[1] == RT::kNONE) &&
                     (slots[2] == RT::kNORMAL_TAAMASK_SSRMASK || slots[2] == RT::kNORMAL_TAAMASK_SSRMASK_SWAP))
                     observation.forwardNormal = reinterpret_cast<ID3D11RenderTargetView*>(
                         observation.renderer->GetRuntimeData().renderTargets[slots[2]].RTV);
-                if (runtime.settings.enabled && observation.renderer && slots[0] == RT::kMAIN)
+                if (runtime.settings.enabled && !runtime.worldMapActive && observation.renderer && slots[0] == RT::kMAIN)
                     ShadeNativeSun(preFinishShadow);
             }
         }
@@ -4980,7 +5263,7 @@ void Finish(Accumulator* self, std::uint32_t flags) {
     currentCascade = outer;
     dispatching = previous;
     if (canDrawEarly) earlyPass = outerEarly;
-    if (lateReady.load() && (isMainWorld || isReflection))
+    if (lateReady.load() && (isMainWorld || isReflection) && !early.complete)
         Dispatch(self, isReflection, observation.targets, preFinishShadow,
                  early.drawn ? MainStage::Overlays : MainStage::Complete, early.missed);
 }
@@ -5261,7 +5544,7 @@ std::uintptr_t FindDetachAllReleaseTarget(std::uintptr_t detachAllAddr, std::siz
         return 0u;
     const auto callOff = guards::FindUniqueDirectCallAfterPattern(
         std::span<const std::uint8_t>(code.data(), scanBytes), releaseSitePattern, callOffsetFromMatch);
-    if (!callOff)
+    if (!callOff || !TrustCallSite(detachAllAddr + *callOff, profiles::kAeLayerReleaseId, "DetachAll release"))
         return 0u;
     return safe_hook::DirectCallTarget(detachAllAddr + *callOff);
 }
@@ -5337,7 +5620,8 @@ void InstallEarlyHooks(Startup startup, std::unique_ptr<IRuntimeNaniteBackend> b
     runtime.endInstalled = safe_hook::InstallSafeEntryDetour(end.address(), &End, origEnd, chained);
     const char* endMode = "entry";
     if (!runtime.endInstalled) {
-        runtime.endInstalled = safe_hook::InstallSafeCall5(end.address() + 9, &Present, origPresent);
+        runtime.endInstalled = TrustCallSite(end.address() + 9, profiles::kAePresentCalleeId, "Renderer::End present call") &&
+                               safe_hook::InstallSafeCall5(end.address() + 9, &Present, origPresent);
         endMode = runtime.endInstalled ? "call+9" : "Begin fallback";
     }
     runtime.presentInstalled = runtime.endInstalled;
@@ -5555,6 +5839,16 @@ void InstallLateHooks() {
                 if (!runtime.ngioWarning.empty() && runtime.settings.enableDistantGrass)
                     spdlog::warn("[Grass] {}", runtime.ngioWarning);
             }
+        }
+        runtime.flatWorldMapReason = DetectFlatWorldMap(::GetModuleHandleW(L"FlatMapMarkersSSE.dll") != nullptr, full, light);
+        const bool flatMap = !runtime.flatWorldMapReason.empty();
+        if (flatMap != runtime.startup.environment.flatWorldMap) {
+            runtime.startup.environment.flatWorldMap = flatMap;
+            ReadConfig();
+        }
+        if (flatMap) {
+            spdlog::info("[WorldMap] flat/paper world map detected ({}); WorldMap={} (override in SkyrimNanite_Custom.ini or Shift+Home)",
+                         runtime.flatWorldMapReason, runtime.settings.worldMap);
         }
         runtime.backend->SetLoadedPlugins(std::move(full), std::move(light));
         IndexDynamicLod(*data);

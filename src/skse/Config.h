@@ -83,6 +83,7 @@ struct Environment {
     bool enb{};      // ENBSeries runs the picture
     bool balanced{}; // The distance was built for a card below 10 GB
     bool communityShaders{};
+    bool flatWorldMap{}; // Flat/paper world map mod (e.g. FWMF / FlatMapMarkersSSE) detected
 };
 
 // Snapshot of the game's live settings. The two fades are independent.
@@ -137,6 +138,7 @@ struct Config {
     bool matchImageFog = false;  // Optional native fog response on guarded winners.
     bool enableReverseZ = true;
     bool enableWaterReflections = true;
+    bool worldMap = true;
     std::uint32_t debugMode = 0;
     float debugSplit = 0.f;
     float debugSplitFeatherPx = 0.f;

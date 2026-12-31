@@ -3,7 +3,7 @@
 #include "SkyrimHookLayer.h"
 #include "Startup.h"
 #include "SessionDiagnostics.h"
-#include "TerrainNodeGuards.h"
+#include "RuntimeProfiles.h"
 #include <spdlog/pattern_formatter.h>
 
 namespace {
@@ -59,8 +59,12 @@ void Message(SKSE::MessagingInterface::Message* message) {
         break;
     }
 }
-bool Supported(const REL::Version& runtime) {
-    return guards::IsSupportedRuntimeVersion(runtime.major(), runtime.minor(), runtime.patch());
+profiles::Version Plain(const REL::Version& v) {
+    return {v.major(), v.minor(), v.patch(), v.build()};
+}
+// Query and Load both check SKSE's packed runtime. AE loaders can go straight to Load.
+bool Supported(const REL::Version& skse) {
+    return profiles::FindSkse(Plain(skse)) != nullptr;
 }
 } // namespace
 
@@ -93,14 +97,29 @@ extern "C" __declspec(dllexport) bool SKSEPlugin_Load(const SKSE::LoadInterface*
         log->flush_on(spdlog::level::warn);
         spdlog::set_default_logger(std::move(log));
     }
+    // The executable's own version selects the Address Library file and every hook site. It must name the
+    // same profile as SKSE's version, so a GOG executable never gets Steam sites or the other way round.
+    const auto file = REL::Module::get().version();
+    const auto* profile = profiles::Admit(Plain(skse->RuntimeVersion()), Plain(file));
+    if (!profile) {
+        spdlog::error("SKSE reports {} but SkyrimSE.exe is {}. Install SKSE64 for this game version and store.",
+                      skse->RuntimeVersion().string("."), file.string("."));
+        if (auto logger = spdlog::default_logger()) logger->flush();
+        return false;
+    }
     SKSE::AllocTrampoline(128);
-    spdlog::info("SkyrimNanite loaded on {} (plugin {})", skse->RuntimeVersion().string(), diagnostics::Version());
-    if (auto logger = spdlog::default_logger())
-        logger->flush();
     const auto* bus = SKSE::GetMessagingInterface();
     if (!bus || !bus->RegisterListener(Message)) return false;
+    spdlog::info("SkyrimNanite loaded on {} ({}{}, {}, plugin {})", skse->RuntimeVersion().string("."), profile->label,
+                 profile->IsExperimental() ? ", experimental" : "", profiles::EvidenceName(profile->evidence),
+                 diagnostics::Version());
+    if (profile->evidence == profiles::Evidence::AddressLibrary)
+        spdlog::warn("[Runtime] Only the Address Library was checked for {}. Some hooks may be skipped. "
+                     "Include SkyrimNanite.log when reporting issues.", profile->label);
+    if (auto logger = spdlog::default_logger())
+        logger->flush();
     // The game has no window and no graphics device yet, so a build has the whole PC to itself.
     const auto game = GameFolder();
-    startup = PrepareDistance(game, game / L"Data/SKSE/Plugins/SkyrimNanite.ini");
+    startup = PrepareDistance(game, game / L"Data/SKSE/Plugins/SkyrimNanite.ini", *profile);
     return true;
 }
