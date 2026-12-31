@@ -1,5 +1,6 @@
 #pragma once
 #include "Config.h"
+#include "RuntimeProfiles.h"
 #include "autocook/AutoCook.h"
 #include <Windows.h>
 #include <algorithm>
@@ -86,6 +87,7 @@ std::optional<BuilderResult> TryBuilderPaths(const std::filesystem::path& virtua
 
 // Decided once, before the game creates its window.
 struct Startup {
+    profiles::Profile gameProfile{};   // The exact pair admitted by SKSEPlugin_Load
     std::filesystem::path gameFolder;   // Skyrim folder containing SkyrimSE.exe and Data
     std::filesystem::path ini, own;     // The mod's settings and the player's choices for this mod list
     std::filesystem::path cache;        // Folder with 0000003C and so on. Empty reads the one in Data.
@@ -147,7 +149,8 @@ class LiveWorldCooker {
 
 // Compares the build of this mod list with the installed files and has it built when needed. Shows the
 // builder's window and waits for it. Never throws.
-Startup PrepareDistance(const std::filesystem::path& gameFolder, const std::filesystem::path& ini);
+Startup PrepareDistance(const std::filesystem::path& gameFolder, const std::filesystem::path& ini,
+                        const profiles::Profile& gameProfile);
 // A renamed D3D11 proxy also answers to ENB's own functions.
 bool EnbLoaded();
 } // namespace snan::skse

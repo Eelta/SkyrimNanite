@@ -44,9 +44,11 @@
 #include <bit>
 #include "PhotoControls.h"
 #include "../../tests/TestHostShaders.inl"
+#include "RuntimeProfiles.h"
 #include "TerrainNodeGuards.h"
 #include "TerrainOwnership.h"
 #include "WaterReflection.h"
+#include "WorldMapPolicy.h"
 #include "viewer/NativeLighting.h"
 #include "viewer/TerrainLighting.h"
 #include <catch2/catch_test_macros.hpp>
@@ -252,6 +254,331 @@ TEST_CASE("Open Shaders keeps its runtime switch for linear lighting and compile
     const bool community = compile("#if defined(SNAN_DYNAMIC_LL) || !defined(ENABLE_LL)\n#error Expected Community Shaders\n#endif");
     INFO(error);
     CHECK(community);
+}
+
+TEST_CASE("Community Shaders 1.0.0 headers compile cleanly without MipBias or newer Color helpers", "[community-lighting]") {
+    namespace fs = std::filesystem;
+    struct Folder {
+        fs::path path = fs::current_path() / ("cs-100-" + std::to_string(GetCurrentProcessId()));
+        ~Folder() { std::error_code ec; fs::remove_all(path, ec); }
+    } folder;
+    const auto host = folder.path / "Shaders", common = host / "Common", plugin = folder.path / "SKSE/SkyrimNanite";
+    const auto settings = folder.path / "SKSE/CommunityShaders/SettingsUser.json";
+    const auto shaders = fs::path(PROJECT_ROOT) / "src/viewer/Shaders";
+    fs::create_directories(common);
+    fs::create_directories(host / "TerrainShadows");
+    fs::create_directories(host / "CloudShadows");
+    fs::create_directories(host / "Features");
+    fs::create_directories(plugin / "Shaders");
+    fs::create_directories(settings.parent_path());
+    fs::copy_file(shaders / "NativeSurface.hlsli", plugin / "Shaders/NativeSurface.hlsli");
+
+    // Faithful CS v1.0.0 header contract: no ColorManagement.hlsli, no Color::Diffuse/Ambient/RGBToYCoCg,
+    // no SharedData::GetAmbient or MipBias, no ShadowSampling::GetDirectionalLighting, 4-arg GetWorldShadow
+    // calling TerrainShadows/CloudShadows WITHOUT including them (and unguarded feature headers!),
+    // plus CameraView[1] eye-array FrameBuffer.
+    std::ofstream(common / "Permutation.hlsli") << '\n';
+    std::ofstream(common / "FrameBuffer.hlsli") << R"(
+#ifndef __FRAMEBUFFER_DEPENDENCY_HLSL__
+#define __FRAMEBUFFER_DEPENDENCY_HLSL__
+namespace FrameBuffer {
+    cbuffer PerFrame : register(b12) {
+        row_major float4x4 CameraView[1];
+        float4 CameraPosAdjust[1];
+        float4 CameraPreviousPosAdjust[1];
+    };
+}
+#endif
+)";
+    std::ofstream(common / "SharedData.hlsli") << R"(
+#ifndef __SHARED_DATA_DEPENDENCY_HLSL__
+#define __SHARED_DATA_DEPENDENCY_HLSL__
+#include "Common/FrameBuffer.hlsli"
+namespace SharedData {
+    cbuffer SharedData : register(b5) {
+        float4 WaterData[25];
+        row_major float3x4 DirectionalAmbient;
+        float4 DirLightDirection;
+        float4 DirLightColor;
+        float4 CameraData;
+        float4 BufferDim;
+        float Timer;
+        uint FrameCount;
+        uint FrameCountAlwaysActive;
+        bool InInterior;
+        bool InMapMenu;
+    };
+    struct GrassLightingSettings {
+        float Glossiness;
+        float SpecularStrength;
+        float SubsurfaceScatteringAmount;
+        bool OverrideComplexGrassSettings;
+        float BasicGrassBrightness;
+        float3 pad0;
+    };
+    struct TerraOccSettings {
+        bool EnableTerrainShadow;
+        float3 Scale;
+        float2 ZRange;
+        float2 Offset;
+    };
+    cbuffer FeatureData : register(b6) {
+        GrassLightingSettings grassLightingSettings;
+        TerraOccSettings terraOccSettings;
+    };
+}
+#endif
+)";
+    std::ofstream(common / "Color.hlsli") << R"(
+namespace Color {
+    float RGBToLuminance(float3 color) { return dot(color, float3(0.2125, 0.7154, 0.0721)); }
+    float3 GammaToLinear(float3 color) { return pow(abs(color), 2.2); }
+    float3 LinearToGamma(float3 color) { return pow(abs(color), 1.0 / 2.2); }
+}
+)";
+    // Intentionally NO include guards, matching real CS v1.0.0 feature headers.
+    std::ofstream(host / "TerrainShadows/TerrainShadows.hlsli") << R"(
+namespace TerrainShadows {
+    Texture2D<float2> ShadowHeightTexture : register(t60);
+    float GetTerrainShadow(const float3 worldPos, SamplerState samp) {
+        return SharedData::terraOccSettings.EnableTerrainShadow ? saturate(ShadowHeightTexture.SampleLevel(samp, worldPos.xy * 0.0, 0).x) : 1.0;
+    }
+}
+)";
+    std::ofstream(host / "CloudShadows/CloudShadows.hlsli") << R"(
+namespace CloudShadows {
+    TextureCube<float4> CloudShadowsTexture : register(t25);
+    float GetCloudShadowMult(float3 worldPosition, SamplerState samp) {
+        return 1.0 - saturate(CloudShadowsTexture.SampleLevel(samp, worldPosition, 0).w);
+    }
+}
+)";
+    std::ofstream(common / "ShadowSampling.hlsli") << R"(
+#include "Common/SharedData.hlsli"
+namespace ShadowSampling {
+    float GetWorldShadow(float3 positionWS, float depth, float3 offset, uint eyeIndex) {
+        float worldShadow = 1.0 + depth * 0.0;
+#if defined(TERRAIN_SHADOWS)
+        worldShadow = TerrainShadows::GetTerrainShadow(positionWS + offset + FrameBuffer::CameraPosAdjust[eyeIndex].xyz, LinearSampler);
+        if (worldShadow == 0.0) return 0.0;
+#endif
+#if defined(CLOUD_SHADOWS)
+        worldShadow *= CloudShadows::GetCloudShadowMult(positionWS + offset, LinearSampler);
+#endif
+        return worldShadow;
+    }
+}
+)";
+    std::ofstream(common / "MotionBlur.hlsli") << R"(
+namespace MotionBlur {
+    float2 GetSSMotionVector(float4 a_wsPosition, float4 a_previousWSPosition, uint a_eyeIndex = 0) {
+        return (a_wsPosition.xy - a_previousWSPosition.xy) * 0.0 + float(a_eyeIndex) * 0.0;
+    }
+}
+)";
+    std::ofstream(common / "GBuffer.hlsli") << R"(
+namespace GBuffer {
+    half2 EncodeNormal(half3 n) { return n.xy; }
+}
+)";
+    std::ofstream(host / "AmbientCompositeCS.hlsl") << "// CS 1.0.0 SSGI ambient composite\n";
+    std::ofstream(host / "Features/ScreenSpaceGI.ini") << "[Info]\nVersion = 1-0-0\n";
+
+    constexpr auto contract = R"(
+#if !defined(SNAN_LEGACY_CS_DIFFUSE) || !defined(SNAN_LEGACY_CS_NORM) || !defined(SNAN_LEGACY_CS_AMBIENT_COLOR) || !defined(SNAN_NO_YCOCG) || !defined(SNAN_LEGACY_CS_AMBIENT) || !defined(SNAN_LEGACY_CS_DIR_LIGHT) || !defined(SNAN_WORLD_SHADOW_4ARG) || !defined(SNAN_EYE_ARRAY) || !defined(TERRAIN_SHADOWS) || !defined(CLOUD_SHADOWS) || !defined(SNAN_INCLUDE_TERRAIN_SHADOWS) || !defined(SNAN_INCLUDE_CLOUD_SHADOWS) || !defined(SNAN_LEGACY_SSGI)
+#error Expected Community Shaders 1.0.0 compatibility macros (with TerrainShadows, CloudShadows, and legacy SSGI)
+#endif
+#if defined(SNAN_DYNAMIC_LL) || defined(SNAN_COLOR_MANAGEMENT) || defined(ENABLE_LL)
+#error Unexpected modern color pipeline macros on CS 1.0.0
+#endif)";
+    std::ofstream(plugin / "Shaders/CommunityLighting.hlsl")
+        << contract << '\n' << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
+
+    std::string error, warnings;
+    UINT mipBiasRow = 36;
+    const auto compiled = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    INFO(error);
+    REQUIRE(compiled.has_value());
+    CHECK(error.empty());
+    CHECK(warnings.empty());
+    CHECK(mipBiasRow == UINT_MAX);
+
+    // Disabling ScreenSpaceGI at boot must turn off SNAN_LEGACY_SSGI.
+    std::ofstream(settings) << R"({"Disable at Boot":{"ScreenSpaceGI":true}})";
+    std::ofstream(plugin / "Shaders/CommunityLighting.hlsl")
+        << "#ifdef SNAN_LEGACY_SSGI\n#error Expected legacy SSGI disabled at boot\n#endif\n"
+        << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
+    error.clear();
+    warnings.clear();
+    const auto noSsgi = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    INFO(error);
+    REQUIRE(noSsgi.has_value());
+    CHECK(warnings.empty());
+
+    // CS 1.2.0–1.4.7: Color::Diffuse exists without VanillaNormalization.
+    std::ofstream(common / "Color.hlsli") << R"(
+namespace Color {
+    float3 Diffuse(float3 v) { return v; }
+    float3 Saturation(float3 color, float saturation) { return color * saturation; }
+    float RGBToLuminance(float3 color) { return dot(color, float3(0.2125, 0.7154, 0.0721)); }
+}
+)";
+    std::ofstream(plugin / "Shaders/CommunityLighting.hlsl")
+        << "#if defined(SNAN_LEGACY_CS_DIFFUSE) || !defined(SNAN_LEGACY_CS_NORM)\n#error Expected CS 1.2 diffuse + legacy norm\n#endif\n"
+        << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
+    error.clear();
+    warnings.clear();
+    const auto cs12 = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    INFO(error);
+    REQUIRE(cs12.has_value());
+    CHECK(warnings.empty());
+
+    // CS 1.3.0–1.4.11: legacy IBL uses EnableDiffuseIBL + 1-arg GetDiffuseIBL (v1.3) or GetIBLColor (v1.4).
+    fs::create_directories(host / "IBL");
+    std::ofstream(common / "SharedData.hlsli") << R"(
+#ifndef __SHARED_DATA_DEPENDENCY_HLSL__
+#define __SHARED_DATA_DEPENDENCY_HLSL__
+#include "Common/FrameBuffer.hlsli"
+namespace SharedData {
+    cbuffer SharedData : register(b5) {
+        row_major float3x4 DirectionalAmbient;
+        float4 DirLightDirection;
+        float4 DirLightColor;
+        float3 padMip;
+        float MipBias;
+    };
+    struct GrassLightingSettings { bool OverrideComplexGrassSettings; float BasicGrassBrightness; float2 pad0; };
+    struct TerraOccSettings { bool EnableTerrainShadow; float3 Scale; float2 ZRange; float2 Offset; };
+    struct IBLSettings { uint EnableDiffuseIBL; float DiffuseIBLScale; float DALCAmount; float IBLSaturation; };
+    cbuffer FeatureData : register(b6) {
+        GrassLightingSettings grassLightingSettings;
+        TerraOccSettings terraOccSettings;
+        IBLSettings iblSettings;
+    };
+}
+#endif
+)";
+    std::ofstream(host / "IBL/IBL.hlsli") << R"(
+#ifndef __IBL_HLSLI__
+#define __IBL_HLSLI__
+namespace ImageBasedLighting {
+    float3 GetDiffuseIBL(float3 rayDir) { return abs(rayDir) * 0.25; }
+}
+#endif
+)";
+    std::ofstream(plugin / "Shaders/CommunityLighting.hlsl")
+        << "#if !defined(IBL) || !defined(SNAN_LEGACY_IBL) || SNAN_LEGACY_IBL != 1\n#error Expected CS 1.3 legacy IBL level 1\n#endif\n"
+        << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
+    error.clear();
+    warnings.clear();
+    mipBiasRow = 36;
+    const auto cs13Ibl = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    INFO(error);
+    REQUIRE(cs13Ibl.has_value());
+    CHECK(warnings.empty());
+    CHECK(mipBiasRow == 5);
+
+    std::ofstream(host / "IBL/IBL.hlsli") << R"(
+#ifndef __IBL_HLSLI__
+#define __IBL_HLSLI__
+namespace ImageBasedLighting {
+    float3 GetDiffuseIBL(float3 rayDir) { return abs(rayDir) * 0.25; }
+    float3 GetIBLColor(float3 rayDir) { return abs(rayDir) * 0.5; }
+}
+#endif
+)";
+    // CS 1.4.0–1.4.6 (level 2): must call Color::LinearToGamma (fails if LinearToGamma is absent).
+    std::ofstream(plugin / "Shaders/CommunityLighting.hlsl")
+        << "#if !defined(IBL) || !defined(SNAN_LEGACY_IBL) || SNAN_LEGACY_IBL != 2\n#error Expected CS 1.4.0-1.4.6 legacy IBL level 2\n#endif\n"
+        << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
+    error.clear();
+    warnings.clear();
+    CHECK_FALSE(snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings).has_value());
+    CHECK(error.contains("LinearToGamma"));
+
+    std::ofstream(common / "Color.hlsli") << R"(
+namespace Color {
+    float3 Diffuse(float3 v) { return v; }
+    float3 Saturation(float3 color, float saturation) { return color * saturation; }
+    float3 LinearToGamma(float3 color) { return pow(abs(color), 1.0 / 1.8); }
+    float RGBToLuminance(float3 color) { return dot(color, float3(0.2125, 0.7154, 0.0721)); }
+}
+)";
+    error.clear();
+    warnings.clear();
+    const auto cs140Ibl = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    INFO(error);
+    REQUIRE(cs140Ibl.has_value());
+    CHECK(warnings.empty());
+
+    // CS 1.4.7–1.4.11 (level 3): must call Color::IrradianceToGamma (LinearToGamma intentionally absent).
+    std::ofstream(common / "Color.hlsli") << R"(
+namespace Color {
+    float3 Diffuse(float3 v) { return v; }
+    float3 Saturation(float3 color, float saturation) { return color * saturation; }
+    float3 IrradianceToGamma(float3 color) { return pow(abs(color), 1.0 / 1.6); }
+    float RGBToLuminance(float3 color) { return dot(color, float3(0.2125, 0.7154, 0.0721)); }
+}
+)";
+    std::ofstream(plugin / "Shaders/CommunityLighting.hlsl")
+        << "#if !defined(IBL) || !defined(SNAN_LEGACY_IBL) || SNAN_LEGACY_IBL != 3\n#error Expected CS 1.4.7-1.4.11 legacy IBL level 3\n#endif\n"
+        << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
+    error.clear();
+    warnings.clear();
+    const auto cs147Ibl = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    INFO(error);
+    REQUIRE(cs147Ibl.has_value());
+    CHECK(warnings.empty());
+    fs::remove_all(host / "IBL");
+
+    // CS 2.x / Bottled: Color::Ambient lives only in Common/ColorManagement.hlsli (not Color.hlsli or SharedData.hlsli).
+    std::ofstream(common / "Color.hlsli") << "namespace Color { float3 Albedo(float3 v) { return v; } float3 RGBToYCoCg(float3 v) { return v; } static const float BRDFScale = 1.0; }\n";
+    std::ofstream(common / "ColorManagement.hlsli") << R"(
+#include "Common/Color.hlsli"
+namespace Color { float3 Ambient(float3 v) { return v; } }
+namespace ColorManagement { float3 DiffuseToWorking(float3 v) { return v; } float3 SRGBToWorking(float3 v) { return v; } }
+)";
+    std::ofstream(plugin / "Shaders/CommunityLighting.hlsl")
+        << "#ifdef SNAN_LEGACY_CS_AMBIENT_COLOR\n#error Expected Color::Ambient detected in ColorManagement.hlsli\n#endif\n"
+        << std::ifstream(shaders / "CommunityLighting.hlsl").rdbuf();
+    error.clear();
+    warnings.clear();
+    const auto bottled = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    INFO(error);
+    REQUIRE(bottled.has_value());
+    CHECK(warnings.empty());
+
+    // An unrelated b5 layout with neither MipBias nor DirectionalAmbient must still be rejected.
+    fs::remove(common / "ColorManagement.hlsli");
+    std::ofstream(common / "Color.hlsli") << "namespace Color { float RGBToLuminance(float3 c) { return c.x; } }\n";
+    std::ofstream(common / "SharedData.hlsli") << R"(
+#ifndef __SHARED_DATA_DEPENDENCY_HLSL__
+#define __SHARED_DATA_DEPENDENCY_HLSL__
+#include "Common/FrameBuffer.hlsli"
+namespace SharedData {
+    cbuffer SharedData : register(b5) {
+        float4 DirLightDirection;
+        float4 DirLightColor;
+    };
+    struct GrassLightingSettings { bool OverrideComplexGrassSettings; float BasicGrassBrightness; float2 pad0; };
+    struct TerraOccSettings { bool EnableTerrainShadow; float3 Scale; float2 ZRange; float2 Offset; };
+    cbuffer FeatureData : register(b6) { GrassLightingSettings grassLightingSettings; TerraOccSettings terraOccSettings; };
+    float3 GetAmbient(float3 n) { return float3(0.5, 0.5, 0.5) + DirLightColor.xyz * 0.0; }
+}
+#endif
+)";
+    {
+        std::ofstream out(plugin / "Shaders/CommunityLighting.hlsl");
+        std::ifstream in(shaders / "CommunityLighting.hlsl");
+        out << in.rdbuf();
+    }
+    error.clear();
+    warnings.clear();
+    mipBiasRow = 36;
+    const auto rejected = snan::viewer::CompileCommunityLighting(plugin, host, mipBiasRow, &error, &warnings);
+    INFO(error);
+    CHECK_FALSE(rejected.has_value());
+    CHECK(error.contains("unrecognized SharedData layout for grass"));
 }
 
 TEST_CASE("Session support block contains the selected renderer and excludes profile paths", "[stability]") {
@@ -6042,22 +6369,88 @@ TEST_CASE("Per-weather ENB presets load _weatherlist.ini, match 24-bit form IDs,
     CHECK(std::abs(blended->fogColor - 0.40f) < 1e-5f);
 }
 
-TEST_CASE("Runtime support allowlist and AE 1.7.99+ subsegment guard selection", "[guards][se-parity]") {
-    using namespace snan::skse::guards;
-    CHECK(IsSupportedRuntimeVersion(1, 5, 97));
-    CHECK(IsSupportedRuntimeVersion(1, 6, 1170));
-    CHECK(IsSupportedRuntimeVersion(1, 6, 1179));
-    CHECK(IsSupportedRuntimeVersion(1, 7, 104));
-    CHECK_FALSE(IsSupportedRuntimeVersion(1, 5, 80));
-    CHECK_FALSE(IsSupportedRuntimeVersion(1, 6, 640));
-    CHECK_FALSE(IsSupportedRuntimeVersion(1, 6, 659));
-    CHECK_FALSE(IsSupportedRuntimeVersion(1, 6, 1130));
-    CHECK_FALSE(IsSupportedRuntimeVersion(1, 7, 99));
-    CHECK_FALSE(IsSupportedRuntimeVersion(2, 0, 0));
+TEST_CASE("Runtime profiles admit exact Steam and GOG pairs only", "[guards][runtime]") {
+    using namespace snan::skse::profiles;
+    // What SKSE reports, as decoded by CommonLib's QueryInterface::RuntimeVersion(): GOG sets the fourth field.
+    struct Case { Version skse, file; const char* label; bool experimental; Evidence evidence; };
+    constexpr Case cases[]{
+        {{1, 5, 97, 0}, {1, 5, 97, 0}, "Steam 1.5.97", false, Evidence::Played},
+        {{1, 6, 640, 0}, {1, 6, 640, 0}, "Steam 1.6.640", true, Evidence::AddressLibrary},
+        {{1, 6, 659, 1}, {1, 6, 659, 0}, "GOG 1.6.659", true, Evidence::AddressLibrary},
+        {{1, 6, 1170, 0}, {1, 6, 1170, 0}, "Steam 1.6.1170", false, Evidence::Played},
+        {{1, 6, 1179, 1}, {1, 6, 1179, 0}, "GOG 1.6.1179", true, Evidence::Executable},
+        {{1, 7, 104, 0}, {1, 7, 104, 0}, "Steam 1.7.104", true, Evidence::Executable},
+    };
+    REQUIRE(kProfiles.size() == std::size(cases));
+    for (const auto& c : cases) {
+        INFO(c.label);
+        const auto* profile = Admit(c.skse, c.file);
+        REQUIRE(profile);
+        CHECK(profile->label == c.label);
+        CHECK(profile->IsExperimental() == c.experimental);
+        CHECK(profile->evidence == c.evidence);
+        CHECK(FindSkse(c.skse) == profile);
+        CHECK(FindFile(c.file) == profile);
+        CHECK((profile->store == Store::GOG) == (c.skse.build == 1));
+        for (const auto& other : cases)
+            CHECK(Admit(c.skse, other.file) == (c.file == other.file ? profile : nullptr));
+    }
+    // The distribution field is never masked: GOG's own executable version is not what GOG SKSE reports,
+    // and a Steam SKSE never runs a GOG executable.
+    CHECK_FALSE(FindSkse({1, 6, 1179, 0}));
+    CHECK_FALSE(FindSkse({1, 6, 659, 0}));
+    CHECK_FALSE(FindSkse({1, 6, 640, 1}));
+    CHECK_FALSE(FindSkse({1, 6, 1170, 1}));
+    CHECK_FALSE(Admit({1, 6, 1179, 1}, {1, 6, 1179, 1}));
+    CHECK_FALSE(Admit({1, 6, 659, 1}, {1, 6, 659, 1}));
+    // Other releases have Address Library tables but no profile.
+    for (const auto v : {Version{1, 5, 80, 0}, Version{1, 6, 317, 0}, Version{1, 6, 353, 0}, Version{1, 6, 629, 0},
+                         Version{1, 6, 1130, 0}, Version{1, 7, 99, 0}, Version{1, 7, 103, 0}, Version{1, 7, 104, 1},
+                         Version{1, 7, 105, 0}, Version{1, 4, 15, 0}, Version{2, 0, 0, 0}}) {
+        CHECK_FALSE(FindSkse(v));
+        CHECK_FALSE(FindFile(v));
+    }
+}
 
+TEST_CASE("Unchecked runtimes hook fixed call sites only with the expected callee", "[guards][runtime]") {
+    using namespace snan::skse::profiles;
+    const auto& steam640 = *FindFile({1, 6, 640, 0});
+    const auto& gog659 = *FindFile({1, 6, 659, 0});
+    const auto& gog1179 = *FindFile({1, 6, 1179, 0});
+    const auto& steam1170 = *FindFile({1, 6, 1170, 0});
+    const auto& steam17104 = *FindFile({1, 7, 104, 0});
+    const auto& steam1597 = *FindFile({1, 5, 97, 0});
+    for (const auto* p : {&steam640, &gog659}) {
+        INFO(p->label);
+        CHECK(p->evidence == Evidence::AddressLibrary);
+        CHECK_FALSE(p->CallSitesChecked());
+        CHECK(TrustCallSite(*p, 0x140123450u, 0x140123450u));
+        CHECK_FALSE(TrustCallSite(*p, 0x140123450u, 0x140999990u)); // another function, or another plugin's stub
+        CHECK_FALSE(TrustCallSite(*p, 0u, 0u));                      // not a call at all
+    }
+    for (const auto* p : {&steam1597, &steam1170, &gog1179, &steam17104}) {
+        INFO(p->label);
+        CHECK(p->CallSitesChecked());
+        CHECK(TrustCallSite(*p, 0x140123450u, 0x140999990u)); // chains whatever is there, as before
+    }
+    CHECK(EvidenceName(Evidence::Executable) == "executable checked offline");
+    CHECK(EvidenceName(Evidence::AddressLibrary) == "Address Library only");
+    CHECK(kAeDeferredCalleeId == 106587u);
+    CHECK(kAeAnchorCalleeId == 106609u);
+    CHECK(kAePresentCalleeId == 109135u);
+    CHECK(kAeLayerReleaseId == 31633u);
+}
+
+TEST_CASE("AE 1.7.99+ subsegment guard selection", "[guards][se-parity]") {
+    using namespace snan::skse::guards;
     const auto ae1170 = SelectAeSubsegmentsGuard(1, 6, 1170);
     CHECK(ae1170.addressLibId == kAeUpdateSubsegIdPre1799);
     CHECK(ae1170.prologue.size() == kAeSubsegProloguePre1799.size());
+
+    for (const std::uint16_t patch : {std::uint16_t{640}, std::uint16_t{659}}) {
+        const auto older = SelectAeSubsegmentsGuard(1, 6, patch);
+        CHECK(older.addressLibId == kAeUpdateSubsegIdPre1799);
+    }
 
     const auto gog1179 = SelectAeSubsegmentsGuard(1, 6, 1179);
     CHECK(gog1179.addressLibId == kAeUpdateSubsegIdPre1799);
@@ -7061,4 +7454,224 @@ TEST_CASE("ParseBackgroundProgress parses clamped percentages and trimmed steps"
 
     CHECK_FALSE(ParseBackgroundProgress("Building abc into D:\\cache", pct, step));
     CHECK_FALSE(ParseBackgroundProgress("SNAN_BG_PROGRESS notanumber step", pct, step));
+}
+
+TEST_CASE("DetectFlatWorldMap flags FWMF and paper maps while allowing 3D map mods", "[world-map][config]") {
+    const std::vector<std::string> empty;
+    CHECK(DetectFlatWorldMap(true, empty, empty) == "FlatMapMarkersSSE.dll");
+
+    // 3D map mods and marker packs must NOT be flagged as flat/paper maps.
+    const std::vector<std::string> threeDMaps{
+        "Skyrim.esm",
+        "IcePenguinWorldMap.esp",
+        "Clear Map of Skyrim.esp",
+        "A Clear Map of Skyrim and Other Worlds.esp",
+        "CoMAP - Shrines and Altars.esp",
+        "Atlas Map Markers.esp",
+        "Kanjs - Dragon Stone and Map of Dragon Burials.esp",
+    };
+    CHECK(DetectFlatWorldMap(false, threeDMaps, empty).empty());
+
+    // FWMF and classic paper maps must be detected across full and light slots.
+    for (const char* plugin : {
+             "FWMF for Fantasy Paper Maps.esp",
+             "Solstheim Map by Duncan for FWMF.esp",
+             "IcePenguinWorldMapPaper.esp",
+             "Paper World Map.esp",
+             "FlatWorldMapFramework.esp",
+             "SkyrimPaperMap.esl",
+         }) {
+        const std::vector<std::string> one{plugin};
+        CHECK_FALSE(DetectFlatWorldMap(false, one, empty).empty());
+        CHECK_FALSE(DetectFlatWorldMap(false, empty, one).empty());
+    }
+}
+
+TEST_CASE("WorldMap policy enforces Local Map, worldspace match, depth planes, and draw suppression", "[world-map]") {
+    WorldMapFrameInputs base{};
+    base.featureEnabled = true;
+    base.rendererEnabled = true;
+    base.mapMenuOpen = true;
+    base.localMapShowing = false;
+    base.terrainMapMode = true;
+    base.loadingOrMainMenu = false;
+    base.transitioning = false;
+    base.lightingReady = true;
+    base.benchmarkOrTrace = false;
+    base.mapWorldId = 0x3cu;
+    base.loadedWorldId = 0x3cu;
+    CHECK(ShouldRenderWorldMap(base));
+
+    auto flip = [&](auto field) {
+        auto copy = base;
+        field(copy);
+        CHECK_FALSE(ShouldRenderWorldMap(copy));
+    };
+    flip([](auto& x) { x.featureEnabled = false; });
+    flip([](auto& x) { x.rendererEnabled = false; });
+    flip([](auto& x) { x.mapMenuOpen = false; });
+    flip([](auto& x) { x.localMapShowing = true; });
+    flip([](auto& x) { x.terrainMapMode = false; });
+    flip([](auto& x) { x.loadingOrMainMenu = true; });
+    flip([](auto& x) { x.transitioning = true; });
+    flip([](auto& x) { x.lightingReady = false; });
+    flip([](auto& x) { x.benchmarkOrTrace = true; });
+    flip([](auto& x) { x.mapWorldId = 0u; });
+    flip([](auto& x) { x.loadedWorldId = 0u; });
+    flip([](auto& x) { x.mapWorldId = 0x04000800u; }); // Solstheim map while Tamriel is loaded
+
+    // Depth planes preserve large high-altitude MapCamera near/far planes.
+    const auto mapPlanes = ResolveMapDepthPlanes(0.f, 0.f, 2500.f, 650000.f);
+    CHECK(mapPlanes.zNear == 2500.f);
+    CHECK(mapPlanes.zFar == 1500000.f);
+
+    const auto hugeFar = ResolveMapDepthPlanes(1500.f, 2200000.f, 0.f, 0.f);
+    CHECK(hugeFar.zNear == 1500.f);
+    CHECK(hugeFar.zFar == 2200000.f);
+
+    const auto fallback = ResolveMapDepthPlanes(-5.f, 0.f, std::numeric_limits<float>::quiet_NaN(), 0.f);
+    CHECK(fallback.zNear == 15.f);
+    CHECK(fallback.zFar == 1500000.f);
+
+    CHECK(ResolveMapErrorThresholdPx(2.0f) == 3.0f);
+    CHECK(ResolveMapErrorThresholdPx(4.0f) == 6.0f);
+    CHECK(ResolveMapErrorThresholdPx(20.0f) == 16.0f);
+    CHECK(ResolveMapErrorThresholdPx(0.0f) == 3.0f);
+
+    // Draw suppression in mapMode allows depth prepass through kShadowMask (<= 0x0C) on non-first-person passes
+    // when mapAllow is armed, and excludes shadow maps (0x0D+), kLocalMap (0x12), kLodLandscapePass (0x14), reflections.
+    constexpr std::uint32_t kObj = 1u, kTree = 2u, kMapAllow = 4u;
+    CHECK(ShouldSuppressWorldMapDraw(kObj | kTree | kMapAllow, kObj, kMapAllow, true, false, 0x00u));
+    CHECK(ShouldSuppressWorldMapDraw(kObj | kTree | kMapAllow, kTree, kMapAllow, true, false, 0x00u));
+    CHECK(ShouldSuppressWorldMapDraw(kObj | kTree | kMapAllow, kObj, kMapAllow, true, false, 0x0Cu)); // depth prepass / kShadowMask
+    CHECK_FALSE(ShouldSuppressWorldMapDraw(kObj | kTree, kObj, kMapAllow, true, false, 0x00u)); // mapAllow missing
+    CHECK_FALSE(ShouldSuppressWorldMapDraw(kObj | kTree, kObj, kMapAllow, true, false, 0x0Cu)); // mapAllow missing
+    CHECK_FALSE(ShouldSuppressWorldMapDraw(kObj | kMapAllow, kTree, kMapAllow, true, false, 0x00u)); // trees not suppressed
+    CHECK_FALSE(ShouldSuppressWorldMapDraw(kObj | kTree | kMapAllow, kObj, kMapAllow, false, false, 0x00u)); // not in mapMode
+    CHECK_FALSE(ShouldSuppressWorldMapDraw(kObj | kTree | kMapAllow, kObj, kMapAllow, true, true, 0x00u)); // first person
+    CHECK_FALSE(ShouldSuppressWorldMapDraw(kObj | kTree | kMapAllow, kObj, kMapAllow, true, false, 0x12u)); // kLocalMap
+    CHECK_FALSE(ShouldSuppressWorldMapDraw(kObj | kTree | kMapAllow, kObj, kMapAllow, true, false, 0x14u)); // kLodLandscapePass
+    CHECK_FALSE(ShouldSuppressWorldMapDraw(kObj | kTree | kMapAllow, kObj, kMapAllow, true, false, 0x15u)); // kWaterReflectionPass
+    CHECK_FALSE(ShouldSuppressWorldMapDraw(kObj | kTree | kMapAllow, kObj, kMapAllow, true, false, 0x0Du)); // kShadowMapPlain
+}
+
+TEST_CASE("WorldMap INI auto resolution and MakeRenderParams isolation", "[world-map][config]") {
+    const auto dir = std::filesystem::temp_directory_path() / "snan_worldmap_cfg_test";
+    std::filesystem::create_directories(dir);
+    const auto ini = dir / "SkyrimNanite.ini";
+    {
+        std::ofstream out(ini);
+        out << "[SkyrimNanite]\nWorldMap=auto\n";
+    }
+    const auto def3d = Config::Load(ini, {}, Environment{.flatWorldMap = false});
+    REQUIRE(def3d.has_value());
+    CHECK(def3d->worldMap);
+
+    const auto defFlat = Config::Load(ini, {}, Environment{.flatWorldMap = true});
+    REQUIRE(defFlat.has_value());
+    CHECK_FALSE(defFlat->worldMap);
+    CHECK(defFlat->BenchmarkPreset() != def3d->BenchmarkPreset());
+
+    // Missing WorldMap key (e.g. older full SkyrimNanite.ini override) behaves identically to WorldMap=auto.
+    {
+        std::ofstream out(ini);
+        out << "[SkyrimNanite]\nEnabled=true\n";
+    }
+    const auto missingFlat = Config::Load(ini, {}, Environment{.flatWorldMap = true});
+    REQUIRE(missingFlat.has_value());
+    CHECK_FALSE(missingFlat->worldMap);
+    const auto missing3d = Config::Load(ini, {}, Environment{.flatWorldMap = false});
+    REQUIRE(missing3d.has_value());
+    CHECK(missing3d->worldMap);
+
+    // Explicit WorldMap=true overrides auto flat-map detection.
+    {
+        std::ofstream out(ini);
+        out << "[SkyrimNanite]\nWorldMap=true\n";
+    }
+    const auto forcedOn = Config::Load(ini, {}, Environment{.flatWorldMap = true});
+    REQUIRE(forcedOn.has_value());
+    CHECK(forcedOn->worldMap);
+
+    // MakeRenderParams on a WorldMap snapshot forces exterior-only features off, removes active-cell cutouts,
+    // and keeps large high-altitude MapCamera near/far planes intact.
+    SkyrimFrameSnapshot snap{};
+    snap.isWorldMap = true;
+    snap.worldspaceFormId = 0x3cu;
+    snap.parentLod = true;
+    snap.blendNearFog = true;
+    snap.lodWaterHeight = -14000.f;
+    snap.screenShadow = 0.8f;
+    snap.screenOcclusion = 0.7f;
+    snap.skyCover = 0.5f;
+    snap.nativeShadowRange = 10000.f;
+    snap.virtualTerrainGrid = std::pair{0, 0};
+    snap.settings.enableDistantGrass = true;
+    snap.settings.enableDistantFx = true;
+    snap.settings.repairWaterHorizon = true;
+    snap.settings.sceneDepthHiZ = true;
+    snap.settings.terrainShadows = true;
+    snap.settings.distantSunShadows = true;
+    snap.settings.groundShadows = true;
+    snap.settings.nativeDetail = true;
+    snap.settings.wideDetail = true;
+    snap.settings.predictiveStreaming = true;
+    snap.settings.staticLights = true;
+    snap.settings.surfaceMasks = true;
+    snap.settings.landSurface = true;
+    snap.settings.virtualTerrain = true;
+    snap.settings.smoothCellHandoff = true;
+    snap.settings.reuseDistantGrass = true;
+    snap.settings.errorThresholdPx = 2.0f;
+
+    // Exclude player's 5x5 grid in snap.activeCells; MakeRenderParams must override it with an all-visible mask.
+    ActiveCellMask playerGrid;
+    playerGrid.Reset(0x3cu);
+    playerGrid.ExcludeGrid(0, 0, 5);
+    REQUIRE(playerGrid.excludedCount == 25u);
+    snap.activeCells = &playerGrid;
+    snap.grassActiveCells = &playerGrid;
+
+    // Standard-Z perspective projection with zNear=2000, zFar=600000.
+    constexpr float zNear = 2000.f, zFar = 600000.f;
+    const auto proj = DirectX::XMMatrixPerspectiveFovLH(1.0f, 16.f / 9.f, zNear, zFar);
+    DirectX::XMStoreFloat4x4(&snap.projMat, proj);
+    DirectX::XMStoreFloat4x4(&snap.viewProjMat, proj);
+
+    const auto p = NaniteRuntimeBackend::MakeRenderParams(snap, false);
+    CHECK(p.isWorldMap);
+    CHECK_FALSE(p.enableGrass);
+    CHECK_FALSE(p.reuseGrass);
+    CHECK_FALSE(p.enableDistantFx);
+    CHECK_FALSE(p.repairWaterHorizon);
+    CHECK_FALSE(p.lodWaterHeight.has_value());
+    CHECK_FALSE(p.blendNearFog);
+    CHECK_FALSE(p.sceneDepthHiZ);
+    CHECK_FALSE(p.preserveNativeDepthTies);
+    CHECK_FALSE(p.terrainShadows);
+    CHECK_FALSE(p.distantSunShadows);
+    CHECK_FALSE(p.groundShadows);
+    CHECK_FALSE(p.shadowOverlap);
+    CHECK_FALSE(p.parentLod);
+    CHECK_FALSE(p.nativeDetail);
+    CHECK_FALSE(p.wideDetail);
+    CHECK_FALSE(p.predictiveStreaming);
+    CHECK_FALSE(p.staticLights);
+    CHECK_FALSE(p.surfaceMasks);
+    CHECK_FALSE(p.landSurface);
+    CHECK_FALSE(p.virtualTerrainGrid.has_value());
+    CHECK_FALSE(p.smoothCellHandoff);
+    CHECK(p.screenShadow == 0.f);
+    CHECK(p.screenOcclusion == 0.f);
+    CHECK(p.skyCover == 0.f);
+    CHECK(p.nativeShadowRange == 0.f);
+    CHECK(p.grassCellVisibleBitmask.empty());
+    REQUIRE(p.cellVisibleBitmask.size() == snan::viewer::kCellMaskWords);
+    CHECK(std::ranges::all_of(p.cellVisibleBitmask, [](std::uint32_t w) { return w == 0xFFFFFFFFu; }));
+    CHECK(std::abs(p.zNear - zNear) < 1.0f);
+    CHECK(p.zFar >= 1500000.f);
+    CHECK(p.errorThresholdPx == 3.0f);
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
 }

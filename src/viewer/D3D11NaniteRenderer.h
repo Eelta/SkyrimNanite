@@ -646,6 +646,7 @@ namespace snan::viewer
         bool forceSm5Raster = false;
         float errorThresholdPx = 1.0f;
         DebugMode debugMode = DebugMode::Lit;
+        bool isWorldMap = false;
         bool enableGrass = true;                // distant grass pass (when a grass cache is uploaded)
         DirectX::XMFLOAT3 windowGlowColor{ 0.0f, 0.0f, 0.0f };
         // Optional per-instance XEMI emittance palette ([0]=unlinked, [1..255]=XEMI sources).
@@ -862,8 +863,9 @@ namespace snan::viewer
         float screenOcclusion = 0.0f;
         float skyCover = 0.0f; // Sky light lost under full cover. Needs one of the two above and the sun map.
 
-        // Water reflection mode.
+        // Water reflection / 3D World Map mode.
         bool isWaterReflection = false;
+        bool isWorldMap = false;
         bool hasClipPlane = false;
         DirectX::XMFLOAT4 clipPlane{};                      // keep dot(float4(worldPos, 1), clipPlane) >= 0
 
@@ -1223,6 +1225,9 @@ namespace snan::viewer
         [[nodiscard]] const std::optional<GpuFrameStats>& RejectedMainFrame() const noexcept { return m_rejectedMain; }
         // Acknowledge a handled overflow so a later pass does not see it again.
         void ClearRejectedMainFrame() noexcept { m_rejectedMain.reset(); }
+        // Separate sticky slot for 3D World Map overflows so a map overflow never tears down exterior rendering.
+        [[nodiscard]] const std::optional<GpuFrameStats>& RejectedWorldMapFrame() const noexcept { return m_rejectedWorldMap; }
+        void ClearRejectedWorldMapFrame() noexcept { m_rejectedWorldMap.reset(); }
         [[nodiscard]] const GpuPassTimings& LatestTimings() const noexcept { return m_latestTimings; }
 
         [[nodiscard]] bool ReadbackColorRgba8(std::vector<std::uint32_t>& outPixels);
@@ -1355,6 +1360,7 @@ namespace snan::viewer
             bool pending = false;
             bool retired = false;
             bool externalMain = false;
+            bool isWorldMap = false;
             RasterBackend rasterBackend = RasterBackend::Hardware;
             bool safetyOnly = false;
             bool hasTimestamps = false;
@@ -1632,9 +1638,9 @@ namespace snan::viewer
             DirectX::XMFLOAT4X4 viewProjRel{};
             UINT mipBiasRow = 36; // Developer shaders require c36.w.
             bool resolved{}, grass{}, overlays{}, combined{}, terrainPages{}, snowCoverCompiled{}, snowCoverActive{};
-            ComPtr<ID3D11Texture2D> sceneDepth, hostCopy; // the textures the views below belong to
+            ComPtr<ID3D11Texture2D> sceneDepth, hostCopy, hostCopy16; // the textures the views below belong to
             ComPtr<ID3D11ShaderResourceView> sceneDepthSrv;
-            ComPtr<ID3D11UnorderedAccessView> hostCopyUav;
+            ComPtr<ID3D11UnorderedAccessView> hostCopyUav, hostCopy16Uav;
         } m_native;
         ComPtr<ID3D11ComputeShader> m_csNativeDepth[2]; // [reversedSceneDepth]
         // [gbuffer][alphaTest]
@@ -2030,6 +2036,7 @@ namespace snan::viewer
         DirectX::XMFLOAT4X4 m_prevViewProj{};
         bool m_prevHiZValid = false;
         bool m_prevReverseZ = true;
+        bool m_lastWasWorldMap = false;
         std::uint64_t m_frameIndex = 0;
         bool m_lastFrontCCW = false;
         std::uint32_t m_drawCallsLastFrame = 0;
@@ -2044,6 +2051,7 @@ namespace snan::viewer
         GpuFrameStats m_latestStats{};
         GpuFrameStats m_latestMainStats{};
         std::optional<GpuFrameStats> m_rejectedMain;
+        std::optional<GpuFrameStats> m_rejectedWorldMap;
         GpuPassTimings m_latestTimings{};
     };
 }

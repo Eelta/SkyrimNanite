@@ -135,13 +135,17 @@ namespace snan::viewer
         };
         auto enabled = [&](const char* name) { return !flag("\"Disable at Boot\"", name); };
         std::vector<D3D_SHADER_MACRO> macros{{"PSHADER", "1"}, {"DEFERRED", "1"}};
-        auto feature = [&](const char* key, const char* define, const char* file) {
+        auto feature = [&](const char* key, const char* define, const char* file) -> bool {
             std::error_code ec;
-            if ((!*key || enabled(key)) && std::filesystem::is_regular_file(host / file, ec)) macros.push_back({define, "1"});
+            if ((!*key || enabled(key)) && std::filesystem::is_regular_file(host / file, ec)) {
+                macros.push_back({define, "1"});
+                return true;
+            }
+            return false;
         };
-        feature("ImageBasedLighting", "IBL", "IBL/IBL.hlsli");
-        feature("TerrainShadows", "TERRAIN_SHADOWS", "TerrainShadows/TerrainShadows.hlsli");
-        feature("CloudShadows", "CLOUD_SHADOWS", "CloudShadows/CloudShadows.hlsli");
+        const bool ibl = feature("ImageBasedLighting", "IBL", "IBL/IBL.hlsli");
+        const bool terrainShadows = feature("TerrainShadows", "TERRAIN_SHADOWS", "TerrainShadows/TerrainShadows.hlsli");
+        const bool cloudShadows = feature("CloudShadows", "CLOUD_SHADOWS", "CloudShadows/CloudShadows.hlsli");
         feature("PhysicalSky", "PHYSICAL_SKY", "PhysicalSky/Common.hlsli");
         feature("ExponentialHeightFog", "EXP_HEIGHT_FOG", "ExponentialHeightFog/ExponentialHeightFog.hlsli");
         // Older CS evaluates linear lighting dynamically in Color.hlsli.
@@ -163,6 +167,45 @@ namespace snan::viewer
         // conversions and defines ENABLE_LL itself, as a setting in b5 that can change at any time.
         const auto color = ReadFile(host / "Common/Color.hlsli");
         const std::string_view colorApi = color ? std::string_view(color->data(), color->size()) : std::string_view{};
+        const auto colorMgmt = ReadFile(host / "Common/ColorManagement.hlsli");
+        const std::string_view colorMgmtApi =
+            colorMgmt ? std::string_view(colorMgmt->data(), colorMgmt->size()) : std::string_view{};
+        const auto shadow = ReadFile(host / "Common/ShadowSampling.hlsli");
+        const std::string_view shadowApi = shadow ? std::string_view(shadow->data(), shadow->size()) : std::string_view{};
+        const auto isIdent = [](char c) {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+        };
+        const auto hasCall = [&](std::string_view text, std::string_view name) {
+            for (std::size_t pos = text.find(name); pos != text.npos; pos = text.find(name, pos + 1)) {
+                const auto after = pos + name.size();
+                if ((pos == 0 || !isIdent(text[pos - 1])) && after < text.size() && text[after] == '(')
+                    return true;
+            }
+            return false;
+        };
+        const auto hasColorSymbol = [&](std::string_view sym) {
+            return hasCall(colorApi, sym) || hasCall(colorMgmtApi, sym) || hasCall(layout, sym);
+        };
+        const auto hasShadowSymbol = [&](std::string_view sym) { return hasCall(shadowApi, sym) || hasCall(layout, sym); };
+        const auto hasFourArgWorldShadow = [](std::string_view text) {
+            for (std::size_t pos = text.find("GetWorldShadow("); pos != text.npos;
+                 pos = text.find("GetWorldShadow(", pos + 15)) {
+                const auto open = pos + 14;
+                const auto close = text.find(')', open);
+                if (close == text.npos) break;
+                const auto params = text.substr(open + 1, close - open - 1);
+                if (std::count(params.begin(), params.end(), ',') != 3) continue;
+                // CS 1.0.0 signature: GetWorldShadow(float3 positionWS, float depth, float3 offset, uint eyeIndex).
+                // Require a scalar float second parameter so future vector/out overloads cannot falsely match.
+                const auto firstComma = params.find(',');
+                const auto secondComma = params.find(',', firstComma + 1);
+                const auto secondParam = params.substr(firstComma + 1, secondComma - firstComma - 1);
+                if (secondParam.contains("float") && !secondParam.contains("float2") &&
+                    !secondParam.contains("float3") && !secondParam.contains("float4"))
+                    return true;
+            }
+            return false;
+        };
         const bool dynamicLinear = colorApi.contains("float3 DiffuseToWorking(");
         if (dynamicLinear) macros.push_back({"SNAN_DYNAMIC_LL", "1"});
         if (layout.contains("TonemapOwnerPostProcessingFallback")) {
@@ -206,11 +249,53 @@ namespace snan::viewer
         }
         feature("", "SNAN_COLOR_MANAGEMENT", "Common/ColorManagement.hlsli");
         feature("", "SNAN_PREEXPOSURE", "Common/PreExposure.hlsli");
+        // Community Shaders 1.0.0–1.4.x predate Color::Diffuse/VanillaNormalization/Ambient/RGBToYCoCg,
+        // SharedData::GetAmbient, ShadowSampling::GetDirectionalLighting, and self-including shadow headers.
+        if (!dynamicLinear && !hasColorSymbol("Diffuse"))
+            macros.push_back({"SNAN_LEGACY_CS_DIFFUSE", "1"});
+        if (!dynamicLinear && !hasColorSymbol("VanillaNormalization"))
+            macros.push_back({"SNAN_LEGACY_CS_NORM", "1"});
+        if (!hasColorSymbol("Ambient"))
+            macros.push_back({"SNAN_LEGACY_CS_AMBIENT_COLOR", "1"});
+        if (!hasColorSymbol("RGBToYCoCg"))
+            macros.push_back({"SNAN_NO_YCOCG", "1"});
+        if (!hasCall(layout, "GetAmbient"))
+            macros.push_back({"SNAN_LEGACY_CS_AMBIENT", "1"});
+        if (!hasShadowSymbol("GetDirectionalLighting"))
+            macros.push_back({"SNAN_LEGACY_CS_DIR_LIGHT", "1"});
+        if (hasFourArgWorldShadow(shadowApi) || hasFourArgWorldShadow(layout))
+            macros.push_back({"SNAN_WORLD_SHADOW_4ARG", "1"});
+        // CS 1.3.0–1.4.11 IBL uses EnableDiffuseIBL + 1-arg GetDiffuseIBL/GetIBLColor and isn't included by ShadowSampling:
+        //   1 = CS 1.3.x (GetDiffuseIBL, no gamma encode)
+        //   2 = CS 1.4.0–1.4.6 (GetIBLColor + Color::LinearToGamma)
+        //   3 = CS 1.4.7–1.4.11 (GetIBLColor + Color::IrradianceToGamma)
+        if (ibl && layout.contains("EnableDiffuseIBL;")) {
+            const auto iblFile = ReadFile(host / "IBL/IBL.hlsli");
+            const std::string_view iblApi = iblFile ? std::string_view(iblFile->data(), iblFile->size()) : std::string_view{};
+            const char* level = !iblApi.contains("GetIBLColor(") ? "1"
+                              : hasColorSymbol("IrradianceToGamma") ? "3" : "2";
+            macros.push_back({"SNAN_LEGACY_IBL", level});
+        }
+        // CS 1.0.0–1.4.11 ShadowSampling.hlsli calls TerrainShadows/CloudShadows without including them,
+        // and those legacy headers lack include guards; include them only when ShadowSampling.hlsli does not.
+        if (terrainShadows && !shadowApi.contains("TerrainShadows/TerrainShadows.hlsli"))
+            macros.push_back({"SNAN_INCLUDE_TERRAIN_SHADOWS", "1"});
+        if (cloudShadows && !shadowApi.contains("CloudShadows/CloudShadows.hlsli"))
+            macros.push_back({"SNAN_INCLUDE_CLOUD_SHADOWS", "1"});
         // The same user settings that the installed Lighting.hlsl applies to the game's own distant objects.
         if (layout.contains("float LODObjectBrightness;") && layout.contains("float LODObjectGamma;"))
             feature("LODBlending", "SNAN_LOD_OBJECT", "Features/LODBlending.ini");
-        if (layout.contains("SSGISettings ssgiSettings"))
+        if (layout.contains("SSGISettings ssgiSettings")) {
             macros.push_back({"SNAN_SSGI", "1"});
+        } else {
+            // CS 1.0.0 runs AmbientCompositeCS.hlsl whenever ScreenSpaceGI is loaded and strips
+            // ambient from opaque surfaces (no ssgiSettings.ReplaceAmbient flag in b5 yet).
+            std::error_code ec;
+            if (enabled("ScreenSpaceGI") &&
+                std::filesystem::is_regular_file(host / "AmbientCompositeCS.hlsl", ec) &&
+                std::filesystem::is_regular_file(host / "Features/ScreenSpaceGI.ini", ec))
+                macros.push_back({"SNAN_LEGACY_SSGI", "1"});
+        }
         if (const auto frame = ReadFile(host / "Common/FrameBuffer.hlsli");
             frame && std::string_view(frame->data(), frame->size()).contains("CameraView[1]"))
             macros.push_back({"SNAN_EYE_ARRAY", "1"});
@@ -315,6 +400,7 @@ namespace snan::viewer
                 pool.BindPoint == 105;
         }
         bool matched = false;
+        bool hasDirectionalAmbient = false;
         for (UINT i = 0; i < desc.ConstantBuffers; ++i) {
             auto* cb = reflection->GetConstantBufferByIndex(i);
             D3D11_SHADER_BUFFER_DESC bd{};
@@ -324,13 +410,19 @@ namespace snan::viewer
             for (UINT j = 0; j < bd.Variables; ++j) {
                 D3D11_SHADER_VARIABLE_DESC v{};
                 cb->GetVariableByIndex(j)->GetDesc(&v);
-                if (std::string_view(v.Name).ends_with("MipBias") && v.StartOffset % 16 == 12 && v.StartOffset < 37 * 16) {
+                const std::string_view varName(v.Name);
+                if (varName.ends_with("MipBias") && v.StartOffset % 16 == 12 && v.StartOffset < 37 * 16) {
                     mipBiasRow = v.StartOffset / 16;
                     matched = true;
+                } else if (varName.ends_with("DirectionalAmbient")) {
+                    hasDirectionalAmbient = true;
                 }
             }
         }
-        if (!matched) return fail("unrecognized SharedData layout for grass");
+        if (!matched) {
+            if (!hasDirectionalAmbient) return fail("unrecognized SharedData layout for grass");
+            mipBiasRow = UINT_MAX; // Older CS (e.g. 1.0.0) has no MipBias in b5; sample grass at 1.0x.
+        }
         const auto* first = static_cast<const char*>(code->GetBufferPointer());
         return std::vector<char>(first, first + code->GetBufferSize());
     }
@@ -497,9 +589,8 @@ namespace snan::viewer
         c.viewportSize[1] = p.viewport.Height;
         c.sourceScale[0] = c.sourceScale[1] = 1.f;
         const bool reversed = p.ReversedSceneDepth();
-        constexpr float skyMargin = 1.f / 4194304.f;
-        c.minDepth = reversed ? skyMargin : 0.f;
-        c.maxDepth = reversed ? 1.f : 1.f - skyMargin;
+        c.minDepth = reversed ? kSkyDepthMargin : 0.f;
+        c.maxDepth = reversed ? 1.f : 1.f - kSkyDepthMargin;
         c.sunDirection = m_frame.sunDir;
         c.sunColor = p.sunColor;
         c.emissionScale = c.specularScale = 1.f;
@@ -566,47 +657,75 @@ namespace snan::viewer
 
     void D3D11NaniteRenderer::UpdateHostDepthCopy(const ExternalRenderParams& p)
     {
-        // Slot 17 is the depth the renderer's own screen passes read.
+        // Upstream Standard-Z Community Shaders with Terrain Blending binds its R16_UNORM blendedDepthTexture16 to
+        // t17 while leaving its R32_FLOAT blendedDepthTexture on kPOST_ZPREPASS_COPY (and on kMAIN in CS 1.2+).
+        // Reverse-Z / Bottled builds bind the R32_FLOAT texture directly to t17 without an R16 partner.
         ComPtr<ID3D11Resource> resource;
-        ComPtr<ID3D11Texture2D> copy, scene;
+        ComPtr<ID3D11Texture2D> scene, copy32, copy16;
         auto* shader = m_csNativeDepth[p.ReversedSceneDepth() ? 1 : 0].Get();
-        const auto& bound = p.nativeLighting->textures[17];
-        if (!shader || !bound) return;
-        bound->GetResource(&resource);
-        if (FAILED(resource.As(&copy))) return;
-        p.skyrimDSV->GetResource(resource.ReleaseAndGetAddressOf());
-        if (FAILED(resource.As(&scene)) || copy == scene) return;
-        if (copy != m_native.hostCopy || scene != m_native.sceneDepth) {
-            m_native.hostCopy = copy;
+        if (!shader || !p.skyrimDSV) return;
+        p.skyrimDSV->GetResource(&resource);
+        if (FAILED(resource.As(&scene))) return;
+
+        D3D11_TEXTURE2D_DESC sd{};
+        scene->GetDesc(&sd);
+        const auto sceneFormat = sd.Format == DXGI_FORMAT_R32G8X24_TYPELESS ? DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
+                               : sd.Format == DXGI_FORMAT_R24G8_TYPELESS    ? DXGI_FORMAT_R24_UNORM_X8_TYPELESS
+                               : sd.Format == DXGI_FORMAT_R32_TYPELESS      ? DXGI_FORMAT_R32_FLOAT
+                                                                            : DXGI_FORMAT_UNKNOWN;
+        if (!(sd.BindFlags & D3D11_BIND_SHADER_RESOURCE) || sceneFormat == DXGI_FORMAT_UNKNOWN || sd.SampleDesc.Count != 1)
+            return;
+
+        const auto inspectCandidate = [&](const ComPtr<ID3D11ShaderResourceView>& srv) {
+            if (!srv) return;
+            ComPtr<ID3D11Resource> candRes;
+            ComPtr<ID3D11Texture2D> cand;
+            srv->GetResource(&candRes);
+            if (FAILED(candRes.As(&cand)) || cand == scene) return;
+            D3D11_TEXTURE2D_DESC cd{};
+            cand->GetDesc(&cd);
+            if (!(cd.BindFlags & D3D11_BIND_UNORDERED_ACCESS) || cd.Width != sd.Width || cd.Height != sd.Height ||
+                cd.SampleDesc.Count != 1 || cd.ArraySize != 1)
+                return;
+            if (!copy32 && cd.Format == DXGI_FORMAT_R32_FLOAT)
+                copy32 = std::move(cand);
+            else if (!copy16 && cd.Format == DXGI_FORMAT_R16_UNORM && cand != copy32)
+                copy16 = std::move(cand);
+        };
+        inspectCandidate(p.nativeLighting->textures[17]);
+        inspectCandidate(p.nativeLighting->hostDepthPostZ);
+        inspectCandidate(p.nativeLighting->hostDepthMain);
+        // A plain depth copy has no UAV bind flag; the host refreshes that kind itself via CopyResource.
+        // Require the R32_FLOAT texture because D3D11 FL11_0 guarantees typed UAV load only on 32-bit float;
+        // the optional R16_UNORM partner is written write-only alongside it.
+        if (!copy32) return;
+
+        if (copy32 != m_native.hostCopy || copy16 != m_native.hostCopy16 || scene != m_native.sceneDepth) {
+            m_native.hostCopy = copy32;
+            m_native.hostCopy16 = copy16;
             m_native.sceneDepth = scene;
             m_native.hostCopyUav.Reset();
+            m_native.hostCopy16Uav.Reset();
             m_native.sceneDepthSrv.Reset();
-            D3D11_TEXTURE2D_DESC cd{}, sd{};
-            copy->GetDesc(&cd);
-            scene->GetDesc(&sd);
-            const auto format = sd.Format == DXGI_FORMAT_R32G8X24_TYPELESS ? DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
-                              : sd.Format == DXGI_FORMAT_R24G8_TYPELESS    ? DXGI_FORMAT_R24_UNORM_X8_TYPELESS
-                              : sd.Format == DXGI_FORMAT_R32_TYPELESS      ? DXGI_FORMAT_R32_FLOAT
-                                                                           : DXGI_FORMAT_UNKNOWN;
-            // A plain depth copy cannot be written here. The renderer refreshes that kind itself.
-            if (cd.Format == DXGI_FORMAT_R32_FLOAT && (cd.BindFlags & D3D11_BIND_UNORDERED_ACCESS) &&
-                (sd.BindFlags & D3D11_BIND_SHADER_RESOURCE) && format != DXGI_FORMAT_UNKNOWN &&
-                cd.Width == sd.Width && cd.Height == sd.Height && sd.SampleDesc.Count == 1) {
-                const CD3D11_SHADER_RESOURCE_VIEW_DESC view(D3D11_SRV_DIMENSION_TEXTURE2D, format, 0, 1);
-                if (SUCCEEDED(m_device->CreateShaderResourceView(scene.Get(), &view, &m_native.sceneDepthSrv)))
-                    m_device->CreateUnorderedAccessView(copy.Get(), nullptr, &m_native.hostCopyUav);
+            const CD3D11_SHADER_RESOURCE_VIEW_DESC view(D3D11_SRV_DIMENSION_TEXTURE2D, sceneFormat, 0, 1);
+            const CD3D11_UNORDERED_ACCESS_VIEW_DESC uav32(D3D11_UAV_DIMENSION_TEXTURE2D, DXGI_FORMAT_R32_FLOAT, 0);
+            if (SUCCEEDED(m_device->CreateShaderResourceView(scene.Get(), &view, &m_native.sceneDepthSrv)) &&
+                SUCCEEDED(m_device->CreateUnorderedAccessView(copy32.Get(), &uav32, &m_native.hostCopyUav)) && copy16) {
+                const CD3D11_UNORDERED_ACCESS_VIEW_DESC uav16(D3D11_UAV_DIMENSION_TEXTURE2D, DXGI_FORMAT_R16_UNORM, 0);
+                m_device->CreateUnorderedAccessView(copy16.Get(), &uav16, &m_native.hostCopy16Uav);
             }
         }
         if (!m_native.hostCopyUav || !m_native.sceneDepthSrv) return;
         ID3D11ShaderResourceView* views[]{m_depthSrv.Get(), m_native.sceneDepthSrv.Get()};
+        ID3D11UnorderedAccessView* uavs[]{m_native.hostCopyUav.Get(), m_native.hostCopy16Uav.Get()};
         m_context->CSSetShaderResources(0, 2, views);
-        m_context->CSSetUnorderedAccessViews(0, 1, m_native.hostCopyUav.GetAddressOf(), nullptr);
+        m_context->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
         m_context->CSSetShader(shader, nullptr, 0);
         m_context->Dispatch((static_cast<UINT>(p.viewport.Width) + 7) / 8, (static_cast<UINT>(p.viewport.Height) + 7) / 8, 1);
         ID3D11ShaderResourceView* noViews[2]{};
-        ID3D11UnorderedAccessView* noUav{};
+        ID3D11UnorderedAccessView* noUavs[2]{};
         m_context->CSSetShaderResources(0, 2, noViews);
-        m_context->CSSetUnorderedAccessViews(0, 1, &noUav, nullptr);
+        m_context->CSSetUnorderedAccessViews(0, 2, noUavs, nullptr);
         m_context->CSSetShader(nullptr, nullptr, 0);
     }
 

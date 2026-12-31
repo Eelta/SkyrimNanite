@@ -21,6 +21,15 @@ SamplerState LinearSampler : register(s0);
 #ifdef PHYSICAL_SKY
 #include "PhysicalSky/Common.hlsli"
 #endif
+#ifdef SNAN_LEGACY_IBL
+#include "IBL/IBL.hlsli"
+#endif
+#ifdef SNAN_INCLUDE_TERRAIN_SHADOWS
+#include "TerrainShadows/TerrainShadows.hlsli"
+#endif
+#ifdef SNAN_INCLUDE_CLOUD_SHADOWS
+#include "CloudShadows/CloudShadows.hlsli"
+#endif
 #include "Common/ShadowSampling.hlsli"
 #ifdef GRASS_LIGHTING
 #include "GrassLighting/GrassLighting.hlsli"
@@ -222,8 +231,16 @@ OpaqueSurface Resolve(float4 position : SV_Position)
     if (grass) tint /= max(vertexAO, EPSILON_DIVISION);
 #endif
 #else
+#ifdef SNAN_LEGACY_CS_DIFFUSE
+    float3 albedo = p.albedo.rgb;
+#else
     float3 albedo = Color::Diffuse(p.albedo.rgb);
+#endif
+#ifdef SNAN_LEGACY_CS_NORM
+    float normalization = 1.0f;
+#else
     float normalization = Color::VanillaNormalization();
+#endif
 #ifdef SNAN_LEGACY_GRASS_TINT
     // CS 1.x selects the vertex colour gamma at runtime, independently
     // of the diffuse texture multiplier. Keep occlusion in Masks2.
@@ -402,7 +419,11 @@ OpaqueSurface Resolve(float4 position : SV_Position)
     const float3 viewNormal = mul((float3x3)FrameBuffer::CameraView, n);
 #endif
 
+#ifdef SNAN_LEGACY_CS_DIR_LIGHT
+    float3 sun = SharedData::DirLightColor.xyz * normalization;
+#else
     float3 sun = ShadowSampling::GetDirectionalLighting() * normalization;
+#endif
 #ifdef EXP_HEIGHT_FOG
     if (SharedData::exponentialHeightFogSettings.enabled)
         sun *= ExponentialHeightFog::GetSunlightFogAttenuation(p.rel, offset);
@@ -418,13 +439,43 @@ OpaqueSurface Resolve(float4 position : SV_Position)
 #endif
     }
 #endif
-#ifdef SNAN_EYE_ARRAY
+#ifdef SNAN_WORLD_SHADOW_4ARG
+    sun *= ShadowSampling::GetWorldShadow(p.rel, length(p.rel), float3(0.0f, 0.0f, 0.0f), 0u);
+#elif defined(SNAN_EYE_ARRAY)
     sun *= ShadowSampling::GetWorldShadow(p.rel, offset, 0);
 #else
     sun *= ShadowSampling::GetWorldShadow(p.rel, offset);
 #endif
-    float3 ambient = Color::Ambient(max(0, SharedData::GetAmbient(ambientNormal)));
+#ifdef SNAN_LEGACY_CS_AMBIENT
+    float3 rawAmbient = max(0, mul(SharedData::DirectionalAmbient, float4(ambientNormal, 1.0f)));
+#else
+    float3 rawAmbient = max(0, SharedData::GetAmbient(ambientNormal));
+#endif
+#ifdef SNAN_LEGACY_CS_AMBIENT_COLOR
+    float3 ambient = rawAmbient;
+#else
+    float3 ambient = Color::Ambient(rawAmbient);
+#endif
 #ifdef IBL
+#if defined(SNAN_LEGACY_IBL)
+    if (SharedData::iblSettings.EnableDiffuseIBL)
+    {
+#if SNAN_LEGACY_IBL >= 2
+        float3 iblColor = Color::Saturation(ImageBasedLighting::GetIBLColor(-ambientNormal),
+            SharedData::iblSettings.IBLSaturation) * SharedData::iblSettings.DiffuseIBLScale;
+#if SNAN_LEGACY_IBL >= 3
+        iblColor = Color::IrradianceToGamma(iblColor);
+#else
+        iblColor = Color::LinearToGamma(iblColor);
+#endif
+        ambient = ambient * SharedData::iblSettings.DALCAmount + iblColor;
+#else
+        ambient = ambient * SharedData::iblSettings.DALCAmount +
+            Color::Saturation(ImageBasedLighting::GetDiffuseIBL(-ambientNormal),
+                SharedData::iblSettings.IBLSaturation) * SharedData::iblSettings.DiffuseIBLScale;
+#endif
+    }
+#else
     if (SharedData::iblSettings.EnableIBL)
 #ifdef SNAN_COLOR_MANAGEMENT
         ambient = ImageBasedLighting::GetDiffuseIBL(ambient, -ambientNormal, p.rel);
@@ -432,8 +483,11 @@ OpaqueSurface Resolve(float4 position : SV_Position)
         ambient = ImageBasedLighting::GetDiffuseIBL(ambient, -ambientNormal);
 #endif
 #endif
+#endif
 #ifdef SNAN_SSGI
     if (SharedData::ssgiSettings.ReplaceAmbient) ambient = 0;
+#elif defined(SNAN_LEGACY_SSGI)
+    ambient = 0;
 #endif
 #ifdef GRASS_LIGHTING
     if (grass)
@@ -538,7 +592,11 @@ OpaqueSurface Resolve(float4 position : SV_Position)
     if (page.coverage > 0) o.normal.z = 1 - page.roughness;
     o.specular.rgb = pageSpecular;
 #endif
+#ifdef SNAN_NO_YCOCG
+    o.masks = float4(0, 0, 0, 1);
+#else
     o.masks = float4(0, 0, Color::RGBToYCoCg(ambient * albedo).x, 1);
+#endif
     o.masks2 = float4(1 - vertexAO, 0, 0, 1);
 #ifdef SNAN_LANDSCAPE_MASK
     o.masks2.y = landscape ? GBuffer::LandscapeMask : 0;

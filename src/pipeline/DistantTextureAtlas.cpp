@@ -1637,6 +1637,16 @@ static uint32_t diffuseTail(std::span<const uint8_t> bytes, bool opaque)
 }
 uint32_t ReadOpaqueDiffuseTail(std::span<const uint8_t> bytes) { return diffuseTail(bytes, true); }
 uint32_t ReadDiffuseTail(std::span<const uint8_t> bytes) { return diffuseTail(bytes, false); }
+uint32_t ScaleDiffuseTail(uint32_t color, std::array<float, 3> tint) noexcept
+{
+    if (!color) return 0;
+    const auto scale = [](uint32_t ch, float f) -> uint32_t {
+        return static_cast<uint32_t>(std::clamp(std::lround(static_cast<float>(ch) * f), 0l, 255l));
+    };
+    return 0xff000000u | scale(color & 255u, tint[0]) |
+           (scale((color >> 8) & 255u, tint[1]) << 8) |
+           (scale((color >> 16) & 255u, tint[2]) << 16);
+}
 
 std::vector<bool> FindComplexGrass(const world::VirtualFileSystem &vfs, std::span<const std::string> paths, bool *unread)
 {

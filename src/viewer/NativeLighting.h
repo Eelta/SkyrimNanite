@@ -13,6 +13,12 @@
 
 namespace snan::viewer
 {
+    // Reserve 65 D24 codes (~3.874e-6) from the far plane so distant geometry beyond zFar
+    // stays inside geometry depth for vanilla/CS fog, atmosphere, sun-rays, and ExtendedHorizon
+    // (1e-6 ISSAOComposite/DeferredCompositeCS/ViewAtmosphere, 2.03e-6 Skyrim worldMaxDepth,
+    // 3e-6 SunRaysPS, and 64/16777216 ExtendedHorizon::EmptyDepthThreshold).
+    inline constexpr float kSkyDepthMargin = 65.f / 16777216.f;
+
     // The modules behind the two calls that Community Shaders replaces for its deferred pass. It patches both in
     // one go, or neither if something keeps it from starting. Null is no module.
     struct DeferredCalls
@@ -39,7 +45,8 @@ namespace snan::viewer
     };
 
     // Needs no device. `directory` is the plugin's folder, `host` the installed Data/Shaders. `mipBiasRow` receives
-    // the row of the host's b5 that ends in MipBias. `warnings` is what the compiler said about an accepted shader.
+    // the row of the host's b5 that ends in MipBias, or UINT_MAX when an older CS b5 has no MipBias. `warnings` is
+    // what the compiler said about an accepted shader.
     std::optional<std::vector<char>> CompileCommunityLighting(const std::filesystem::path& directory,
         const std::filesystem::path& host, UINT& mipBiasRow, std::string* error, std::string* warnings = nullptr,
         bool* outSnowCover = nullptr, bool virtualTerrain = false, bool* usesPages = nullptr);
@@ -59,6 +66,10 @@ namespace snan::viewer
         std::array<ID3D11RenderTargetView*, 8> targets{};
         std::array<ComPtr<ID3D11ShaderResourceView>, 128> textures;
         std::array<ComPtr<ID3D11Buffer>, 14> constants;
+        // Optional host depth-copy SRVs (e.g. CS TerrainBlending's R32_FLOAT blendedDepthTexture installed on
+        // kPOST_ZPREPASS_COPY/kMAIN while Standard-Z CS binds the R16_UNORM blendedDepthTexture16 copy to t17).
+        ComPtr<ID3D11ShaderResourceView> hostDepthPostZ;
+        ComPtr<ID3D11ShaderResourceView> hostDepthMain;
 
         void Capture(ID3D11DeviceContext& context);
         [[nodiscard]] bool HasTerrainPages() const noexcept;

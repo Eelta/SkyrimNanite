@@ -456,6 +456,10 @@ TEST_CASE("Use the authored opaque snow tail and reject incomplete or transparen
     word(52, 0x0043a620);
     CHECK(ReadOpaqueDiffuseTail(bytes) == 0);
     CHECK(ReadDiffuseTail(bytes) == 0xff43a620u); // Height in alpha is not opacity.
+    CHECK(ScaleDiffuseTail(0xff43a620u, {1.f, 1.f, 1.f}) == 0xff43a620u);
+    CHECK(ScaleDiffuseTail(0xff43a620u, {0.5f, 0.5f, 0.5f}) == 0xff225310u);
+    CHECK(ScaleDiffuseTail(0xff43a620u, {0.f, 0.f, 0.f}) == 0xff000000u);
+    CHECK(ScaleDiffuseTail(0, {0.8f, 0.8f, 0.8f}) == 0u);
     bytes.pop_back();
     CHECK(ReadOpaqueDiffuseTail(bytes) == 0);
 }

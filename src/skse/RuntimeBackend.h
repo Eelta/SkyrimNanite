@@ -66,6 +66,7 @@ struct SkyrimFrameSnapshot {
     float nativeShadowRange{};  // The game's own sun shadows end here. Zero if unknown.
     bool blendNearFog{};  // Possible deferred ENB match. The image pass checks the actual inputs.
     bool isWaterReflectionPass{}, hasWaterReflectPlane{};
+    bool isWorldMap{}; // 3D World Map pass (never Local Map, never Flat/Paper Map).
     DirectX::XMFLOAT4 waterReflectPlane{}; // dot(normal, worldPosition) + w = 0
     std::optional<float> lodWaterHeight; // WRLD NAM4 for the main pass, independent of reflections
     std::uint32_t worldspaceFormId{};
@@ -242,6 +243,7 @@ class IRuntimeNaniteBackend {
     virtual bool NativeLightingLoaded() const { return false; }
     virtual bool NativeLightingResolved() const { return false; }
     virtual bool NativeSnowCoverCompiled() const { return false; }
+    virtual bool WorldMapOverflowed() const { return false; }
     virtual const char* RasterMode() const { return "HW"; }
     virtual void OnRenderOverlays(const SkyrimFrameSnapshot&) {}
     virtual void OnInspect(ID3D11RenderTargetView*, std::uint64_t) {}

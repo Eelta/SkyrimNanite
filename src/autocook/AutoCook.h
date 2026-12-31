@@ -2,6 +2,7 @@
 // Shared by the SKSE plugin, which decides at startup whether the distance has to be built, and by
 // SkyrimNaniteBuilder.exe, which builds it. Everything here reads through the game's own paths, so
 // Mod Organizer 2, Vortex and manual installs look alike.
+#include "skse/RuntimeProfiles.h"
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -38,11 +39,14 @@ struct Settings {
 
 struct Game {
     fs::path data;        // <game>\Data
-    fs::path pluginLists; // %LOCALAPPDATA%\Skyrim Special Edition, with plugins.txt
-    fs::path prefs;       // Documents\My Games\Skyrim Special Edition\SkyrimPrefs.ini
+    fs::path pluginLists; // The store's folder under %LOCALAPPDATA% containing plugins.txt
+    fs::path prefs;       // The store's SkyrimPrefs.ini under Documents\My Games
 };
+// The plugin knows the store from the runtime. Only a standalone builder has to infer it from files.
 // pluginLists is empty when the game has never written a plugin list here.
-Game FindGame(const fs::path& gameFolder);
+using skse::profiles::Store;
+Game FindGame(const fs::path& gameFolder, std::optional<Store> store);
+Game FindGame(const fs::path& gameFolder, const fs::path& localAppData, const fs::path& myGames, std::optional<Store> store);
 
 struct ModOrganizer {
     fs::path base; // Holds mods, profiles and overwrite.

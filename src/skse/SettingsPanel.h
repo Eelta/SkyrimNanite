@@ -37,6 +37,7 @@ class SettingsPanel {
         RasterStatus raster;
         std::string fallback; // Why the distance stays with the game although a build is there
         std::string ngioWarning; // Non-empty when NGIO extended grass overlaps SkyrimNanite
+        std::string flatWorldMapReason; // Non-empty when a Flat/Paper World Map mod was detected
         const autocook::Candidates* unbuiltWorlds{}; // Discovered outdoor worlds not yet cooked
         LiveWorldCooker::Status liveCook;
     };

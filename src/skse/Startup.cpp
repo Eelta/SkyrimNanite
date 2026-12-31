@@ -49,13 +49,18 @@ BuilderActivity Activity(HANDLE job, HANDLE process, const fs::path& log) {
     return {ticks, io.ReadTransferCount + io.WriteTransferCount, ReadLogStamp(log)};
 }
 
-BuilderResult RunBuilder(const fs::path& gameFolder, const fs::path& ini, const std::string& reason, const fs::path& log) {
+const wchar_t* StoreArgument(profiles::Store store) {
+    return store == profiles::Store::GOG ? L" --store gog" : L" --store steam";
+}
+
+BuilderResult RunBuilder(const fs::path& gameFolder, const fs::path& ini, profiles::Store store,
+                         const std::string& reason, const fs::path& log) {
     const auto virtualExe = gameFolder / L"Data/SKSE/Plugins/SkyrimNanite/Tools/SkyrimNaniteBuilder.exe";
     const bool usvfs = ::GetModuleHandleW(L"usvfs_x64.dll") != nullptr;
     const auto quote = [](const std::wstring& s) { return L" \"" + s + L"\""; };
     auto text = reason;
     std::erase(text, '"');
-    const auto args = L" --game" + quote(gameFolder.wstring()) + L" --ini" + quote(ini.wstring()) +
+    const auto args = L" --game" + quote(gameFolder.wstring()) + StoreArgument(store) + L" --ini" + quote(ini.wstring()) +
                       L" --reason" + quote(autocook::FromUtf8(text).wstring()) + L" --parent " +
                       std::to_wstring(::GetCurrentProcessId());
     PROCESS_INFORMATION info{};
@@ -130,7 +135,7 @@ bool HasKitCache(const fs::path& data) {
 void Prepare(const fs::path& gameFolder, Startup& s) {
     const auto start = std::chrono::steady_clock::now();
     const auto ms = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(); };
-    const auto game = autocook::FindGame(gameFolder);
+    const auto game = autocook::FindGame(gameFolder, s.gameProfile.store);
     const auto mo2 = autocook::FindModOrganizer(game);
     const auto id = autocook::ProfileId(game, mo2);
     s.own = autocook::OwnSettings(id);
@@ -187,7 +192,7 @@ void Prepare(const fs::path& gameFolder, Startup& s) {
     }
     const auto log = autocook::UserFolder() / L"Logs/build.log";
     const auto before = ReadLogStamp(log);
-    const auto result = RunBuilder(gameFolder, s.ini, verdict.reason, log);
+    const auto result = RunBuilder(gameFolder, s.ini, s.gameProfile.store, verdict.reason, log);
     if (result.state == BuilderResult::Exited)
         spdlog::info("[Cache] The builder returned {} after {:.0f} s", result.code, ms() / 1000);
     FlushLog();
@@ -216,11 +221,13 @@ bool EnbLoaded() {
     return false;
 }
 
-Startup PrepareDistance(const fs::path& gameFolder, const fs::path& ini) {
+Startup PrepareDistance(const fs::path& gameFolder, const fs::path& ini, const profiles::Profile& gameProfile) {
     Startup s;
+    s.gameProfile = gameProfile;
     s.gameFolder = gameFolder;
     s.ini = ini;
     s.environment.enb = EnbLoaded();
+    s.environment.flatWorldMap = ::GetModuleHandleW(L"FlatMapMarkersSSE.dll") != nullptr;
     try {
         Prepare(gameFolder, s);
     } catch (const std::exception& e) {
@@ -363,10 +370,11 @@ bool LiveWorldCooker::Start(const Startup& startup, const autocook::Candidate& w
     }
 
     const fs::path gameFolder = startup.gameFolder;
+    const auto store = startup.gameProfile.store;
     const fs::path ini = startup.ini;
     const fs::path cache = startup.cache;
     try {
-        impl_->worker = std::jthread([this, gameFolder, ini, cache, world](std::stop_token stop) noexcept {
+        impl_->worker = std::jthread([this, gameFolder, store, ini, cache, world](std::stop_token stop) noexcept {
             auto finish = [&](std::vector<std::uint32_t> newlyReady, bool showFallbackToast) noexcept {
                 try {
                     const std::scoped_lock lock(impl_->mutex);
@@ -393,7 +401,8 @@ bool LiveWorldCooker::Start(const Startup& startup, const autocook::Candidate& w
                 const auto virtualExe = gameFolder / L"Data/SKSE/Plugins/SkyrimNanite/Tools/SkyrimNaniteBuilder.exe";
                 const bool usvfs = ::GetModuleHandleW(L"usvfs_x64.dll") != nullptr;
                 const auto quote = [](const std::wstring& s) { return L" \"" + s + L"\""; };
-                const auto args = L" --background --game" + quote(gameFolder.wstring()) + L" --ini" + quote(ini.wstring()) +
+                const auto args = L" --background --game" + quote(gameFolder.wstring()) + StoreArgument(store) +
+                                  L" --ini" + quote(ini.wstring()) +
                                   L" --reason" + quote(autocook::FromUtf8(autocook::visitReason).wstring()) + L" --parent " +
                                   std::to_wstring(::GetCurrentProcessId());
 

@@ -28,6 +28,7 @@ constexpr wchar_t kTitle[] = L"SkyrimNanite";
 
 struct Options {
     fs::path game, ini, lists, prefs, location, tools;
+    std::optional<Store> store;
     std::string reason;
     DWORD parent{};
     bool headless{};
@@ -48,7 +49,12 @@ Options parse(int argc, wchar_t** argv) {
         if (key == L"--background") { o.background = true; o.headless = true; continue; }
         if (++i == argc) throw std::invalid_argument("Missing value for " + Utf8(fs::path(key)));
         const fs::path value = argv[i];
-        if (key == L"--game") o.game = value;
+        if (key == L"--store") {
+            if (value == L"gog") o.store = Store::GOG;
+            else if (value == L"steam") o.store = Store::Steam;
+            else throw std::invalid_argument("Expected steam or gog for --store");
+        }
+        else if (key == L"--game") o.game = value;
         else if (key == L"--ini") o.ini = value;
         else if (key == L"--plugin-lists") o.lists = value;
         else if (key == L"--prefs") o.prefs = value;
@@ -59,7 +65,7 @@ Options parse(int argc, wchar_t** argv) {
     }
     if (o.game.empty())
         throw std::invalid_argument("Usage: SkyrimNaniteBuilder --game <Skyrim folder> [--ini FILE] [--headless] [--background] "
-                                    "[--plugin-lists DIR] [--prefs FILE] [--location DIR]");
+                                    "[--store steam|gog] [--plugin-lists DIR] [--prefs FILE] [--location DIR]");
     std::wstring self(32768, 0);
     self.resize(GetModuleFileNameW(nullptr, self.data(), DWORD(self.size())));
     o.tools = fs::path(self).parent_path();
@@ -89,7 +95,7 @@ struct Setup {
 Setup prepare(const Options& o) {
     Setup s;
     auto& r = s.request;
-    r.game = FindGame(o.game);
+    r.game = FindGame(o.game, o.store);
     if (!o.lists.empty()) r.game.pluginLists = o.lists;
     if (!o.prefs.empty()) r.game.prefs = o.prefs;
     if (r.game.pluginLists.empty())

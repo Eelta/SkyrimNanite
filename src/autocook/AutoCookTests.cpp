@@ -42,6 +42,37 @@ Game makeGame(const fs::path& root) {
 }
 } // namespace
 
+TEST_CASE("A GOG cache never borrows the Steam load order or preferences", "[synthetic][autocook][runtime]") {
+    Folder temp;
+    const auto local = temp.path / "local", saves = temp.path / "My Games";
+    const auto steam = temp.path / "steam", gog = temp.path / "gog";
+    const auto find = [&](const fs::path& folder, std::optional<Store> store = {}) {
+        return FindGame(folder, local, saves, store);
+    };
+    write(gog / "Galaxy64.dll", "");
+    write(local / "Skyrim Special Edition/plugins.txt", "*Steam.esp");
+    write(saves / "Skyrim Special Edition/SkyrimPrefs.ini", "[Display]");
+    CHECK(find(gog).data == gog / "Data");
+    CHECK(find(gog).pluginLists.empty());
+    CHECK(find(gog).prefs.empty());
+    CHECK(find(steam, Store::GOG).pluginLists.empty());
+    CHECK(find(steam, Store::GOG).prefs.empty());
+
+    write(local / "Skyrim Special Edition GOG/plugins.txt", "*GOG.esp");
+    CHECK(find(gog).pluginLists == local / "Skyrim Special Edition GOG");
+    CHECK(find(gog).prefs.empty());
+    write(saves / "Skyrim Special Edition GOG/SkyrimPrefs.ini", "[Display]");
+    CHECK(find(gog).prefs == saves / "Skyrim Special Edition GOG/SkyrimPrefs.ini");
+    CHECK(find(steam).pluginLists == local / "Skyrim Special Edition");
+    CHECK(find(steam).prefs == saves / "Skyrim Special Edition/SkyrimPrefs.ini");
+
+    // SKSE's verified identity wins over a missing or leftover Galaxy DLL.
+    CHECK(find(steam, Store::GOG).pluginLists == find(gog).pluginLists);
+    CHECK(find(steam, Store::GOG).prefs == find(gog).prefs);
+    CHECK(find(gog, Store::Steam).pluginLists == find(steam).pluginLists);
+    CHECK(find(gog, Store::Steam).prefs == find(steam).prefs);
+}
+
 TEST_CASE("The seasons to bake follow the plugin's own setting", "[synthetic][autocook]") {
     using V = std::vector<std::string>;
     CHECK(SeasonsToBake("") == V{});

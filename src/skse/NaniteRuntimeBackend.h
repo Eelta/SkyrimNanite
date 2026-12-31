@@ -180,6 +180,7 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
     bool NativeLightingLoaded() const override { return renderer_.NativeLightingLoaded(); }
     bool NativeLightingResolved() const override { return renderer_.NativeLightingResolved(); }
     bool NativeSnowCoverCompiled() const override { return renderer_.NativeSnowCoverCompiled(); }
+    bool WorldMapOverflowed() const override { return worldMapOverflowed_.load(std::memory_order_relaxed); }
     // Why the installed lighting could not be loaded.
     const std::string& NativeLightingError() const { return nativeLightingError_; }
     const char* RasterMode() const override { return renderer_.ActiveRasterMode(); }
@@ -389,6 +390,11 @@ class NaniteRuntimeBackend final : public IRuntimeNaniteBackend {
     bool gpuStatsLogged_{};
     bool grassFallbackLogged_{};
     bool terrainActive_{};
+    bool lastWasWorldMap_{false};
+    bool worldMapLogged_{false};
+    bool worldMapStatsLogged_{false};
+    std::uint64_t worldMapFirstGpuFrame_{0};
+    std::atomic<bool> worldMapOverflowed_{false};
     bool lastReflectionSucceeded_{true};
     bool hasHiddenFormIds_{false};
     std::vector<std::uint32_t> lastHiddenFormIds_;

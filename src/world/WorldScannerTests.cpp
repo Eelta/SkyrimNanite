@@ -1282,6 +1282,7 @@ void checkSeason(const SeasonResult& actual, const SeasonResult& expected) {
     CHECK(a.snowMaterials == b.snowMaterials);
     CHECK(a.snowModel == b.snowModel);
     CHECK(a.plainSnowProjector == b.plainSnowProjector);
+    CHECK(a.snowProjectorTint == b.snowProjectorTint);
     CHECK(a.terrainStatics == b.terrainStatics);
     CHECK(a.staticLights == b.staticLights);
     CHECK(a.houseCandidates == b.houseCandidates);
@@ -1463,9 +1464,82 @@ TEST_CASE("Compressed records unpacked ahead of the parser read like plain ones"
         REQUIRE((scan.meshes == plain.meshes));
         REQUIRE((parents.parents == plainParents.parents));
     }
-    CHECK_THROWS_WITH(ScanWorldspace(files, 0x3c), files[1].string() + ": Invalid compressed record");
+    auto expectError = [](auto&& fn, const std::string& pluginPath, std::string_view tagForm, std::string_view detail) {
+        try {
+            fn();
+            FAIL("Expected runtime_error");
+        } catch (const std::runtime_error& e) {
+            const std::string msg = e.what();
+            INFO(msg);
+            CHECK(msg.starts_with(pluginPath + ": "));
+            CHECK(msg.contains(tagForm));
+            CHECK(msg.contains(detail));
+        }
+    };
+    expectError([&] { ScanWorldspace(files, 0x3c); }, files[1].string(), "REFR 00003001: ", "Invalid compressed record");
     write(0x40000, damaged(0x9001, 0));
-    CHECK_THROWS_WITH(ScanWorldspace(files, 0x3c, omit), files[0].string() + ": Invalid compressed record");
+    expectError([&] { ScanWorldspace(files, 0x3c, omit); }, files[0].string(), "REFR 00009001: ", "Invalid compressed record");
+}
+
+TEST_CASE("Compressed records tolerate trailing padding bytes and report exact record identity on errors", "[synthetic][scan]") {
+    TempDir tmp;
+    const auto base = tmp.path / "Skyrim.esm";
+    auto rawRecord = [](std::string_view type, uint32_t id, uint32_t flags, const Blob& payload) {
+        return join({textBytes(type), pod(uint32_t(payload.size())), pod(flags), pod(id), Blob(4),
+                     pod(uint16_t(44)), Blob(2), payload});
+    };
+    auto paddedCompressed = [&](std::string_view type, uint32_t id, const Blob& body, const Blob& pad) {
+        return rawRecord(type, id, 0x40000u, join({pod(uint32_t(body.size())), deflate(body), pad}));
+    };
+    const Blob treeBody = sub("MODL", zstr("Landscape\\pine.nif"));
+    const Blob refBody = join({sub("NAME", pod(0x830u)),
+                               sub("DATA", join({pod(12.f), pod(34.f), pod(5.f), pod(0.f), pod(0.f), pod(0.f)}))});
+    const Blob landBody = sub("VHGT", join({pod(4.f), Blob(33 * 33 + 3, 0)}));
+    const Blob cell = record("CELL", 0x820, 0x40000u, sub("XCLC", join({pod(0), pod(0), Blob(4)})));
+    const Blob trailingPad{0x00, 0x00, 0xaa, 0x55};
+    save(base, join({tes4(1, {}),
+        top("TREE", paddedCompressed("TREE", 0x830, treeBody, trailingPad)),
+        wrld({}, join({cell,
+                       children(0x820, 9, join({paddedCompressed("REFR", 0x840, refBody, trailingPad),
+                                                paddedCompressed("LAND", 0x802, landBody, trailingPad)}))}))}));
+    TerrainHeightfield terrain;
+    const auto scan = ScanWorldspace({base}, 0x3c, {}, nullptr, &terrain);
+    REQUIRE(scan.instances.size() == 1);
+    CHECK(scan.instances[0].formId == 0x840u);
+    REQUIRE(terrain.samples.size() == 17 * 17);
+    CHECK(terrain.samples[0] == 32768 + 4 * 4);
+
+    auto expectError = [](auto&& fn, const std::string& pluginPath, std::string_view tagForm, std::string_view detail) {
+        try {
+            fn();
+            FAIL("Expected runtime_error");
+        } catch (const std::runtime_error& e) {
+            const std::string msg = e.what();
+            INFO(msg);
+            CHECK(msg.starts_with(pluginPath + ": "));
+            CHECK(msg.contains(tagForm));
+            CHECK(msg.contains(detail));
+        }
+    };
+
+    // Corrupt compressed LAND must identify LAND + FormID in settleLands().
+    const Blob badLand = rawRecord("LAND", 0x802, 0x40000u, join({pod(100u), Blob(16, 0xee)}));
+    save(base, join({tes4(1, {}), wrld({}, join({cell, children(0x820, 9, badLand)}))}));
+    TerrainHeightfield badTerrain;
+    expectError([&] { ScanWorldspace({base}, 0x3c, {}, nullptr, &badTerrain); },
+                base.string(), "LAND 00000802: ", "Invalid compressed record");
+
+    // Truncated (< 4 byte) compressed REFR must identify REFR + FormID.
+    const Blob shortRef = rawRecord("REFR", 0x9002, 0x40000u, Blob{1, 2});
+    save(base, join({tes4(1, {}), wrld({}, join({cell, children(0x820, 9, shortRef)}))}));
+    expectError([&] { ScanWorldspace({base}, 0x3c); },
+                base.string(), "REFR 00009002: ", "Truncated compressed record");
+
+    // Corrupt compressed WRLD must identify WRLD + FormID in EnumerateWorldspaces().
+    const Blob badWrld = top("WRLD", rawRecord("WRLD", 0x888, 0x40000u, join({pod(64u), Blob(12, 0xdd)})));
+    save(base, join({tes4(1, {}), badWrld}));
+    expectError([&] { EnumerateWorldspaces({base}); },
+                base.string(), "WRLD 00000888: ", "Invalid compressed record");
 }
 
 TEST_CASE("WorldScan reports the missing plugin in load order", "[synthetic][seasons]") {
@@ -2517,22 +2591,37 @@ TEST_CASE("HD projected snow requires the winning default and an unmodified diff
         return ScanWorldspace({base, patch}, 0x3c, {}, nullptr, nullptr, nullptr, nullptr, true);
     };
     CHECK_FALSE(ScanWorldspace({base}).plainSnowProjector);
+    CHECK_FALSE(ScanWorldspace({base}).snowProjectorTint.has_value());
     CHECK(scan(defaults(other)).plainSnowProjector);
+    CHECK(scan(defaults(other)).snowProjectorTint == std::optional<std::array<float, 3>>({1.f, 1.f, 1.f}));
     CHECK(scan(hd()).plainSnowProjector);
+    CHECK(scan(hd()).snowProjectorTint == std::optional<std::array<float, 3>>({1.f, 1.f, 1.f}));
     CHECK_FALSE(scan(defaults(join({textBytes("SLHD"), pod(0x01000910u)}))).plainSnowProjector);
+    CHECK_FALSE(scan(defaults(join({textBytes("SLHD"), pod(0x01000910u)}))).snowProjectorTint.has_value());
     CHECK_FALSE(scan(defaults(join({textBytes("SLHD"), pod(0u)}))).plainSnowProjector);
     CHECK_FALSE(scan(defaults(join({key, key}))).plainSnowProjector);
     CHECK_FALSE(scan(defaults(join({key, {0}}))).plainSnowProjector);
     CHECK_FALSE(scan(defaults(key, 0x20)).plainSnowProjector);
-    CHECK_FALSE(scan(hd(.9f)).plainSnowProjector);
+    const auto tinted = scan(hd(.9f));
+    CHECK_FALSE(tinted.plainSnowProjector);
+    CHECK(tinted.snowProjectorTint == std::optional<std::array<float, 3>>({1.f, 1.f, .9f}));
+    CHECK_FALSE(scan(hd(1.5f)).snowProjectorTint.has_value());
+    CHECK_FALSE(scan(hd(-0.1f)).snowProjectorTint.has_value());
     CHECK_FALSE(scan(hd(1, 1)).plainSnowProjector);
+    CHECK_FALSE(scan(hd(1, 1)).snowProjectorTint.has_value());
     CHECK_FALSE(scan(hd(1, 0, {}, 0)).plainSnowProjector);
+    CHECK_FALSE(scan(hd(1, 0, {}, 0)).snowProjectorTint.has_value());
     CHECK_FALSE(scan(hd(1, 0, {}, 0x3f800000)).plainSnowProjector);
+    CHECK_FALSE(scan(hd(1, 0, {}, 0x3f800000)).snowProjectorTint.has_value());
     CHECK_FALSE(scan(hd(1, 0, sub("MODL", zstr("SnowShader.nif")))).plainSnowProjector);
+    CHECK_FALSE(scan(hd(1, 0, sub("MODL", zstr("SnowShader.nif")))).snowProjectorTint.has_value());
     CHECK_FALSE(scan(top("MATO", record("MATO", 0x6ae38, 0x20, {}))).plainSnowProjector);
+    CHECK_FALSE(scan(top("MATO", record("MATO", 0x6ae38, 0x20, {}))).snowProjectorTint.has_value());
     save(base, join({tes4(1, {}), defaults(other), hd()}));
     CHECK_FALSE(scan(hd()).plainSnowProjector);
+    CHECK_FALSE(scan(hd()).snowProjectorTint.has_value());
     CHECK(scan(defaults(key)).plainSnowProjector);
+    CHECK(scan(defaults(key)).snowProjectorTint == std::optional<std::array<float, 3>>({1.f, 1.f, 1.f}));
 }
 
 TEST_CASE("Snow LOD respects material overrides, namespaces and authored HD classes", "[synthetic]") {

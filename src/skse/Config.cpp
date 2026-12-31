@@ -111,6 +111,7 @@ std::uint64_t Config::BenchmarkPreset() const noexcept {
         hash = (hash ^ (0x53574100u | swayBits)) * 1099511628211ull;
         hash = (hash ^ std::bit_cast<std::uint32_t>(treeSwayStrength)) * 1099511628211ull;
     }
+    if (!worldMap) hash = (hash ^ 0x574D4150u) * 1099511628211ull;
     if (debugMode && (debugSplit > 0.f || debugSplitSweep)) {
         for (auto value : {std::bit_cast<std::uint32_t>(debugSplit), std::bit_cast<std::uint32_t>(debugSplitFeatherPx),
                            std::uint32_t(debugSplitSweep)})
@@ -421,6 +422,7 @@ std::optional<Config> Config::Load(const std::filesystem::path& file, const std:
         {"GrassFullDistance", environment.balanced ? "0" : "20000"},
         {"NativeLighting", on(environment.communityShaders && !environment.enb)},
         {"ENBLighting", on(environment.enb)}, {"ENBShading", on(environment.enb)}, {"GroundShadows", on(environment.enb)},
+        {"WorldMap", on(!environment.flatWorldMap)},
     };
     for (const auto& [key, value] : automatic) {
         std::string_view written = ini.GetValue(section, key, "");
@@ -453,6 +455,9 @@ std::optional<Config> Config::Load(const std::filesystem::path& file, const std:
     c.matchImageFog = ini.GetBoolValue(section, "MatchImageFog", c.matchImageFog);
     c.enableReverseZ = ini.GetBoolValue(section, "EnableReverseZ", c.enableReverseZ);
     c.enableWaterReflections = ini.GetBoolValue(section, "EnableWaterReflections", c.enableWaterReflections);
+    // Missing key behaves identically to WorldMap=auto so older full INIs still auto-skip FWMF/Paper maps.
+    c.worldMap = !environment.flatWorldMap;
+    c.worldMap = ini.GetBoolValue(section, "WorldMap", c.worldMap);
     c.hotkeysRequireCtrlShift = ini.GetBoolValue(section, "HotkeysRequireCtrlShift", c.hotkeysRequireCtrlShift);
     c.freezeHandoffOnLoad = ini.GetBoolValue(section, "FreezeHandoffOnLoad", c.freezeHandoffOnLoad);
     c.forceVanillaLODSuppression =
